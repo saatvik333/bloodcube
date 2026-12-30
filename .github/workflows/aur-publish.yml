@@ -59,12 +59,11 @@ jobs:
         if: steps.creds.outputs.ready == 'true'
         id: pkg
         env:
-          EVENT_NAME: ${{ github.event_name }}
           REL_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REPO: ${{ github.repository }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; then
+          if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           else
             TAG="$REL_TAG"
