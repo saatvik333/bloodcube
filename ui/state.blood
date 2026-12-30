@@ -1,0 +1,677 @@
+namespace bloodcube.app
+
+// APPLICATION STATE (Continuous Self-Verifying Scan, Speed Slider & Voice Coach)
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Scan
+    Solve
+    Learn
+}
+
+@derive(Copy, Eq)
+pub enum ScanPhase {
+    Capturing // Live camera + real-time automatic AR cube face detection
+    ReviewFix // Clean centered 2D net + Back button + Auto-Fix
+    Revealing // Brief smooth 3D spin transition straight into Solve
+}
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    SetTab(Tab)
+    ToggleTheme
+
+    // Scan flow (fully automatic — zero redundant capture button!)
+    CycleCamera
+    RetryCamera
+    ToggleMirror
+    RemoveScannedSlot(u64)
+    OpenReviewFix
+    BackToCamera
+    ClearScan
+    SelectPaintColor(u8)
+    PaintSticker(u64)
+    ApplySmartFix
+    LoadSampleScramble
+    ResetSolved
+    ProceedToSolve
+
+    // Solve flow (continuous speed slider + spoken voice coach)
+    SetMethod(bloodcube.cube.SolveMethod)
+    TogglePlay
+    StepForward
+    StepBack
+    JumpStep(u64)
+    JumpStage(u64)
+    SetSpeedPct(u64) // 15..200 -> 0.15x..2.00x
+    NudgeSpeed(i64)
+    ToggleVoice
+    ToggleHints
+    ToggleStageDrawer
+
+    // 3D Orbit
+    OrbitStart(f32, f32)
+    OrbitMove(f32, f32)
+    OrbitReset
+
+    // Learn flow
+    SelectTier(bloodcube.learn.SkillTier)
+    SelectLesson(u64)
+    WatchLessonDemo
+    StepLessonDemo
+    StepLessonDemoBack
+    JumpLessonStep(u64)
+    ResetLessonDemo
+    ToggleSandboxPad
+    SandboxMove(u8)
+}
+
+pub struct AppState {
+    pub tab: Tab = .Scan
+    pub dark: bool = true
+    pub icons: IconAtlas = IconAtlas {}
+
+    // Automatic Free-Position Multi-Scale Scan State
+    pub scan_phase: ScanPhase = .Capturing
+    pub facelets: bloodcube.cube.FaceletCube = bloodcube.cube.FaceletCube.solved()
+    pub pool: bloodcube.vision.FaceEvidencePool = bloodcube.vision.FaceEvidencePool {}
+    pub detected: bloodcube.vision.DetectedFace = bloodcube.vision.DetectedFace {}
+    pub already_seen: bool = false
+    pub paint_color: u8 = 0u8
+    pub scramble_seed: u64 = 42u64
+    pub reveal_ticks: u64 = 0u64
+
+    // Camera State
+    pub cam_names: Vec<str> = []
+    pub cam_paths: Vec<str> = []
+    pub active_cam: u64 = 0u64
+    pub want_cam_switch: Option<u64> = .None
+    pub cam_image: ui.ImageId = ui.ImageId.none()
+    pub cam_w: u64 = 640u64
+    pub cam_h: u64 = 360u64
+    pub cam_streaming: bool = false
+    pub cam_error: str = ""
+    pub mirror_cam: bool = true
+    pub cam_frame_seq: u64 = 0u64
+    pub last_stab_seq: u64 = 0u64
+    pub flash_ticks: u64 = 0u64
+
+    // Solve Coach State (Continuous Speed Slider 0.15x..2.00x + Voice Instructions)
+    pub method: bloodcube.cube.SolveMethod = .Beginner
+    pub sol_lbl: Option<bloodcube.cube.Solution> = .None
+    pub sol_cfop: Option<bloodcube.cube.Solution> = .None
+    pub sol_opt: Option<bloodcube.cube.Solution> = .None
+    pub opt_tables: Option<bloodcube.cube.OptimalTables> = .None
+    pub step_idx: u64 = 0u64
+    pub playing: bool = false
+    pub speed_pct: u64 = 50u64 // Default 0.50x (~1.85s/move); slider spans 0.15x (~5.0s/move) .. 2.00x!
+    pub voice_enabled: bool = true
+    pub voice_available: bool = true
+    pub voice_busy: bool = false
+    pub want_speak: Option<u8> = .None
+    pub show_hints: bool = false
+    pub stage_drawer_open: bool = false
+
+    // 3D Animation & Orbit
+    pub anim_active: bool = false
+    pub anim_move: u8 = 255u8
+    pub anim_t: f32 = 0.0
+    pub anim_forward: bool = true
+    pub anim_pause_ticks: u64 = 0u64
+    pub yaw: f32 = -0.56
+    pub pitch: f32 = 0.44
+    pub drag_yaw0: f32 = -0.56
+    pub drag_pitch0: f32 = 0.44
+    pub idle_spin_phase: f32 = 0.0
+
+    // Learn Academy State
+    pub learn_tier: bloodcube.learn.SkillTier = .Beginner
+    pub lessons: Vec<bloodcube.learn.Lesson> = []
+    pub selected_lesson: u64 = 0u64
+    pub demo_sol: Option<bloodcube.cube.Solution> = .None
+    pub demo_step: u64 = 0u64
+    pub demo_playing: bool = true
+    pub demo_anim_active: bool = false
+    pub demo_anim_move: u8 = 255u8
+    pub demo_anim_t: f32 = 0.0
+    pub demo_pause_ticks: u64 = 30u64
+    pub show_sandbox: bool = false
+    pub sandbox_cube: bloodcube.cube.FaceletCube = bloodcube.cube.FaceletCube.solved()
+}
+
+pub fn AppState.init(devs: Vec<bloodcube.camera.CameraDevice>) -> AppState {
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for d in devs {
+        names.push(d.name.clone())
+        paths.push(d.path.clone())
+    }
+    let lessons = bloodcube.learn.all_lessons()
+    let st = AppState { cam_names: names, cam_paths: paths, lessons }
+    if st.lessons.len() > 1u64 {
+        st.selected_lesson = 1u64
+        st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+    }
+    st
+}
+
+pub fn AppState.active_solution(s: AppState) -> Option<view bloodcube.cube.Solution> {
+    match s.method {
+        .Beginner => if s.sol_lbl is .Some(sol) { .Some(sol) } else { .None }
+        .Cfop => if s.sol_cfop is .Some(sol) { .Some(sol) } else { .None }
+        .Optimal => if s.sol_opt is .Some(sol) { .Some(sol) } else { .None }
+    }
+}
+
+pub fn recompute_solutions(mut s: AppState) {
+    let val = bloodcube.cube.validate_facelets(s.facelets)
+    if val is .Valid { cube } {
+        if s.opt_tables is .None {
+            s.opt_tables = .Some(bloodcube.cube.OptimalTables.build())
+        }
+        let b_sol = bloodcube.cube.solve_beginner(cube)
+        let c_sol = bloodcube.cube.solve_cfop(cube)
+        s.sol_lbl = if b_sol.verifies_solved() { .Some(move b_sol) } else { .None }
+        s.sol_cfop = if c_sol.verifies_solved() { .Some(move c_sol) } else { .None }
+        if s.opt_tables is .Some(tbl) {
+            let o_sol = bloodcube.cube.solve_optimal(cube, tbl)
+            s.sol_opt = if o_sol.verifies_solved() { .Some(move o_sol) } else { .None }
+        }
+        s.step_idx = 0u64
+        s.playing = false
+        s.anim_active = false
+        s.anim_t = 0.0
+    } else {
+        s.sol_lbl = .None
+        s.sol_cfop = .None
+        s.sol_opt = .None
+        s.step_idx = 0u64
+        s.playing = false
+        s.anim_active = false
+    }
+}
+
+/// Un-mirror 3x3 LAB array horizontally when selfie mirror preview is enabled.
+priv fn unmirror_flat(labs: [bloodcube.vision.Lab; 9], mirrored: bool) -> [bloodcube.vision.Lab; 9] {
+    if !mirrored { return labs }
+    let out: [bloodcube.vision.Lab; 9] = [bloodcube.vision.Lab {}; 9]
+    for r in 0..3u64 {
+        for c in 0..3u64 {
+            out[r * 3u64 + c] = labs[r * 3u64 + (2u64 - c)]
+        }
+    }
+    out
+}
+
+priv fn try_verify_pool(mut s: AppState) {
+    if s.pool.count < 6u64 { return }
+    match bloodcube.vision.reconstruct_verified_cube(s.pool.labs) {
+        .Verified { cube } => {
+            s.facelets = cube
+            s.pool.suspect_slot = 255u64
+            recompute_solutions(mut s)
+            if s.sol_lbl is .Some(_) {
+                s.scan_phase = .Revealing
+                s.reveal_ticks = 48u64
+            }
+        }
+        .NeedsMore { suspect_slot } => {
+            s.pool.suspect_slot = suspect_slot
+        }
+    }
+}
+
+priv fn process_live_scan_frame(mut s: AppState) {
+    if !s.detected.found || !s.detected.reading.valid {
+        s.already_seen = false
+        s.pool.reset_streak()
+        return
+    }
+    let canon = unmirror_flat(s.detected.reading.lab, s.mirror_cam)
+    let slot = s.pool.matching_slot(canon[4u64])
+    s.already_seen = slot < 6u64 && slot != s.pool.suspect_slot
+
+    if s.pool.observe(canon, s.detected.quality, 7u64) {
+        s.flash_ticks = 12u64
+        try_verify_pool(mut s)
+    }
+}
+
+priv fn clamp_speed_pct(pct: u64) -> u64 {
+    if pct < 15u64 { 15u64 } else if pct > 200u64 { 200u64 } else { pct }
+}
+
+/// Smooth per-tick animation step from continuous `speed_pct` (`15..200` -> `0.15x..2.00x`).
+/// At `0.15x`: ~2.2s gentle glide per turn; at `0.50x`: ~0.85s; at `1.00x`: ~0.45s; at `2.00x`: ~0.22s.
+priv fn anim_speed_step(speed_pct: u64) -> f32 {
+    let sp = clamp_speed_pct(speed_pct).to_f32() / 100.0
+    0.036 * sp
+}
+
+/// Breathing pause between consecutive moves at 60fps:
+/// At `0.15x`: ~2.6s pause (~5.0s total/move!); at `0.50x`: ~1.0s (~1.85s/move); at `1.00x`: ~0.55s; at `2.00x`: ~0.22s.
+priv fn pause_between_moves(speed_pct: u64) -> u64 {
+    let sp = clamp_speed_pct(speed_pct).to_f32() / 100.0
+    let ticks = (34.0 / sp)
+    if ticks < 10.0 { 10u64 } else if ticks > 175.0 { 175u64 } else { ticks.to_u64() }
+}
+
+priv fn queue_voice(mut s: AppState, code: u8) {
+    if code == bloodcube.audio.SPEAK_STOP {
+        s.want_speak = .Some(bloodcube.audio.SPEAK_STOP)
+        return
+    }
+    if s.voice_enabled && s.voice_available {
+        s.want_speak = .Some(code)
+    }
+}
+
+priv fn active_sol_len(s: AppState) -> u64 {
+    if s.active_solution() is .Some(sol) { sol.move_count() } else { 0u64 }
+}
+
+priv fn active_sol_move(s: AppState, idx: u64) -> u8 {
+    if s.active_solution() is .Some(sol) {
+        if idx < sol.steps.len() { sol.steps[idx].mv } else { 255u8 }
+    } else {
+        255u8
+    }
+}
+
+priv fn active_stage_start(s: AppState, st_idx: u64) -> u64 {
+    if s.active_solution() is .Some(sol) {
+        if st_idx < sol.stages.len() { sol.stages[st_idx].start_step } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn begin_solve_step_forward(mut s: AppState) {
+    let total = active_sol_len(s)
+    if s.step_idx >= total {
+        s.playing = false
+        return
+    }
+    let mv = active_sol_move(s, s.step_idx)
+    if mv < 18u8 {
+        s.anim_active = true
+        s.anim_move = mv
+        s.anim_t = 0.0
+        s.anim_forward = true
+        queue_voice(mut s, mv)
+    }
+}
+
+priv fn begin_solve_step_back(mut s: AppState) {
+    if s.step_idx == 0u64 { return }
+    s.step_idx -= 1u64
+    let mv = active_sol_move(s, s.step_idx)
+    if mv < 18u8 {
+        s.anim_active = true
+        s.anim_move = bloodcube.cube.move_inverse(mv)
+        s.anim_t = 0.0
+        s.anim_forward = false
+        queue_voice(mut s, mv)
+    }
+}
+
+priv fn tick_animations(mut s: AppState) {
+    if s.flash_ticks > 0u64 { s.flash_ticks -= 1u64 }
+
+    if s.tab == .Scan && s.scan_phase == .Capturing {
+        s.idle_spin_phase += 0.015
+    }
+
+    if s.tab == .Scan && s.scan_phase == .Revealing {
+        if s.reveal_ticks > 0u64 {
+            s.reveal_ticks -= 1u64
+            s.yaw += 0.052
+        } else {
+            s.yaw = -0.56
+            s.pitch = 0.44
+            s.scan_phase = .Capturing
+            s.tab = .Solve
+        }
+        return
+    }
+
+    if s.tab == .Scan && s.scan_phase == .Capturing && s.cam_streaming {
+        if s.cam_frame_seq != s.last_stab_seq {
+            s.last_stab_seq = s.cam_frame_seq
+            process_live_scan_frame(mut s)
+        }
+    }
+
+    if s.anim_active {
+        s.anim_t += anim_speed_step(s.speed_pct)
+        if s.anim_t >= 1.0 {
+            s.anim_active = false
+            s.anim_t = 0.0
+            if s.anim_forward {
+                s.step_idx += 1u64
+                let total = active_sol_len(s)
+                if total > 0u64 && s.step_idx >= total {
+                    s.playing = false
+                    queue_voice(mut s, bloodcube.audio.SPEAK_SOLVED)
+                }
+            }
+            if s.playing { s.anim_pause_ticks = pause_between_moves(s.speed_pct) }
+        }
+    } else if s.playing && s.tab == .Solve {
+        if s.anim_pause_ticks > 0u64 {
+            s.anim_pause_ticks -= 1u64
+        } else if s.voice_enabled && s.voice_busy && s.speed_pct <= 125u64 {
+            // Let the spoken instruction finish cleanly before starting the next move!
+        } else {
+            begin_solve_step_forward(mut s)
+        }
+    } else if s.tab == .Solve {
+        let total = active_sol_len(s)
+        if total > 0u64 && s.step_idx >= total {
+            s.idle_spin_phase += 0.012
+        }
+    }
+
+    if s.demo_anim_active {
+        s.demo_anim_t += anim_speed_step(s.speed_pct)
+        if s.demo_anim_t >= 1.0 {
+            s.demo_anim_active = false
+            s.demo_anim_t = 0.0
+            s.demo_step += 1u64
+            if s.demo_playing { s.demo_pause_ticks = pause_between_moves(s.speed_pct) }
+        }
+    } else if s.demo_playing && s.tab == .Learn && !s.show_sandbox {
+        if s.demo_pause_ticks > 0u64 {
+            s.demo_pause_ticks -= 1u64
+        } else if s.demo_sol is .Some(sol) {
+            if s.demo_step < sol.move_count() {
+                s.demo_anim_active = true
+                s.demo_anim_move = sol.steps[s.demo_step].mv
+                s.demo_anim_t = 0.0
+            } else {
+                s.demo_step = 0u64
+                s.demo_pause_ticks = 52u64
+            }
+        }
+    }
+}
+
+pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => tick_animations(mut s)
+        .SetTab(t) => {
+            s.tab = t
+            s.stage_drawer_open = false
+            if t != .Solve {
+                s.playing = false
+                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+            }
+            if t == .Solve && s.sol_lbl is .None {
+                recompute_solutions(mut s)
+            }
+        }
+        .ToggleTheme => s.dark = !s.dark
+
+        .CycleCamera => {
+            if s.cam_paths.len() > 1u64 {
+                let nxt = (s.active_cam + 1u64) % s.cam_paths.len()
+                s.active_cam = nxt
+                s.want_cam_switch = .Some(nxt)
+                s.detected = bloodcube.vision.DetectedFace {}
+                s.pool.reset_streak()
+            }
+        }
+        .RetryCamera => s.want_cam_switch = .Some(s.active_cam)
+        .ToggleMirror => {
+            s.mirror_cam = !s.mirror_cam
+            s.detected = bloodcube.vision.DetectedFace {}
+        }
+        .RemoveScannedSlot(slot) => {
+            s.pool.remove_slot(slot)
+            s.scan_phase = .Capturing
+        }
+        .OpenReviewFix => {
+            if s.pool.count > 0u64 && s.pool.count < 6u64 {
+                s.facelets = s.pool.preview_cube()
+            }
+            s.scan_phase = .ReviewFix
+        }
+        .BackToCamera => s.scan_phase = .Capturing
+        .ClearScan => {
+            s.facelets = bloodcube.cube.FaceletCube.solved()
+            s.pool.clear()
+            s.detected = bloodcube.vision.DetectedFace {}
+            s.already_seen = false
+            s.scan_phase = .Capturing
+            s.sol_lbl = .None
+            s.sol_cfop = .None
+            s.sol_opt = .None
+        }
+        .SelectPaintColor(c) => s.paint_color = c
+        .PaintSticker(idx) => {
+            if idx < 54u64 && (idx % 9u64) != 4u64 {
+                s.facelets.s[idx] = s.paint_color
+                recompute_solutions(mut s)
+            }
+        }
+        .ApplySmartFix => {
+            if bloodcube.cube.suggest_fix(s.facelets) is .Some(fx) {
+                s.facelets.s[fx.idx_a.to_u64()] = fx.new_a
+                if fx.idx_b < 54u8 { s.facelets.s[fx.idx_b.to_u64()] = fx.new_b }
+                recompute_solutions(mut s)
+            }
+        }
+        .LoadSampleScramble => {
+            s.scramble_seed += 137u64
+            let scr = bloodcube.cube.generate_scramble(s.scramble_seed, 18u64)
+            s.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
+            recompute_solutions(mut s)
+            s.idle_spin_phase = 0.0
+            s.yaw = -0.56
+            s.pitch = 0.44
+            s.tab = .Solve
+            s.scan_phase = .Capturing
+            queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+        }
+        .ResetSolved => {
+            s.sandbox_cube = bloodcube.cube.FaceletCube.solved()
+            s.idle_spin_phase = 0.0
+        }
+        .ProceedToSolve => {
+            recompute_solutions(mut s)
+            if s.sol_lbl is .Some(_) {
+                s.scan_phase = .Capturing
+                s.tab = .Solve
+            }
+        }
+
+        .SetMethod(m) => {
+            s.method = m
+            s.step_idx = 0u64
+            s.playing = false
+            s.anim_active = false
+            s.anim_t = 0.0
+            s.idle_spin_phase = 0.0
+            queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+        }
+        .TogglePlay => {
+            let total = active_sol_len(s)
+            if s.step_idx >= total && total > 0u64 {
+                s.step_idx = 0u64
+                s.idle_spin_phase = 0.0
+            }
+            s.playing = !s.playing
+            s.anim_pause_ticks = 0u64
+            if !s.playing {
+                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+            }
+        }
+        .StepForward => {
+            s.playing = false
+            if s.anim_active {
+                s.anim_active = false
+                s.anim_t = 0.0
+                if s.anim_forward { s.step_idx += 1u64 }
+            }
+            begin_solve_step_forward(mut s)
+        }
+        .StepBack => {
+            s.playing = false
+            if s.anim_active {
+                s.anim_active = false
+                s.anim_t = 0.0
+            }
+            begin_solve_step_back(mut s)
+        }
+        .JumpStep(idx) => {
+            s.playing = false
+            s.anim_active = false
+            s.anim_t = 0.0
+            s.step_idx = idx
+            s.idle_spin_phase = 0.0
+            let mv = active_sol_move(s, idx)
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, bloodcube.audio.SPEAK_STOP) }
+        }
+        .JumpStage(st_idx) => {
+            s.playing = false
+            s.anim_active = false
+            s.anim_t = 0.0
+            s.idle_spin_phase = 0.0
+            s.step_idx = active_stage_start(s, st_idx)
+            let mv = active_sol_move(s, s.step_idx)
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, bloodcube.audio.SPEAK_STOP) }
+        }
+        .SetSpeedPct(pct) => {
+            s.speed_pct = clamp_speed_pct(pct)
+            if s.anim_pause_ticks > pause_between_moves(s.speed_pct) {
+                s.anim_pause_ticks = pause_between_moves(s.speed_pct)
+            }
+        }
+        .NudgeSpeed(delta) => {
+            let cur = s.speed_pct.to_i64() + delta
+            let clamped = if cur < 15i64 { 15u64 } else if cur > 200i64 { 200u64 } else { cur.to_u64() }
+            s.speed_pct = clamped
+        }
+        .ToggleVoice => {
+            s.voice_enabled = !s.voice_enabled
+            if !s.voice_enabled {
+                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+            } else if s.tab == .Solve {
+                let mv = active_sol_move(s, s.step_idx)
+                if mv < 18u8 { queue_voice(mut s, mv) }
+            }
+        }
+        .ToggleHints => s.show_hints = !s.show_hints
+        .ToggleStageDrawer => s.stage_drawer_open = !s.stage_drawer_open
+
+        .OrbitStart(_dx, _dy) => {
+            s.drag_yaw0 = s.yaw
+            s.drag_pitch0 = s.pitch
+        }
+        .OrbitMove(dx, dy) => {
+            s.yaw = s.drag_yaw0 + dx * 0.009
+            let np = s.drag_pitch0 + dy * 0.009
+            s.pitch = if np < -1.35 { -1.35 } else if np > 1.35 { 1.35 } else { np }
+        }
+        .OrbitReset => {
+            s.yaw = -0.56
+            s.pitch = 0.44
+            s.idle_spin_phase = 0.0
+        }
+
+        .SelectTier(tier) => {
+            s.learn_tier = tier
+            s.show_sandbox = false
+            for i in 0..s.lessons.len() {
+                if s.lessons[i].tier == tier {
+                    s.selected_lesson = i
+                    s.demo_sol = .Some(s.lessons[i].to_demo_solution())
+                    s.demo_step = 0u64
+                    s.demo_playing = true
+                    s.demo_anim_active = false
+                    s.demo_pause_ticks = 24u64
+                    break
+                }
+            }
+        }
+        .SelectLesson(idx) => {
+            if idx < s.lessons.len() {
+                s.selected_lesson = idx
+                s.show_sandbox = false
+                s.demo_sol = .Some(s.lessons[idx].to_demo_solution())
+                s.demo_step = 0u64
+                s.demo_playing = true
+                s.demo_anim_active = false
+                s.demo_pause_ticks = 20u64
+            }
+        }
+        .WatchLessonDemo => {
+            s.show_sandbox = false
+            if s.demo_sol is .Some(sol) {
+                if s.demo_step >= sol.move_count() { s.demo_step = 0u64 }
+                s.demo_playing = !s.demo_playing
+                s.demo_pause_ticks = 0u64
+            }
+        }
+        .StepLessonDemo => {
+            s.show_sandbox = false
+            s.demo_playing = false
+            if s.demo_anim_active {
+                s.demo_anim_active = false
+                s.demo_anim_t = 0.0
+                s.demo_step += 1u64
+            }
+            if s.demo_sol is .Some(sol) {
+                if s.demo_step < sol.move_count() {
+                    let mv = sol.steps[s.demo_step].mv
+                    s.demo_anim_active = true
+                    s.demo_anim_move = mv
+                    s.demo_anim_t = 0.0
+                    queue_voice(mut s, mv)
+                }
+            }
+        }
+        .StepLessonDemoBack => {
+            s.show_sandbox = false
+            s.demo_playing = false
+            s.demo_anim_active = false
+            s.demo_anim_t = 0.0
+            if s.demo_step > 0u64 { s.demo_step -= 1u64 }
+        }
+        .JumpLessonStep(idx) => {
+            s.show_sandbox = false
+            s.demo_playing = false
+            s.demo_anim_active = false
+            s.demo_anim_t = 0.0
+            s.demo_step = idx
+            if s.demo_sol is .Some(sol) && idx < sol.steps.len() {
+                queue_voice(mut s, sol.steps[idx].mv)
+            }
+        }
+        .ResetLessonDemo => {
+            s.show_sandbox = false
+            s.demo_playing = false
+            s.demo_anim_active = false
+            s.demo_anim_t = 0.0
+            s.demo_step = 0u64
+        }
+        .ToggleSandboxPad => {
+            s.show_sandbox = !s.show_sandbox
+            if s.show_sandbox {
+                s.demo_playing = false
+                s.demo_anim_active = false
+            }
+        }
+        .SandboxMove(mv) => {
+            s.show_sandbox = true
+            s.sandbox_cube = s.sandbox_cube.apply(mv)
+            queue_voice(mut s, mv)
+        }
+    }
+}

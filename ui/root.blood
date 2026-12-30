@@ -1,0 +1,82 @@
+namespace bloodcube.app
+
+// ZERO-SHIFT ROOT DESKTOP SHELL (Symmetrical 3-Rail Header — 0.00px Shift!)
+// Top bar NEVER holds variable-width status text! Equal `.Fill` left and right
+// rails pin the central Scan / Solve / Learn segmented control dead-center from
+// 720pt all the way to 4K ultrawide with mathematically 0.00px horizontal drift.
+
+pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    let vp = v.vp()
+    let vp_w = if vp.w > 320.0 { vp.w } else { 1240.0 }
+    let vp_h = if vp.h > 320.0 { vp.h } else { 800.0 }
+
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Global desktop keyboard shortcuts
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .SetTab(.Scan))       // 1
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .SetTab(.Solve))      // 2
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, .SetTab(.Learn))      // 3
+        v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods {}, .ToggleMirror)       // m
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .OrbitReset)         // r
+        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, .ToggleTheme)        // t
+        v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods {}, .ToggleStageDrawer)  // d
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods {}, .ToggleHints)        // i
+        v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods {}, .ToggleVoice)        // v
+        v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods {}, .NudgeSpeed(-5i64))   // -
+        v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods {}, .NudgeSpeed(5i64))    // =
+        if s.tab == .Scan {
+            if s.scan_phase == .ReviewFix {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToCamera)
+            }
+        } else if s.tab == .Solve {
+            v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+            v.key(ui.KeyIn.Right, ui.Mods {}, .StepForward)
+            v.key(ui.KeyIn.Left, ui.Mods {}, .StepBack)
+        } else {
+            v.key(ui.KeyIn.Space, ui.Mods {}, .WatchLessonDemo)
+            v.key(ui.KeyIn.Right, ui.Mods {}, .StepLessonDemo)
+            v.key(ui.KeyIn.Left, ui.Mods {}, .StepLessonDemoBack)
+        }
+
+        // Unified 68pt Top Bar: Equal .Fill Left | Dead-Center Fixed Nav | Equal .Fill Right
+        let bar_st = v.style(ui.Style {
+            bg: .Some(p.canvas)
+            pad: ui.Insets.xy(24.0, 10.0)
+        })
+        v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 68.0 }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+            // Left rail: Contextual Back button on ReviewFix ONLY (zero shifting status text!)
+            v.row("hdr_left", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Start }) { mut v =>
+                if s.tab == .Scan && s.scan_phase == .ReviewFix {
+                    secondary_btn(mut v, "hdr_back", s.icons, IC_ARROW_LEFT, "Back", p, .BackToCamera)
+                }
+            }
+
+            // Center: Fixed-width 92pt mode tabs -> 0.00px horizontal shift at every window size!
+            let seg_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                radius: 14.0
+                pad: ui.Insets.all(6.0)
+            })
+            v.row("nav_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
+                seg_tab_btn(mut v, "t_scan", s.icons, .Some(IC_CAMERA), "Scan", s.tab == .Scan, 92.0, 8.0, p, .SetTab(.Scan))
+                seg_tab_btn(mut v, "t_solve", s.icons, .Some(IC_BOX), "Solve", s.tab == .Solve, 92.0, 8.0, p, .SetTab(.Solve))
+                seg_tab_btn(mut v, "t_learn", s.icons, .Some(IC_LEARN), "Learn", s.tab == .Learn, 92.0, 8.0, p, .SetTab(.Learn))
+            }
+
+            // Right rail: Two quiet square Lucide icon buttons (Scramble + Theme cycle)
+            v.row("hdr_act", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                icon_btn(mut v, "scr", s.icons, IC_SHUFFLE, false, p, .LoadSampleScramble)
+                icon_btn(mut v, "theme", s.icons, if s.dark { IC_MOON } else { IC_SUN }, false, p, .ToggleTheme)
+            }
+        }
+
+        let body_h = if vp_h > 76.0 { vp_h - 68.0 } else { 732.0 }
+        match s.tab {
+            .Scan => draw_scan_view(mut v, s, vp_w, body_h, p)
+            .Solve => draw_solve_view(mut v, s, vp_w, body_h, p)
+            .Learn => draw_learn_view(mut v, s, vp_w, body_h, p)
+        }
+    }
+}

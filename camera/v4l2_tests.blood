@@ -1,0 +1,29 @@
+namespace bloodcube.camera
+
+test "yuyv_to_rgba converts pure white and pure black cleanly" {
+    // 2 pixels in YUYV: Y0=235, U=128, Y1=16, V=128
+    let raw: [u8; 4] = [235u8, 128u8, 16u8, 128u8]
+    let out = Vec.filled<u8>(8u64, 0u8)
+    yuyv_to_rgba(raw, 2u64, 1u64, 4u64, 2u64, 1u64, false, mut out)
+    assert out[0u64] >= 230u8 && out[1u64] >= 230u8 && out[2u64] >= 230u8 && out[3u64] == 255u8
+    assert out[4u64] <= 20u8 && out[5u64] <= 20u8 && out[6u64] <= 20u8 && out[7u64] == 255u8
+}
+
+test "enumerate_cameras probes platform devices cleanly" {
+    provide { V4l2Libc, std.sys.Host } {
+        let devs = enumerate_cameras()
+        // On this laptop we have hardware webcams; test passes even on headless CI (>= 0)
+        for d in devs {
+            assert !d.path.is_empty()
+        }
+        // If at least one hardware camera exists, verify opening, grabbing, and closing cleanly
+        if devs.len() > 0u64 {
+            let cam = CameraStream.open(devs[0u64].path, devs[0u64].name)
+            defer cam.destroy()
+            if cam.is_streaming() {
+                assert cam.out_w > 0u64 && cam.out_h > 0u64
+                assert cam.rgba.len() == cam.out_w * cam.out_h * 4u64
+            }
+        }
+    }
+}

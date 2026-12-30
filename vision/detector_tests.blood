@@ -1,0 +1,394 @@
+namespace bloodcube.vision
+
+// Synthetic real-world camera frame renderer with perspective foreshortening & optical blur!
+priv fn paint_synthetic_cube_face(
+    mut rgba: Vec<u8>,
+    w: u64,
+    h: u64,
+    cx: f32,
+    cy: f32,
+    face_w: f32,
+    face_h: f32,
+    angle_rad: f32,
+    shear: f32,
+    colors: [u8; 9],
+    stickerless: bool,
+) {
+    let palette: [Rgb8; 6] = [
+        Rgb8 { r: 242u8, g: 210u8, b: 42u8 },  // 0: Yellow
+        Rgb8 { r: 240u8, g: 118u8, b: 32u8 },  // 1: Orange
+        Rgb8 { r: 30u8,  g: 180u8, b: 84u8 },  // 2: Green
+        Rgb8 { r: 238u8, g: 240u8, b: 244u8 }, // 3: White
+        Rgb8 { r: 212u8, g: 42u8,  b: 48u8 },  // 4: Red
+        Rgb8 { r: 38u8,  g: 98u8,  b: 224u8 }, // 5: Blue
+    ]
+    let ca = std.f64.cos(angle_rad.to_f64()).to_f32()
+    let sa = std.f64.sin(angle_rad.to_f64()).to_f32()
+    let max_d = if face_w > face_h { face_w } else { face_h }
+    let pad = if stickerless { 0.05 } else { 0.12 }
+
+    let min_x = if cx - max_d < 0.0 { 0u64 } else { (cx - max_d).to_u64() }
+    let max_x = if cx + max_d >= w.to_f32() { w - 1u64 } else { (cx + max_d).to_u64() }
+    let min_y = if cy - max_d < 0.0 { 0u64 } else { (cy - max_d).to_u64() }
+    let max_y = if cy + max_d >= h.to_f32() { h - 1u64 } else { (cy + max_d).to_u64() }
+
+    for py in min_y..(max_y + 1u64) {
+        let dy = py.to_f32() - cy
+        for px in min_x..(max_x + 1u64) {
+            let dx = px.to_f32() - cx
+            let rx = dx * ca + dy * sa
+            let ry = -dx * sa + dy * ca
+            // Undo shear and foreshortening into [-0.5, +0.5] x [-0.5, +0.5]
+            let ny = ry / face_h
+            let nx = (rx - ny * face_h * shear) / face_w
+            if nx < -0.5 || nx > 0.5 || ny < -0.5 || ny > 0.5 { continue }
+
+            let u = (nx + 0.5) * 3.0
+            let v = (ny + 0.5) * 3.0
+            let col = if u >= 3.0 { 2u64 } else { u.to_u64() }
+            let row = if v >= 3.0 { 2u64 } else { v.to_u64() }
+            let fu = u - col.to_f32()
+            let fv = v - row.to_f32()
+
+            let p = (py * w + px) * 4u64
+            let is_groove = fu < pad || fu > 1.0 - pad || fv < pad || fv > 1.0 - pad
+            if is_groove {
+                if stickerless {
+                    let base = palette[colors[row * 3u64 + col].to_u64()]
+                    rgba[p] = (base.r.to_u32() * 55u32 / 100u32).to_u8()
+                    rgba[p + 1u64] = (base.g.to_u32() * 55u32 / 100u32).to_u8()
+                    rgba[p + 2u64] = (base.b.to_u32() * 55u32 / 100u32).to_u8()
+                } else {
+                    rgba[p] = 18u8; rgba[p + 1u64] = 20u8; rgba[p + 2u64] = 24u8
+                }
+            } else {
+                let c = palette[colors[row * 3u64 + col].to_u64()]
+                rgba[p] = c.r; rgba[p + 1u64] = c.g; rgba[p + 2u64] = c.b
+            }
+            rgba[p + 3u64] = 255u8
+        }
+    }
+}
+
+/// Apply realistic 3x3 webcam optical lens softness + sensor grain!
+priv fn apply_webcam_optics(mut rgba: Vec<u8>, w: u64, h: u64) {
+    let copy = rgba.clone()
+    for y in 1..(h - 1u64) {
+        for x in 1..(w - 1u64) {
+            let sr: u32 = 0u32; let sg: u32 = 0u32; let sb: u32 = 0u32
+            for dy in 0..3u64 {
+                for dx in 0..3u64 {
+                    let p = ((y + dy - 1u64) * w + (x + dx - 1u64)) * 4u64
+                    let wt: u32 = if dx == 1u64 && dy == 1u64 { 4u32 } else { 1u32 }
+                    sr += copy[p].to_u32() * wt
+                    sg += copy[p + 1u64].to_u32() * wt
+                    sb += copy[p + 2u64].to_u32() * wt
+                }
+            }
+            let out_p = (y * w + x) * 4u64
+            let j: i32 = ((out_p * 2654435761u64) % 9u64).to_i32() - 4i32
+            let rr = (sr / 12u32).to_i32() + j
+            let gg = (sg / 12u32).to_i32() + j
+            let bb = (sb / 12u32).to_i32() + j
+            rgba[out_p] = if rr < 0i32 { 0u8 } else if rr > 255i32 { 255u8 } else { rr.to_u8() }
+            rgba[out_p + 1u64] = if gg < 0i32 { 0u8 } else if gg > 255i32 { 255u8 } else { gg.to_u8() }
+            rgba[out_p + 2u64] = if bb < 0i32 { 0u8 } else if bb > 255i32 { 255u8 } else { bb.to_u8() }
+        }
+    }
+}
+
+priv fn make_room_frame(w: u64, h: u64) -> Vec<u8> {
+    let rgba = Vec.filled<u8>(w * h * 4u64, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4u64
+            let dx = x.to_f32() - 160.0
+            let dy = y.to_f32() - 140.0
+            if dx * dx * 0.7 + dy * dy < 3200.0 {
+                rgba[p] = 196u8; rgba[p + 1u64] = 152u8; rgba[p + 2u64] = 122u8
+            } else if y > 230u64 && x < 280u64 {
+                rgba[p] = 32u8; rgba[p + 1u64] = 35u8; rgba[p + 2u64] = 42u8
+            } else {
+                let v = (58u64 + (y * 16u64) / h).to_u8()
+                rgba[p] = v; rgba[p + 1u64] = v; rgba[p + 2u64] = (v + 4u8)
+            }
+        }
+    }
+    rgba
+}
+
+test "CubeDetector finds small 64px off-center cube at arm's length through webcam lens blur" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [0u8, 4u8, 5u8, 1u8, 2u8, 3u8, 5u8, 0u8, 4u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 455.0, 205.0, 64.0, 64.0, 0.0, 0.0, want, false)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    assert abs_f32(dcx - 455.0) < 3.5 && abs_f32(dcy - 205.0) < 3.5
+    for i in 0..9u64 { assert det.reading.colors[i] == want[i] }
+}
+
+test "CubeDetector tracks 3D perspective-foreshortened tilted stickerless cube accurately" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [2u8, 2u8, 0u8, 3u8, 1u8, 4u8, 5u8, 3u8, 2u8]
+    // 30-degree perspective foreshortening (face_w=112, face_h=86) + shear=0.18 + 20-deg tilt + optical blur!
+    paint_synthetic_cube_face(mut rgba, w, h, 385.0, 180.0, 112.0, 86.0, 0.35, 0.18, want, true)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    for i in 0..9u64 { assert det.reading.colors[i] == want[i] }
+}
+
+test "CubeDetector returns ZERO false detections on empty room with human face" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    apply_webcam_optics(mut rgba, w, h)
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert !det.found
+}
+
+test "CubeDetector handles noisy all-White solved stickerless face" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [3u8; 9]
+    paint_synthetic_cube_face(mut rgba, w, h, 350.0, 185.0, 96.0, 92.0, -0.14, 0.08, want, true)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    for i in 0..9u64 { assert det.reading.colors[i] == 3u8 }
+}
+
+test "end-to-end 6-face free-position blurred multi-scale scan verifies exact scrambled cube" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U F' D2 L' B U2 R'"))
+
+    let detector = CubeDetector {}
+    let pool = FaceEvidencePool {}
+    let order: [u64; 6] = [2u64, 5u64, 0u64, 3u64, 1u64, 4u64]
+    let xs: [f32; 6] = [440.0, 360.0, 415.0, 305.0, 460.0, 390.0]
+    let ys: [f32; 6] = [195.0, 165.0, 210.0, 180.0, 175.0, 200.0]
+    let fws: [f32; 6] = [74.0, 108.0, 92.0, 72.0, 118.0, 94.0]
+    let fhs: [f32; 6] = [74.0, 94.0, 82.0, 72.0, 106.0, 86.0]
+    let angs: [f32; 6] = [0.18, -0.25, 1.57, 3.14, -0.15, 0.30]
+
+    for s in 0..6u64 {
+        let f = order[s]
+        let face_cols: [u8; 9] = [0u8; 9]
+        for i in 0..9u64 { face_cols[i] = fc.s[f * 9u64 + i] }
+        let rgba = make_room_frame(640u64, 360u64)
+        paint_synthetic_cube_face(mut rgba, 640u64, 360u64, xs[s], ys[s], fws[s], fhs[s], angs[s], 0.12, face_cols, false)
+        apply_webcam_optics(mut rgba, 640u64, 360u64)
+        let det = detector.detect(rgba, 640u64, 360u64, default_anchors(), [false; 6], DetectedFace {})
+        assert det.found
+        let committed = pool.commit_face(det.reading.lab, det.quality, false)
+        assert committed
+    }
+
+    assert pool.count == 6u64
+    let res = reconstruct_verified_cube(pool.labs)
+    assert res is .Verified { cube } && cube == fc
+}
+
+priv fn make_bright_cluttered_room_frame(w: u64, h: u64) -> Vec<u8> {
+    let rgba = Vec.filled<u8>(w * h * 4u64, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 4u64
+            if y < h * 58u64 / 100u64 {
+                // Bright sunlit white/beige bedroom wall (large contiguous plastic-like region!)
+                let shade = ((y * 12u64) / h).to_u8()
+                rgba[p] = 220u8 - shade
+                rgba[p + 1u64] = 216u8 - shade
+                rgba[p + 2u64] = 205u8 - shade
+            } else {
+                rgba[p] = 48u8; rgba[p + 1u64] = 50u8; rgba[p + 2u64] = 56u8
+            }
+        }
+    }
+    // Colorful bookshelf / poster clutter across top edge (creates lots of distractor blobs!)
+    for bi in 0..18u64 {
+        let bx = 18u64 + bi * 33u64
+        let by = 18u64 + (bi % 3u64) * 28u64
+        for y in by..(by + 20u64) {
+            if y >= h { continue }
+            for x in bx..(bx + 18u64) {
+                if x >= w { continue }
+                let p = (y * w + x) * 4u64
+                rgba[p] = ((bi * 67u64 + 70u64) % 210u64 + 30u64).to_u8()
+                rgba[p + 1u64] = ((bi * 113u64 + 50u64) % 210u64 + 30u64).to_u8()
+                rgba[p + 2u64] = ((bi * 43u64 + 90u64) % 210u64 + 30u64).to_u8()
+            }
+        }
+    }
+    rgba
+}
+
+test "CubeDetector detects cube cleanly in bright white-wall cluttered room with ZERO heap allocs" {
+    let w: u64 = 640u64; let h: u64 = 480u64
+    let rgba = make_bright_cluttered_room_frame(w, h)
+    let want: [u8; 9] = [4u8, 0u8, 2u8, 5u8, 3u8, 1u8, 0u8, 4u8, 5u8]
+    // Cube held low-right at arm's length below the bright wall & cluttered shelf!
+    paint_synthetic_cube_face(mut rgba, w, h, 470.0, 365.0, 82.0, 82.0, -0.10, 0.06, want, false)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let warm = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert warm.found
+    let dcx = warm.ox + warm.ux + warm.vx
+    let dcy = warm.oy + warm.uy + warm.vy
+    assert abs_f32(dcx - 470.0) < 4.0 && abs_f32(dcy - 365.0) < 4.0
+    for i in 0..9u64 { assert warm.reading.colors[i] == want[i] }
+
+    // Steady-state zero-alloc proof across 5 consecutive full 640x480 frames!
+    let allocs_before = std.perf.heap_allocs()
+    let prev = warm
+    for _f in 0..5u64 {
+        let cur = detector.detect(rgba, w, h, default_anchors(), [false; 6], prev)
+        assert cur.found
+        prev = cur
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "CubeDetector locks onto true frontal face on 3D two-face angled cube without straddling crease" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let front_cols: [u8; 9] = [0u8, 4u8, 2u8, 5u8, 2u8, 1u8, 3u8, 0u8, 4u8]
+    let side_cols: [u8; 9]  = [1u8, 5u8, 3u8, 4u8, 1u8, 0u8, 2u8, 3u8, 5u8]
+    // Front face (96x96) at (320, 180) + touching foreshortened Right side face (44x96, vertical shear)!
+    paint_synthetic_cube_face(mut rgba, w, h, 320.0, 180.0, 96.0, 96.0, 0.0, 0.0, front_cols, false)
+    paint_synthetic_cube_face(mut rgba, w, h, 391.0, 174.0, 44.0, 92.0, 0.0, -0.14, side_cols, false)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    // Must lock DEAD ON the Front face (320, 180), NEVER straddling onto the Right side face!
+    assert abs_f32(dcx - 320.0) < 4.5 && abs_f32(dcy - 180.0) < 4.5
+    for i in 0..9u64 { assert det.reading.colors[i] == front_cols[i] }
+
+    // Mirror test: foreshortened Side face on the LEFT (scanned FIRST in BFS scanline order!)
+    let rgba2 = make_room_frame(w, h)
+    paint_synthetic_cube_face(mut rgba2, w, h, 240.0, 174.0, 56.0, 92.0, 0.0, 0.14, side_cols, false)
+    paint_synthetic_cube_face(mut rgba2, w, h, 318.0, 180.0, 96.0, 96.0, 0.0, 0.0, front_cols, false)
+    apply_webcam_optics(mut rgba2, w, h)
+
+    let det2 = detector.detect(rgba2, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det2.found
+    let d2x = det2.ox + det2.ux + det2.vx
+    let d2y = det2.oy + det2.uy + det2.vy
+    // Must STILL prefer the true frontal face at (318, 180) over the earlier foreshortened side face!
+    assert abs_f32(d2x - 318.0) < 4.5 && abs_f32(d2y - 180.0) < 4.5
+    for i in 0..9u64 { assert det2.reading.colors[i] == front_cols[i] }
+}
+
+pub fn bench_detect_640x480(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 640u64; let h: u64 = 480u64
+    let rgba = make_bright_cluttered_room_frame(w, h)
+    let want: [u8; 9] = [4u8, 0u8, 2u8, 5u8, 3u8, 1u8, 0u8, 4u8, 5u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 470.0, 365.0, 82.0, 82.0, -0.10, 0.06, want, false)
+    apply_webcam_optics(mut rgba, w, h)
+    let det = CubeDetector {}
+    let refs = default_anchors()
+    let cal: [bool; 6] = [false; 6]
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = det.detect(rgba, w, h, refs, cal, DetectedFace {})
+        acc = acc.wrapping_add(r.matched_blobs)
+    }
+    acc
+}
+
+pub fn bench_reconstruct_6face(mut b: std.perf.Bencher) -> u64 {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2 U R' F D2"))
+    let order: [u64; 6] = [5u64, 3u64, 4u64, 0u64, 2u64, 1u64]
+    let rots: [u64; 6] = [1u64, 2u64, 3u64, 1u64, 0u64, 2u64]
+    let slot_labs: [Lab; 54] = [Lab {}; 54]
+    for s in 0..6u64 {
+        let f = order[s]; let t = rots[s]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                let (nr, nc) = match t {
+                    1u64 => (c, 2u64 - r)
+                    2u64 => (2u64 - r, 2u64 - c)
+                    3u64 => (2u64 - c, r)
+                    _    => (r, c)
+                }
+                slot_labs[s * 9u64 + nr * 3u64 + nc] = refs[fc.s[f * 9u64 + r * 3u64 + c].to_u64()]
+            }
+        }
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = reconstruct_verified_cube(slot_labs)
+        if r is .Verified { cube } { acc = acc.wrapping_add(cube.s[0u64].to_u64()) }
+    }
+    acc
+}
+
+test "CubeDetector handles stickerless 3-in-a-row same-color bars under heavy indoor ISO grain" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    // Two complete 3-in-a-row same-color bars (very common on scrambled speedcubes!)
+    let want: [u8; 9] = [0u8, 0u8, 0u8, 4u8, 2u8, 1u8, 5u8, 5u8, 5u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 360.0, 185.0, 96.0, 96.0, 0.08, 0.04, want, true)
+    apply_webcam_optics(mut rgba, w, h)
+    // Add strong indoor low-light webcam ISO grain (+-11 RGB per channel)
+    for p in 0..(w * h) {
+        let base = p * 4u64
+        let n0: i32 = ((p * 1103515245u64 + 12345u64) % 23u64).to_i32() - 11i32
+        let n1: i32 = ((p * 2654435761u64 + 7u64) % 23u64).to_i32() - 11i32
+        let n2: i32 = ((p * 2246822519u64 + 31u64) % 23u64).to_i32() - 11i32
+        let r = rgba[base].to_i32() + n0
+        let g = rgba[base + 1u64].to_i32() + n1
+        let b = rgba[base + 2u64].to_i32() + n2
+        rgba[base] = if r < 0i32 { 0u8 } else if r > 255i32 { 255u8 } else { r.to_u8() }
+        rgba[base + 1u64] = if g < 0i32 { 0u8 } else if g > 255i32 { 255u8 } else { g.to_u8() }
+        rgba[base + 2u64] = if b < 0i32 { 0u8 } else if b > 255i32 { 255u8 } else { b.to_u8() }
+    }
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    for i in 0..9u64 { assert det.reading.colors[i] == want[i] }
+}
+
+test "CubeDetector tracks smoothly across 45-degree tilt without 90-degree flip-flop or 1-frame dropout" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let want: [u8; 9] = [0u8, 4u8, 2u8, 5u8, 1u8, 3u8, 4u8, 0u8, 5u8]
+    let detector = CubeDetector {}
+    let prev = DetectedFace {}
+    // Rotate smoothly from 34 deg through 45 deg to 56 deg (would previously flip-flop 90 deg at 45 deg!)
+    let angles: [f32; 5] = [0.60, 0.70, 0.79, 0.88, 0.97]
+    for a in angles {
+        let rgba = make_room_frame(w, h)
+        paint_synthetic_cube_face(mut rgba, w, h, 350.0, 185.0, 96.0, 96.0, a, 0.0, want, false)
+        apply_webcam_optics(mut rgba, w, h)
+        let cur = detector.detect(rgba, w, h, default_anchors(), [false; 6], prev)
+        assert cur.found
+        if prev.found {
+            // Orientation MUST remain continuous (`dot(u_cur, u_prev) > 0` — ZERO 90-deg snap!)
+            let dot_u = cur.ux * prev.ux + cur.uy * prev.uy
+            assert dot_u > 0.0
+            let dot_v = cur.vx * prev.vx + cur.vy * prev.vy
+            assert dot_v > 0.0
+        }
+        prev = cur
+    }
+}

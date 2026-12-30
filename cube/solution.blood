@@ -1,0 +1,235 @@
+namespace bloodcube.cube
+
+@derive(Copy, Eq, Show)
+pub enum SolveMethod {
+    Beginner // 7-stage Layer-by-Layer (easiest to learn)
+    Cfop     // 4-stage CFOP Speedcubing (Cross -> F2L -> 2-Look OLL -> 2-Look PLL)
+    Optimal  // Two-Phase Kociemba IDA* (shortest ~20-move solution)
+}
+
+pub fn SolveMethod.label(m: SolveMethod) -> str {
+    match m {
+        .Beginner => "Beginner (LBL)"
+        .Cfop => "Intermediate (CFOP)"
+        .Optimal => "Pro (Optimal)"
+    }
+}
+
+/// One annotated move in a teaching solution.
+pub struct SolveStep {
+    pub mv: u8
+    pub stage_idx: u64
+    pub algo_name: str
+    pub why: str
+    pub tip: str
+}
+
+/// One named learning stage grouping consecutive steps.
+pub struct SolveStage {
+    pub title: str
+    pub summary: str
+    pub algo_pattern: str
+    pub start_step: u64
+    pub move_count: u64
+}
+
+/// Complete verified solution with per-stage and per-move educational coaching.
+pub struct Solution {
+    pub method: SolveMethod
+    pub start_cube: CubieCube
+    pub stages: Vec<SolveStage>
+    pub steps: Vec<SolveStep>
+    pub elapsed_ms: u64
+}
+
+pub fn Solution.empty(method: SolveMethod, start_cube: CubieCube) -> Solution {
+    Solution {
+        method
+        start_cube
+        stages: []
+        steps: []
+        elapsed_ms: 0u64
+    }
+}
+
+pub fn Solution.move_count(sol: Solution) -> u64 {
+    sol.steps.len()
+}
+
+pub fn Solution.state_at(sol: Solution, step_count: u64) -> CubieCube {
+    let c = sol.start_cube
+    let lim = if step_count > sol.steps.len() { sol.steps.len() } else { step_count }
+    for i in 0..lim {
+        c = c.apply(sol.steps[i].mv)
+    }
+    c
+}
+
+pub fn Solution.verifies_solved(sol: Solution) -> bool {
+    sol.state_at(sol.steps.len()).is_solved()
+}
+
+/// Helper to rotate a move horizontally around the vertical Y axis `turns` times (0..3).
+/// Each +1 turn rotates the side faces clockwise looking down from U:
+///   F(2) -> L(4) -> B(5) -> R(1) -> F(2)
+/// Wait: rotating the algorithm frame CW around U maps:
+///   F -> R -> B -> L -> F (when shifting focus from Front to Right, then Back, then Left).
+/// Let's define `y_rot_face(face, k)` for shifting an algorithm `k` quarters around U (F -> R -> B -> L):
+///   k=0: F=2, R=1, B=5, L=4
+///   k=1: F->R(1), R->B(5), B->L(4), L->F(2)
+///   k=2: F->B(5), R->L(4), B->F(2), L->R(1)
+///   k=3: F->L(4), R->F(2), B->R(1), L->B(5)
+pub fn rot_face_y(face: u8, k: u64) -> u8 {
+    let r = k % 4u64
+    if face == FACE_U || face == FACE_D || r == 0u64 { return face }
+    // Ring order going around U from F to R to B to L: [2, 1, 5, 4]
+    let pos: u64 = match face {
+        2u8 => 0u64
+        1u8 => 1u64
+        5u8 => 2u64
+        _ => 3u64
+    }
+    let ring: [u8; 4] = [2u8, 1u8, 5u8, 4u8]
+    ring[(pos + r) % 4u64]
+}
+
+pub fn rot_move_y(mv: u8, k: u64) -> u8 {
+    let f = rot_face_y(mv / 3u8, k)
+    f * 3u8 + (mv % 3u8)
+}
+
+/// Simplify adjacent same-face turns strictly WITHIN a single stage (`start..steps.len()`)
+/// so beginner/CFOP stages never contain awkward `U' U` or `R R` cancellations while keeping
+/// every stage boundary and coaching explanation intact.
+pub fn compress_stage_steps(mut steps: Vec<SolveStep>, start: u64) {
+    let changed = true
+    while changed {
+        changed = false
+        let i = start
+        while i + 1u64 < steps.len() {
+            let m1 = steps[i].mv
+            let m2 = steps[i + 1u64].mv
+            let f1 = m1 / 3u8
+            let f2 = m2 / 3u8
+            if f1 == f2 {
+                let q = (((m1 % 3u8) + 1u8) + ((m2 % 3u8) + 1u8)) % 4u8
+                let next: Vec<SolveStep> = Vec.with_capacity<SolveStep>(steps.len())
+                for k in 0..i {
+                    next.push(steps[k].clone())
+                }
+                if q > 0u8 {
+                    let merged_mv = f1 * 3u8 + (q - 1u8)
+                    next.push(SolveStep {
+                        mv: merged_mv
+                        stage_idx: steps[i].stage_idx
+                        algo_name: steps[i].algo_name.clone()
+                        why: steps[i].why.clone()
+                        tip: move_finger_cue(merged_mv)
+                    })
+                }
+                for k in (i + 2u64)..steps.len() {
+                    next.push(steps[k].clone())
+                }
+                steps = next
+                changed = true
+                break
+            }
+            i += 1u64
+        }
+    }
+}
+
+pub fn push_step(
+    mut steps: Vec<SolveStep>,
+    mut cur: CubieCube,
+    mv: u8,
+    stage_idx: u64,
+    algo_name: str,
+    why: str,
+) -> CubieCube {
+    steps.push(SolveStep {
+        mv
+        stage_idx
+        algo_name: algo_name.clone()
+        why: why.clone()
+        tip: move_finger_cue(mv)
+    })
+    cur.apply(mv)
+}
+
+pub fn push_seq(
+    mut steps: Vec<SolveStep>,
+    mut cur: CubieCube,
+    moves: [u8],
+    stage_idx: u64,
+    algo_name: str,
+    why: str,
+) -> CubieCube {
+    let c = cur
+    for m in moves {
+        c = push_step(mut steps, mut c, m, stage_idx, algo_name, why)
+    }
+    c
+}
+
+pub fn push_rot_seq(
+    mut steps: Vec<SolveStep>,
+    mut cur: CubieCube,
+    moves: [u8],
+    rot_y: u64,
+    stage_idx: u64,
+    algo_name: str,
+    why: str,
+) -> CubieCube {
+    let c = cur
+    for m in moves {
+        c = push_step(mut steps, mut c, rot_move_y(m, rot_y), stage_idx, algo_name, why)
+    }
+    c
+}
+
+/// Find the shortest move sequence (iterative deepening up to `max_depth`) that satisfies `goal(c)`.
+/// Optionally restricts moves to a given slice `allowed`.
+pub fn iddfs_find(
+    start: CubieCube,
+    allowed: [u8],
+    max_depth: u64,
+    goal: |CubieCube| -> bool,
+) -> Option<Vec<u8>> {
+    if goal(start) {
+        let empty: Vec<u8> = []
+        return .Some(move empty)
+    }
+    let path: Vec<u8> = []
+    for depth in 1..=max_depth {
+        path.clear()
+        if dfs_search(start, allowed, depth, 255u8, mut path, goal) {
+            return .Some(move path)
+        }
+    }
+    .None
+}
+
+priv fn dfs_search(
+    c: CubieCube,
+    allowed: [u8],
+    rem: u64,
+    last_face: u8,
+    mut path: Vec<u8>,
+    goal: |CubieCube| -> bool,
+) -> bool {
+    if rem == 0u64 { return goal(c) }
+    for m in allowed {
+        let f = m / 3u8
+        if f == last_face { continue }
+        // Prune redundant opposite-face orderings (e.g., D after U -> only U after D)
+        if last_face != 255u8 && (f % 3u8) == (last_face % 3u8) && f < last_face { continue }
+        let next = c.apply(m)
+        path.push(m)
+        if dfs_search(next, allowed, rem - 1u64, f, mut path, goal) {
+            return true
+        }
+        let _ = path.pop() catch { NotFound => 0u8 }
+    }
+    false
+}

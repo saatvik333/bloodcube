@@ -1,0 +1,126 @@
+namespace bloodcube.cube
+
+priv fn make_move(face: u8, power: u8) -> u8 { face * 3u8 + (power % 3u8) }
+
+priv fn format_moves(moves: [u8]) -> str {
+    let out = ""
+    for i in 0..moves.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(move_notation(moves[i]))
+    }
+    out
+}
+
+test "all 6 basic moves have order 4 and match facelet rotations" {
+    for f in 0..6u8 {
+        let m = make_move(f, 0u8)
+        let c = CubieCube.solved()
+        let fc = FaceletCube.solved()
+        for step in 0..4u64 {
+            c = c.apply(m)
+            fc = fc.apply(m)
+            assert c.to_facelets() == fc
+            if step < 3u64 {
+                assert !c.is_solved()
+            }
+        }
+        assert c.is_solved()
+        assert fc.is_solved()
+    }
+}
+
+test "all 18 moves round-trip with inverse and facelets" {
+    for m in 0..18u8 {
+        let c = CubieCube.solved().apply(m)
+        let fc = FaceletCube.solved().apply(m)
+        assert c.to_facelets() == fc
+        let v = validate_facelets(fc)
+        assert v is .Valid { .. }
+        if v is .Valid { cube } {
+            assert cube == c
+        }
+        assert c.apply(move_inverse(m)).is_solved()
+    }
+}
+
+test "classic group theory identities" {
+    // Sexy move (R U R' U') has order 6
+    let sexy = parse_moves("R U R' U'")
+    let c = CubieCube.solved()
+    for _i in 0..6u64 {
+        c = c.apply_seq(sexy)
+    }
+    assert c.is_solved()
+
+    // (R U) has order 105
+    let ru = parse_moves("R U")
+    let c2 = CubieCube.solved()
+    for _i in 0..105u64 {
+        c2 = c2.apply_seq(ru)
+    }
+    assert c2.is_solved()
+
+    // Sune (R U R' U R U2 R') has order 6
+    let sune = parse_moves("R U R' U R U2 R'")
+    let c3 = CubieCube.solved()
+    for _i in 0..6u64 {
+        c3 = c3.apply_seq(sune)
+    }
+    assert c3.is_solved()
+}
+
+test "50 random scrambles round-trip between CubieCube and FaceletCube" {
+    for seed in 1..51u64 {
+        let scr = generate_scramble(seed, 25u64)
+        let c = CubieCube.solved().apply_seq(scr)
+        let fc = FaceletCube.solved().apply_seq(scr)
+        assert c.to_facelets() == fc
+        let v = validate_facelets(fc)
+        assert v is .Valid { .. }
+        if v is .Valid { cube } {
+            assert cube == c
+            assert cube.mul(cube.inv()).is_solved()
+        }
+    }
+}
+
+test "validator catches count, twist, flip, and swap parity + smart fixer repairs single misread" {
+    let fc = FaceletCube.solved().apply_seq(parse_moves("R U2 F' L D B2"))
+    assert validate_facelets(fc).is_valid()
+
+    // Single misread sticker
+    let bad1 = fc
+    bad1.s[0u64] = (bad1.s[0u64] + 1u8) % 6u8
+    assert !validate_facelets(bad1).is_valid()
+    let fix1 = suggest_fix(bad1)
+    assert fix1 is .Some(_)
+    if fix1 is .Some(fx) {
+        let fixed = bad1
+        fixed.s[fx.idx_a.to_u64()] = fx.new_a
+        if fx.idx_b < 54u8 { fixed.s[fx.idx_b.to_u64()] = fx.new_b }
+        assert validate_facelets(fixed).is_valid()
+    }
+
+    // Swapped edge pair (impossible flip parity on solved cube)
+    let flipped = FaceletCube.solved()
+    let tmp = flipped.s[7u64]
+    flipped.s[7u64] = flipped.s[19u64]
+    flipped.s[19u64] = tmp
+    assert validate_facelets(flipped) is .EdgeFlipParity { .. }
+
+    // Single twisted corner (impossible twist parity)
+    let twisted = FaceletCube.solved()
+    let a = twisted.s[8u64]
+    let b = twisted.s[9u64]
+    let d = twisted.s[20u64]
+    twisted.s[8u64] = d
+    twisted.s[9u64] = a
+    twisted.s[20u64] = b
+    assert validate_facelets(twisted) is .CornerTwistParity { .. }
+}
+
+test "simplify_moves cancels and merges properly" {
+    let ms = parse_moves("R R' U U F F2 D U D' U'")
+    let simp = simplify_moves(ms)
+    assert format_moves(simp) == "U2 F'"
+}

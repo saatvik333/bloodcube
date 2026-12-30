@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 \
+            desktop-file-utils \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libwayland-dev \
+            libxcb-randr0-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            patchelf \
+            shellcheck \
+            unzip
+          sudo ln -sf /usr/bin/clang-20 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang-20 /usr/local/bin/cc
+          echo "BLOOD_CC=clang-20" >> "$GITHUB_ENV"
+
+      - name: Lint shell scripts and desktop entry
+        run: |
+          shellcheck install.sh scripts/package-linux.sh scripts/ci-setup-linux.sh
+          desktop-file-validate packaging/linux/bloodcube.desktop
+
+      - name: Install pinned Blood toolchain and wgpu-native
+        run: ./scripts/ci-setup-linux.sh
+
+      - name: Type-check, lint, and run release tests
+        run: |
+          blood check --all-errors
+          blood lint
+          blood test --release
+
+      - name: Build and smoke-test release archive
+        env:
+          REQUIRE_PATCHELF: "1"
+        run: |
+          ./scripts/package-linux.sh "" dist
+          TEST_PREFIX="$(mktemp -d)"
+          trap 'rm -rf "$TEST_PREFIX"' EXIT
+          VER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          ./install.sh --version "v${VER}" --prefix "$TEST_PREFIX" --base-url "file://${PWD}/dist"
+          test "$("$TEST_PREFIX/bin/bloodcube" --version)" = "bloodcube ${VER}"
+          ./install.sh --uninstall --prefix "$TEST_PREFIX"
+          test ! -e "$TEST_PREFIX/bin/bloodcube"

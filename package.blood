@@ -1,0 +1,22 @@
+Package {
+    name: "bloodcube"
+    version: "0.1.0"
+    entry: "bloodcube.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy"]
+        windows: Link {
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        product: "BloodCube"
+        description: "Native Rubik's Cube Webcam Scanner, Solver, and Coach"
+        company: "BloodCube"
+    }
+}

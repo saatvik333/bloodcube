@@ -1,0 +1,25 @@
+namespace bloodcube.learn
+
+test "every curriculum lesson setup + demo solution mathematically solves cleanly" {
+    let lessons = all_lessons()
+    assert lessons.len() >= 25u64
+    for l in lessons {
+        let sol = l.to_demo_solution()
+        assert sol.move_count() > 0u64
+        assert sol.verifies_solved()
+    }
+}
+
+test "3D GPU cube renderer produces valid triangle meshes at resting and animated states" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U'"))
+    let tris_rest = bloodcube.render.build_cube_tris(fc, 400.0, 400.0, bloodcube.render.Cube3dParams {})
+    assert tris_rest.len() >= 100u64
+
+    let tris_anim = bloodcube.render.build_cube_tris(fc, 400.0, 400.0, bloodcube.render.Cube3dParams {
+        active_move: bloodcube.cube.MV_R
+        anim_t: 0.45
+        show_arrow: true
+    })
+    assert tris_anim.len() > tris_rest.len()
+}

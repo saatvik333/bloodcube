@@ -1,0 +1,52 @@
+namespace bloodcube.audio
+
+test "all 19 voice WAV clips exist and VoicePlayer resolves them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let vp = VoicePlayer.init()
+        defer vp.destroy()
+        assert vp.available()
+        for mv in 0..18u8 {
+            let name = if mv < 10u8 { "mv_0${mv}.wav" } else { "mv_${mv}.wav" }
+            let path = std.path.join(vp.voice_dir, name)
+            assert std.sys.Fs.exists(path) ?? false
+        }
+        assert std.sys.Fs.exists(std.path.join(vp.voice_dir, "solved.wav")) ?? false
+    }
+}
+
+test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, and BLOODCUBE_VOICE_DIR" {
+    provide { std.sys.MemFs } {
+        let prefix_voice = "/opt/test/share/bloodcube/voice"
+        std.sys.Fs.make_dir_all(prefix_voice)?
+        std.sys.write_text(std.path.join(prefix_voice, "mv_00.wav"), "RIFF")?
+        let got_prefix = resolve_voice_dir_from(
+            .Some("/opt/test/bin/bloodcube"),
+            .None,
+            .None,
+            "/missing/assets/voice",
+        )
+        assert got_prefix == prefix_voice
+
+        let xdg_voice = "/xdg/data/bloodcube/voice"
+        std.sys.Fs.make_dir_all(xdg_voice)?
+        std.sys.write_text(std.path.join(xdg_voice, "mv_00.wav"), "RIFF")?
+        let got_xdg = resolve_voice_dir_from(
+            .Some("/other/bin/bloodcube"),
+            .None,
+            .Some("/xdg/data"),
+            "/missing/assets/voice",
+        )
+        assert got_xdg == xdg_voice
+
+        let override_voice = "/custom/voice"
+        std.sys.Fs.make_dir_all(override_voice)?
+        std.sys.write_text(std.path.join(override_voice, "mv_00.wav"), "RIFF")?
+        let got_override = resolve_voice_dir_from(
+            .Some("/opt/test/bin/bloodcube"),
+            .Some(override_voice.clone()),
+            .Some("/xdg/data"),
+            "/missing/assets/voice",
+        )
+        assert got_override == override_voice
+    }
+}

@@ -1,0 +1,815 @@
+namespace bloodcube.vision
+
+// ZERO-ALLOC NATIVE-RESOLUTION PERSPECTIVE AR CUBE DETECTOR (100% Pure Blood)
+// Optimized to the core:
+// - Single unified generation-stamped `visited: Vec<u32>` buffer (replaces both
+//   mask & visited -> half L2 bandwidth, zero per-frame memset, ZERO heap allocs!).
+// - Zero-division packed-(x, y) L1-hot LIFO DFS flood: drains large uniform
+//   background walls without touching RGBA -> strictly O(N) & zero fake wall shards!
+// - Native camera resolution (640x480 / 640x360) for sharp arm's-length cubes!
+// - Sorted-Y spatial lookup + first-quadrant pair symmetry + early-abort lattice
+//   counting + geometric frontalness scoring (always locks true frontal face!).
+
+@derive(Copy)
+pub struct StickerBlob {
+    pub cx: f32
+    pub cy: f32
+    pub sz: f32
+}
+
+/// Complete real-time detection of a Rubik's cube face in camera pixel coordinates.
+pub struct DetectedFace {
+    pub found: bool = false
+    pub ox: f32 = 0.0
+    pub oy: f32 = 0.0
+    pub ux: f32 = 0.0
+    pub uy: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub c00x: f32 = 0.0
+    pub c00y: f32 = 0.0
+    pub c01x: f32 = 0.0
+    pub c01y: f32 = 0.0
+    pub c11x: f32 = 0.0
+    pub c11y: f32 = 0.0
+    pub c10x: f32 = 0.0
+    pub c10y: f32 = 0.0
+    pub matched_blobs: u64 = 0u64
+    pub quality: f32 = 0.0
+    pub reading: FaceReading = FaceReading {}
+}
+
+/// Reusable scratch workspace so real-time 30fps detection performs ZERO heap allocations per frame!
+pub struct CubeDetector {
+    pub gw: u64 = 0u64
+    pub gh: u64 = 0u64
+    pub visited: Vec<u32> = [] // Unified mask + visited: open_mark = interior plastic, done_mark = visited!
+    pub stamp: u32 = 0u32
+    pub stack: Vec<u32> = []   // L1-cache-hot LIFO stack of packed (y << 16) | x
+    pub blobs: Vec<StickerBlob> = []
+    pub miss_frames: u64 = 0u64
+    pub pending_ok: bool = false
+    pub pending_cx: f32 = 0.0
+    pub pending_cy: f32 = 0.0
+}
+
+@inline
+priv fn abs_f32(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+priv fn sqrt_f32(v: f32) -> f32 {
+    if v <= 0.0 { 0.0 } else { std.f64.sqrt(v.to_f64()).to_f32() }
+}
+
+@inline
+@overflow(wrap)
+priv fn iabs(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+
+/// True if `(r, g, b)` is a plausible physical cube plastic color (vivid pigment OR clean white).
+@inline
+@overflow(wrap)
+priv fn is_plastic_color(r: u8, g: u8, b: u8) -> bool {
+    let mx = if r >= g && r >= b { r } else if g >= b { g } else { b }
+    if mx < 64u8 { return false }
+    let mn = if r <= g && r <= b { r } else if g <= b { g } else { b }
+    let diff = mx - mn
+    if diff >= 32u8 && (diff.to_u32() * 100u32 >= mx.to_u32() * 24u32) {
+        return true
+    }
+    if mx >= 118u8 && (diff.to_u32() * 100u32 <= mx.to_u32() * 36u32) {
+        return true
+    }
+    false
+}
+
+/// Solve 3x3 linear system `A * [a, b, c]^T = rhs` via Gaussian elimination.
+priv fn solve3x3(a_in: [f32; 9], rhs_in: [f32; 3]) -> Option<(f32, f32, f32)> {
+    let a = a_in
+    let rhs = rhs_in
+    for col in 0..3u64 {
+        let piv = col
+        let best_v = abs_f32(a[col * 3u64 + col])
+        for row in (col + 1u64)..3u64 {
+            let v = abs_f32(a[row * 3u64 + col])
+            if v > best_v { best_v = v; piv = row }
+        }
+        if best_v < 0.0001 { return .None }
+        if piv != col {
+            for k in col..3u64 {
+                let tmp = a[col * 3u64 + k]
+                a[col * 3u64 + k] = a[piv * 3u64 + k]
+                a[piv * 3u64 + k] = tmp
+            }
+            let rt = rhs[col]; rhs[col] = rhs[piv]; rhs[piv] = rt
+        }
+        let diag = a[col * 3u64 + col]
+        for row in (col + 1u64)..3u64 {
+            let f = a[row * 3u64 + col] / diag
+            for k in col..3u64 {
+                a[row * 3u64 + k] -= f * a[col * 3u64 + k]
+            }
+            rhs[row] -= f * rhs[col]
+        }
+    }
+    let x2 = rhs[2u64] / a[8u64]
+    let x1 = (rhs[1u64] - a[5u64] * x2) / a[4u64]
+    let x0 = (rhs[0u64] - a[1u64] * x1 - a[2u64] * x2) / a[0u64]
+    .Some((x0, x1, x2))
+}
+
+/// First index in `cy`-sorted `blobs` where `blobs[i].cy >= target_y`.
+@inline
+priv fn lower_bound_y(blobs: [StickerBlob], target_y: f32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = blobs.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if blobs[mid].cy < target_y { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Sort `blobs` in-place by `cy` (insertion sort: < 5us for typical 20-120 blobs, zero allocs!).
+priv fn sort_blobs_by_y(mut blobs: Vec<StickerBlob>) {
+    let n = blobs.len()
+    for i in 1..n {
+        let key = blobs[i]
+        let j = i
+        while j > 0u64 && blobs[j - 1u64].cy > key.cy {
+            blobs[j] = blobs[j - 1u64]
+            j -= 1u64
+        }
+        blobs[j] = key
+    }
+}
+
+/// Closed-form 2D affine least-squares refinement + geometric regularity & frontalness score!
+/// Returns `(ox, oy, ux, uy, vx, vy, matched, geom_score, is_frontal_lock)`.
+priv fn refine_affine_lattice(
+    blobs: [StickerBlob],
+    ox0: f32, oy0: f32,
+    ux0: f32, uy0: f32,
+    vx0: f32, vy0: f32,
+    step_len: f32,
+) -> (f32, f32, f32, f32, f32, f32, u64, f32, bool) {
+    let tol = step_len * 0.36
+    let tol2 = tol * tol
+    let lo_sz = step_len * 0.35
+    let hi_sz = step_len * 1.42
+    let s1: f32 = 0.0; let sc: f32 = 0.0; let sr: f32 = 0.0
+    let scc: f32 = 0.0; let scr: f32 = 0.0; let srr: f32 = 0.0
+    let sx: f32 = 0.0; let scx: f32 = 0.0; let srx: f32 = 0.0
+    let sy: f32 = 0.0; let scy: f32 = 0.0; let sry: f32 = 0.0
+    let matched: u64 = 0u64
+    let m_idx: [u64; 9] = [999999u64; 9]
+    let nb = blobs.len
+
+    for r in 0..3u64 {
+        let rf = r.to_f32()
+        for c in 0..3u64 {
+            let cf = c.to_f32()
+            let gx = ox0 + cf * ux0 + rf * vx0
+            let gy = oy0 + cf * uy0 + rf * vy0
+            let best_d2 = tol2
+            let best_i: u64 = 999999u64
+            let i = lower_bound_y(blobs, gy - tol)
+            let y_hi = gy + tol
+            while i < nb {
+                let b = blobs[i]
+                if b.cy > y_hi { break }
+                if b.sz >= lo_sz && b.sz <= hi_sz {
+                    let dx = b.cx - gx
+                    if dx > -tol && dx < tol {
+                        let dy = b.cy - gy
+                        let d2 = dx * dx + dy * dy
+                        if d2 < best_d2 { best_d2 = d2; best_i = i }
+                    }
+                }
+                i += 1u64
+            }
+            if best_i < nb {
+                let b = blobs[best_i]
+                m_idx[r * 3u64 + c] = best_i
+                matched += 1u64
+                s1 += 1.0; sc += cf; sr += rf
+                scc += cf * cf; scr += cf * rf; srr += rf * rf
+                sx += b.cx; scx += cf * b.cx; srx += rf * b.cx
+                sy += b.cy; scy += cf * b.cy; sry += rf * b.cy
+            }
+        }
+    }
+
+    if matched < 4u64 {
+        return (ox0, oy0, ux0, uy0, vx0, vy0, matched, -1e9, false)
+    }
+
+    let fx = ox0; let fy = oy0
+    let fux = ux0; let fuy = uy0
+    let fvx = vx0; let fvy = vy0
+    let mat: [f32; 9] = [s1, sc, sr, sc, scc, scr, sr, scr, srr]
+    if solve3x3(mat, [sx, scx, srx]) is .Some((nox, nux, nvx)) {
+        if solve3x3(mat, [sy, scy, sry]) is .Some((noy, nuy, nvy)) {
+            let u_l = sqrt_f32(nux * nux + nuy * nuy)
+            let v_l = sqrt_f32(nvx * nvx + nvy * nvy)
+            let cross = abs_f32(nux * nvy - nuy * nvx)
+            if u_l > 9.0 && v_l > 9.0 && u_l / v_l > 0.54 && u_l / v_l < 1.85 && cross > 0.56 * u_l * v_l {
+                fx = nox; fy = noy; fux = nux; fuy = nuy; fvx = nvx; fvy = nvy
+            }
+        }
+    }
+
+    let u_l = sqrt_f32(fux * fux + fuy * fuy)
+    let v_l = sqrt_f32(fvx * fvx + fvy * fvy)
+    let cross = abs_f32(fux * fvy - fuy * fvx)
+    if u_l < 9.0 || v_l < 9.0 {
+        return (fx, fy, fux, fuy, fvx, fvy, matched, -1e9, false)
+    }
+    let avg_step = (u_l + v_l) * 0.5
+    let aspect = if u_l < v_l { u_l / v_l } else { v_l / u_l }
+    let ortho = cross / (u_l * v_l)
+
+    let err_sq_sum: f32 = 0.0
+    let sz_sum: f32 = 0.0
+    let sz_min: f32 = 1e9
+    let sz_max: f32 = 0.0
+    for r in 0..3u64 {
+        let rf = r.to_f32()
+        for c in 0..3u64 {
+            let bi = m_idx[r * 3u64 + c]
+            if bi >= nb { continue }
+            let b = blobs[bi]
+            let cf = c.to_f32()
+            let ex = b.cx - (fx + cf * fux + rf * fvx)
+            let ey = b.cy - (fy + cf * fuy + rf * fvy)
+            err_sq_sum += ex * ex + ey * ey
+            sz_sum += b.sz
+            if b.sz < sz_min { sz_min = b.sz }
+            if b.sz > sz_max { sz_max = b.sz }
+        }
+    }
+    let rms_norm = sqrt_f32(err_sq_sum / matched.to_f32()) / avg_step
+    let sz_mean = sz_sum / matched.to_f32()
+    let sz_spread = if sz_mean > 1.0 { (sz_max - sz_min) / sz_mean } else { 1.0 }
+
+    let score = matched.to_f32() * 12.0 + aspect * 7.0 + ortho * 6.0 - rms_norm * 30.0 - sz_spread * 6.0
+    let frontal_lock = matched == 9u64 && aspect > 0.88 && ortho > 0.94 && rms_norm < 0.055
+    (fx, fy, fux, fuy, fvx, fvy, matched, score, frontal_lock)
+}
+
+/// Canonicalize `(ox, oy, ux, uy, vx, vy)`:
+/// - When `prev.found` is true, picks the 90-deg lattice orientation closest to `(prev.u, prev.v)` so
+///   rotating the cube past 45 deg NEVER flip-flops corners or warps the AR box!
+/// - Otherwise aligns `u` roughly right (+X) and `v` roughly down (+Y).
+priv fn canonicalize_lattice_near(
+    ox: f32, oy: f32, ux: f32, uy: f32, vx: f32, vy: f32,
+    prev: DetectedFace,
+) -> (f32, f32, f32, f32, f32, f32) {
+    let mx = ox + ux + vx
+    let my = oy + uy + vy
+    let (au_x, au_y, av_x, av_y) = if ux * vy - uy * vx < 0.0 {
+        (vx, vy, ux, uy)
+    } else {
+        (ux, uy, vx, vy)
+    }
+    let cands: [(f32, f32, f32, f32); 4] = [
+        (au_x, au_y, av_x, av_y),
+        (av_x, av_y, -au_x, -au_y),
+        (-au_x, -au_y, -av_x, -av_y),
+        (-av_x, -av_y, au_x, au_y),
+    ]
+    let best_k: u64 = 0u64
+    let best_score: f32 = -1e30
+    for k in 0..4u64 {
+        let sc = if prev.found {
+            cands[k].0 * prev.ux + cands[k].1 * prev.uy + cands[k].2 * prev.vx + cands[k].3 * prev.vy
+        } else {
+            cands[k].0 + cands[k].3
+        }
+        if sc > best_score { best_score = sc; best_k = k }
+    }
+    let fu_x = cands[best_k].0; let fu_y = cands[best_k].1
+    let fv_x = cands[best_k].2; let fv_y = cands[best_k].3
+    (mx - fu_x - fv_x, my - fu_y - fv_y, fu_x, fu_y, fv_x, fv_y)
+}
+
+/// Verify and sample a detected 3x3 cube lattice directly on the full-res RGBA8 webcam frame.
+priv fn evaluate_lattice_fullres(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    ox: f32, oy: f32,
+    ux: f32, uy: f32,
+    vx: f32, vy: f32,
+    matched_blobs: u64,
+    anchors: [Lab; 6],
+    calibrated: [bool; 6],
+    prev: DetectedFace,
+) -> DetectedFace {
+    let out = DetectedFace {}
+    let (cox, coy, cux, cuy, cvx, cvy) = canonicalize_lattice_near(ox, oy, ux, uy, vx, vy, prev)
+
+    let c00x = cox - 0.5 * cux - 0.5 * cvx; let c00y = coy - 0.5 * cuy - 0.5 * cvy
+    let c01x = cox + 2.5 * cux - 0.5 * cvx; let c01y = coy + 2.5 * cuy - 0.5 * cvy
+    let c10x = cox - 0.5 * cux + 2.5 * cvx; let c10y = coy - 0.5 * cuy + 2.5 * cvy
+    let c11x = cox + 2.5 * cux + 2.5 * cvx; let c11y = coy + 2.5 * cuy + 2.5 * cvy
+
+    let wf = w.to_f32(); let hf = h.to_f32(); let margin: f32 = 3.0
+    if c00x < margin || c00y < margin || c00x > wf - margin || c00y > hf - margin { return out }
+    if c01x < margin || c01y < margin || c01x > wf - margin || c01y > hf - margin { return out }
+    if c10x < margin || c10y < margin || c10x > wf - margin || c10y > hf - margin { return out }
+    if c11x < margin || c11y < margin || c11x > wf - margin || c11y > hf - margin { return out }
+
+    let q = sample_quad_reticle(rgba, w, h, c00x, c00y, c01x, c01y, c10x, c10y, anchors, calibrated)
+    if !q.is_cube_face { return out }
+
+    let valid_tiles: u64 = 0u64
+    for i in 0..9u64 {
+        let c = q.reading.rgb[i]
+        if is_plastic_color(c.r, c.g, c.b) { valid_tiles += 1u64 }
+    }
+    if valid_tiles < 7u64 { return out }
+
+    out.found = true
+    out.ox = cox; out.oy = coy
+    out.ux = cux; out.uy = cuy
+    out.vx = cvx; out.vy = cvy
+    out.c00x = c00x; out.c00y = c00y
+    out.c01x = c01x; out.c01y = c01y
+    out.c11x = c11x; out.c11y = c11y
+    out.c10x = c10x; out.c10y = c10y
+    out.matched_blobs = matched_blobs
+    out.quality = q.quality * 0.65 + (matched_blobs.to_f32() / 9.0) * 0.35
+    out.reading = q.reading
+    out
+}
+
+/// Fast sorted-Y lattice hit counter with early-abort pruning!
+priv fn count_lattice_hits(
+    blobs: [StickerBlob],
+    ox: f32, oy: f32,
+    ux: f32, uy: f32,
+    vx: f32, vy: f32,
+    step_len: f32,
+    min_hits: u64,
+) -> u64 {
+    let tol = step_len * 0.35
+    let tol2 = tol * tol
+    let lo_sz = step_len * 0.35
+    let hi_sz = step_len * 1.42
+    let hits: u64 = 0u64
+    let checked: u64 = 0u64
+    let nb = blobs.len
+    for gr in 0..3u64 {
+        let grf = gr.to_f32()
+        for gc in 0..3u64 {
+            let gcf = gc.to_f32()
+            let gx = ox + gcf * ux + grf * vx
+            let gy = oy + gcf * uy + grf * vy
+            let k = lower_bound_y(blobs, gy - tol)
+            let y_hi = gy + tol
+            while k < nb {
+                let bk = blobs[k]
+                if bk.cy > y_hi { break }
+                if bk.sz >= lo_sz && bk.sz <= hi_sz {
+                    let dx = bk.cx - gx
+                    if dx > -tol && dx < tol {
+                        let dy = bk.cy - gy
+                        if dx * dx + dy * dy < tol2 {
+                            hits += 1u64
+                            break
+                        }
+                    }
+                }
+                k += 1u64
+            }
+            checked += 1u64
+            if hits + (9u64 - checked) < min_hits { return hits }
+        }
+    }
+    hits
+}
+
+/// Step 1: Mark plastic low-gradient pixels with `open_mark` inside unified `visited` buffer!
+/// Hot path uses `@overflow(wrap)` and writes ONLY matching pixels (zero writes on dark/edge background!).
+@overflow(wrap)
+priv fn mark_plastic_interiors(
+    mut visited: [u32],
+    rgba: [u8],
+    w: u64,
+    gw: u64,
+    gh: u64,
+    ds: u64,
+    open_mark: u32,
+) {
+    let row_bytes = w * 4u64
+    let step_bytes = ds * 4u64
+    let v_off = row_bytes * ds
+    let grad_lim: i32 = 50i32
+    for gy in 1..(gh - 1u64) {
+        let m_row = gy * gw
+        let p = (gy * ds) * row_bytes + step_bytes
+        for gx in 1..(gw - 1u64) {
+            let cr = rgba[p]; let cg = rgba[p + 1u64]; let cb = rgba[p + 2u64]
+            if is_plastic_color(cr, cg, cb) {
+                let ci_r = cr.to_i32(); let ci_g = cg.to_i32(); let ci_b = cb.to_i32()
+                let pl = p - step_bytes
+                if iabs(ci_r - rgba[pl].to_i32()) + iabs(ci_g - rgba[pl + 1u64].to_i32()) + iabs(ci_b - rgba[pl + 2u64].to_i32()) < grad_lim {
+                    let pr = p + step_bytes
+                    if iabs(ci_r - rgba[pr].to_i32()) + iabs(ci_g - rgba[pr + 1u64].to_i32()) + iabs(ci_b - rgba[pr + 2u64].to_i32()) < grad_lim {
+                        let pu = p - v_off
+                        if iabs(ci_r - rgba[pu].to_i32()) + iabs(ci_g - rgba[pu + 1u64].to_i32()) + iabs(ci_b - rgba[pu + 2u64].to_i32()) < grad_lim {
+                            let pd = p + v_off
+                            if iabs(ci_r - rgba[pd].to_i32()) + iabs(ci_g - rgba[pd + 1u64].to_i32()) + iabs(ci_b - rgba[pd + 2u64].to_i32()) < grad_lim {
+                                visited[m_row + gx] = open_mark
+                            }
+                        }
+                    }
+                }
+            }
+            p += step_bytes
+        }
+    }
+}
+
+/// Step 2: Zero-alloc, ZERO-DIVISION L1-cache-hot LIFO DFS component extractor!
+/// - When a component exceeds `max_area` (e.g. a bright white wall), switches immediately to
+///   a blazing-fast RGBA-free flood drain that marks the wall done in ONE pass with zero fake blobs!
+@overflow(wrap)
+priv fn extract_sticker_blobs(
+    mut visited: [u32],
+    mut stack: Vec<u32>,
+    mut blobs: Vec<StickerBlob>,
+    rgba: [u8],
+    w: u64,
+    gw: u64,
+    gh: u64,
+    ds: u64,
+    open_mark: u32,
+    done_mark: u32,
+) {
+    let n_pix = gw * gh
+    let min_area: u64 = if ds == 1u64 { 20u64 } else { 6u64 }
+    let max_area: u64 = n_pix / 22u64
+    let dsf = ds.to_f32()
+    let erode_comp = dsf * 2.5
+    let row_bytes = w * 4u64
+    let step_bytes = ds * 4u64
+    let cd_lim: i32 = 72i32
+    let unit_stride = (ds == 1u64 && gw == w)
+
+    for sy0 in 1..(gh - 1u64) {
+        let row_idx = sy0 * gw
+        for sx0 in 1..(gw - 1u64) {
+            let start = row_idx + sx0
+            if visited[start] != open_mark { continue }
+
+            visited[start] = done_mark
+            stack.clear()
+            stack.push((sy0.to_u32() << 16u32) | sx0.to_u32())
+
+            let sp = if unit_stride { start << 2u64 } else { (sy0 * ds) * row_bytes + sx0 * step_bytes }
+            let sr_seed = rgba[sp].to_i32()
+            let sg_seed = rgba[sp + 1u64].to_i32()
+            let sb_seed = rgba[sp + 2u64].to_i32()
+
+            let min_x = sx0; let max_x = sx0
+            let min_y = sy0; let max_y = sy0
+            let sum_x: u64 = 0u64; let sum_y: u64 = 0u64
+            let area: u64 = 0u64
+            let oversized = false
+
+            while stack.len() > 0u64 {
+                let last = stack.len() - 1u64
+                let packed = stack[last]
+                stack.truncate(last)
+
+                let cx = (packed & 65535u32).to_u64()
+                let cy = (packed >> 16u32).to_u64()
+                let cur = cy * gw + cx
+
+                if oversized {
+                    // Ultra-fast RGBA-free wall drain (stays 100% L1-hot in LIFO stack!)
+                    let n0 = cur - 1u64
+                    if visited[n0] == open_mark { visited[n0] = done_mark; stack.push(packed - 1u32) }
+                    let n1 = cur + 1u64
+                    if visited[n1] == open_mark { visited[n1] = done_mark; stack.push(packed + 1u32) }
+                    let n2 = cur - gw
+                    if visited[n2] == open_mark { visited[n2] = done_mark; stack.push(packed - 65536u32) }
+                    let n3 = cur + gw
+                    if visited[n3] == open_mark { visited[n3] = done_mark; stack.push(packed + 65536u32) }
+                    continue
+                }
+
+                area += 1u64
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
+                sum_x += cx; sum_y += cy
+                if area > max_area {
+                    oversized = true
+                    let n0 = cur - 1u64
+                    if visited[n0] == open_mark { visited[n0] = done_mark; stack.push(packed - 1u32) }
+                    let n1 = cur + 1u64
+                    if visited[n1] == open_mark { visited[n1] = done_mark; stack.push(packed + 1u32) }
+                    let n2 = cur - gw
+                    if visited[n2] == open_mark { visited[n2] = done_mark; stack.push(packed - 65536u32) }
+                    let n3 = cur + gw
+                    if visited[n3] == open_mark { visited[n3] = done_mark; stack.push(packed + 65536u32) }
+                    continue
+                }
+
+                let n0 = cur - 1u64
+                if visited[n0] == open_mark {
+                    let np = if unit_stride { n0 << 2u64 } else { (cy * ds) * row_bytes + (cx - 1u64) * step_bytes }
+                    if iabs(rgba[np].to_i32() - sr_seed) + iabs(rgba[np + 1u64].to_i32() - sg_seed) + iabs(rgba[np + 2u64].to_i32() - sb_seed) < cd_lim {
+                        visited[n0] = done_mark
+                        stack.push(packed - 1u32)
+                    }
+                }
+                let n1 = cur + 1u64
+                if visited[n1] == open_mark {
+                    let np = if unit_stride { n1 << 2u64 } else { (cy * ds) * row_bytes + (cx + 1u64) * step_bytes }
+                    if iabs(rgba[np].to_i32() - sr_seed) + iabs(rgba[np + 1u64].to_i32() - sg_seed) + iabs(rgba[np + 2u64].to_i32() - sb_seed) < cd_lim {
+                        visited[n1] = done_mark
+                        stack.push(packed + 1u32)
+                    }
+                }
+                let n2 = cur - gw
+                if visited[n2] == open_mark {
+                    let np = if unit_stride { n2 << 2u64 } else { ((cy - 1u64) * ds) * row_bytes + cx * step_bytes }
+                    if iabs(rgba[np].to_i32() - sr_seed) + iabs(rgba[np + 1u64].to_i32() - sg_seed) + iabs(rgba[np + 2u64].to_i32() - sb_seed) < cd_lim {
+                        visited[n2] = done_mark
+                        stack.push(packed - 65536u32)
+                    }
+                }
+                let n3 = cur + gw
+                if visited[n3] == open_mark {
+                    let np = if unit_stride { n3 << 2u64 } else { ((cy + 1u64) * ds) * row_bytes + cx * step_bytes }
+                    if iabs(rgba[np].to_i32() - sr_seed) + iabs(rgba[np + 1u64].to_i32() - sg_seed) + iabs(rgba[np + 2u64].to_i32() - sb_seed) < cd_lim {
+                        visited[n3] = done_mark
+                        stack.push(packed + 65536u32)
+                    }
+                }
+            }
+
+            if oversized || area < min_area || area > max_area { continue }
+
+            let bw = (max_x - min_x + 1u64).to_f32()
+            let bh = (max_y - min_y + 1u64).to_f32()
+            let aspect = bw / bh
+            let fill = area.to_f32() / (bw * bh)
+            if fill < 0.42 { continue }
+
+            if aspect >= 0.54 && aspect <= 1.85 {
+                let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
+                blobs.push(StickerBlob {
+                    cx: (sum_x.to_f32() / area.to_f32()) * dsf
+                    cy: (sum_y.to_f32() / area.to_f32()) * dsf
+                    sz
+                })
+            } else if aspect > 1.85 && aspect <= 2.55 && fill >= 0.56 {
+                let sz = bh * dsf + erode_comp
+                let cy = (min_y.to_f32() + bh * 0.5) * dsf
+                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.25) * dsf, cy, sz })
+                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.75) * dsf, cy, sz })
+            } else if aspect > 2.55 && aspect <= 3.65 && fill >= 0.54 {
+                let sz = bh * dsf + erode_comp
+                let cy = (min_y.to_f32() + bh * 0.5) * dsf
+                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.1667) * dsf, cy, sz })
+                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.5000) * dsf, cy, sz })
+                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.8333) * dsf, cy, sz })
+            } else if aspect >= 0.39 && aspect < 0.54 && fill >= 0.56 {
+                let sz = bw * dsf + erode_comp
+                let cx = (min_x.to_f32() + bw * 0.5) * dsf
+                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.25) * dsf, sz })
+                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.75) * dsf, sz })
+            } else if aspect >= 0.27 && aspect < 0.39 && fill >= 0.54 {
+                let sz = bw * dsf + erode_comp
+                let cx = (min_x.to_f32() + bw * 0.5) * dsf
+                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.1667) * dsf, sz })
+                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.5000) * dsf, sz })
+                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.8333) * dsf, sz })
+            }
+            if blobs.len() >= 224u64 { return }
+        }
+    }
+}
+
+/// Ensure reusable scratch arrays match `(gw, gh)` (allocates ONCE on startup or camera switch!).
+priv fn ensure_scratch(mut det: CubeDetector, gw: u64, gh: u64) -> (u32, u32) {
+    let n = gw * gh
+    if det.gw != gw || det.gh != gh || det.visited.len() != n {
+        det.gw = gw
+        det.gh = gh
+        det.visited = Vec.filled<u32>(n, 0u32)
+        det.stamp = 1u32
+        det.stack = Vec.with_capacity<u32>(16384u64)
+        det.blobs = Vec.with_capacity<StickerBlob>(224u64)
+    } else {
+        if det.stamp >= 4294967290u32 {
+            for i in 0..n { det.visited[i] = 0u32 }
+            det.stamp = 1u32
+        } else {
+            det.stamp += 2u32
+        }
+        det.blobs.clear()
+    }
+    (det.stamp, det.stamp + 1u32)
+}
+
+/// Detect and track a Rubik's cube face ANYWHERE in the RGBA8 frame at NATIVE resolution (<= 720px)!
+/// Zero per-frame heap allocations; handles arm's-length cubes, 3D angled two-face views,
+/// bright white walls, cluttered rooms, stickerless 3-in-a-row bars, optical blur, and ISO noise.
+pub fn CubeDetector.detect(
+    mut d: CubeDetector,
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    anchors: [Lab; 6],
+    calibrated: [bool; 6],
+    prev: DetectedFace,
+) -> DetectedFace {
+    let empty = DetectedFace {}
+    if w < 64u64 || h < 64u64 || rgba.len() < w * h * 4u64 {
+        return empty
+    }
+
+    let ds: u64 = if w > 720u64 { 2u64 } else { 1u64 }
+    let gw = w / ds
+    let gh = h / ds
+    let (open_mark, done_mark) = ensure_scratch(mut d, gw, gh)
+
+    mark_plastic_interiors(mut d.visited, rgba, w, gw, gh, ds, open_mark)
+    extract_sticker_blobs(mut d.visited, mut d.stack, mut d.blobs, rgba, w, gw, gh, ds, open_mark, done_mark)
+
+    // 3. Sorted-Y perspective-aware 3x3 lattice search with geometric regularity & frontalness scoring!
+    sort_blobs_by_y(mut d.blobs)
+    let best_matched: u64 = 0u64
+    let best_score: f32 = -1e9
+    let best_frontal = false
+    let best_ox: f32 = 0.0; let best_oy: f32 = 0.0
+    let best_ux: f32 = 0.0; let best_uy: f32 = 0.0
+    let best_vx: f32 = 0.0; let best_vy: f32 = 0.0
+
+    let nb = d.blobs.len()
+    let min_step: f32 = 12.0
+    let max_step: f32 = (if w < h { w } else { h }).to_f32() * 0.34
+
+    // Try temporal tracking prediction first (rock-solid lock at 30fps!)
+    if prev.found {
+        let p_step = sqrt_f32(prev.ux * prev.ux + prev.uy * prev.uy)
+        let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr) = refine_affine_lattice(d.blobs, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, p_step)
+        if m >= 5u64 && sc > best_score {
+            best_matched = m; best_score = sc; best_frontal = fr
+            best_ox = rox; best_oy = roy
+            best_ux = rux; best_uy = ruy
+            best_vx = rvx; best_vy = rvy
+        }
+    }
+
+    if !best_frontal && nb >= 4u64 {
+        for i in 0..nb {
+            let a = d.blobs[i]
+            for j in (i + 1u64)..nb {
+                let b = d.blobs[j]
+                let dy = b.cy - a.cy
+                if dy > max_step { break }
+                // Every rotated 3x3 square has an axis in the first quadrant (dx >= 0, dy >= 0) -> 2x fewer pairs!
+                let dx = b.cx - a.cx
+                if dx < -2.0 || dx > max_step { continue }
+                let sr = a.sz / b.sz
+                if sr < 0.65 || sr > 1.54 { continue }
+                let dist = sqrt_f32(dx * dx + dy * dy)
+                if dist < min_step || dist > max_step { continue }
+                let avg_sz = (a.sz + b.sz) * 0.5
+                if dist < avg_sz * 0.80 || dist > avg_sz * 2.05 { continue }
+
+                // Find real 3rd perpendicular blob C within sorted Y-window (handles 3D tilt/shear!)
+                let vx = -dy
+                let vy = dx
+                let best_c_err: f32 = 1e30
+                let c_y_hi = a.cy + dist * 1.58
+                let ci = lower_bound_y(d.blobs, a.cy - dist * 1.58)
+                while ci < nb {
+                    let bc = d.blobs[ci]
+                    if bc.cy > c_y_hi { break }
+                    if ci != i && ci != j {
+                        let csr = a.sz / bc.sz
+                        if csr >= 0.62 && csr <= 1.62 {
+                            let cvx = bc.cx - a.cx
+                            let cvy = bc.cy - a.cy
+                            let vlen = sqrt_f32(cvx * cvx + cvy * cvy)
+                            if vlen >= dist * 0.58 && vlen <= dist * 1.55 {
+                                let cos_t = abs_f32(dx * cvx + dy * cvy) / (dist * vlen)
+                                if cos_t < 0.46 {
+                                    let err = cos_t + abs_f32(vlen / dist - 1.0) * 0.5
+                                    if err < best_c_err {
+                                        best_c_err = err
+                                        vx = cvx
+                                        vy = cvy
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ci += 1u64
+                }
+
+                let min_hits = if best_matched >= 6u64 { best_matched - 1u64 } else { 5u64 }
+                for row in 0..3u64 {
+                    let rf = row.to_f32()
+                    for col in 0..2u64 {
+                        let cf = col.to_f32()
+                        let ox = a.cx - cf * dx - rf * vx
+                        let oy = a.cy - cf * dy - rf * vy
+                        let hits = count_lattice_hits(d.blobs, ox, oy, dx, dy, vx, vy, dist, min_hits)
+                        if hits >= min_hits {
+                            let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr) = refine_affine_lattice(d.blobs, ox, oy, dx, dy, vx, vy, dist)
+                            if m >= 5u64 && sc > best_score {
+                                best_matched = m; best_score = sc; best_frontal = fr
+                                best_ox = rox; best_oy = roy
+                                best_ux = rux; best_uy = ruy
+                                best_vx = rvx; best_vy = rvy
+                            }
+                        }
+                    }
+                }
+                if best_frontal { break }
+            }
+            if best_frontal { break }
+        }
+    }
+
+    if best_matched < 5u64 {
+        if prev.found && d.miss_frames < 3u64 {
+            let p_eval = evaluate_lattice_fullres(rgba, w, h, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, 4u64, anchors, calibrated, prev)
+            if p_eval.found && p_eval.quality > 0.48 {
+                d.miss_frames += 1u64
+                return p_eval
+            }
+        }
+        d.miss_frames = 0u64
+        d.pending_ok = false
+        return empty
+    }
+
+    // Align continuously to `prev` orientation (eliminates 45-deg flip-flop jank!), then apply
+    // velocity-adaptive deadband smoothing BEFORE sampling colors so AR quad & stickers stay 100% synced!
+    let (sox, soy, sux, suy, svx, svy) = canonicalize_lattice_near(best_ox, best_oy, best_ux, best_uy, best_vx, best_vy, prev)
+    if prev.found {
+        let cur_mx = sox + sux + svx; let cur_my = soy + suy + svy
+        let prv_mx = prev.ox + prev.ux + prev.vx; let prv_my = prev.oy + prev.uy + prev.vy
+        let step_l = sqrt_f32(sux * sux + suy * suy)
+        let d_pos = sqrt_f32((cur_mx - prv_mx) * (cur_mx - prv_mx) + (cur_my - prv_my) * (cur_my - prv_my))
+        let d_vec = abs_f32(sux - prev.ux) + abs_f32(suy - prev.uy) + abs_f32(svx - prev.vx) + abs_f32(svy - prev.vy)
+        let motion = if d_pos > d_vec * 0.5 { d_pos } else { d_vec * 0.5 }
+        if d_pos < step_l * 0.85 {
+            // Velocity-adaptive One-Euro deadband: pin-still when steady (<1.25px), snappy when hand moves!
+            let alpha: f32 = if motion < 1.25 {
+                0.14
+            } else if motion < 8.0 {
+                0.18 + ((motion - 1.25) / 6.75) * 0.54
+            } else {
+                0.86
+            }
+            let beta: f32 = 1.0 - alpha
+            sox = sox * alpha + prev.ox * beta
+            soy = soy * alpha + prev.oy * beta
+            sux = sux * alpha + prev.ux * beta
+            suy = suy * alpha + prev.uy * beta
+            svx = svx * alpha + prev.vx * beta
+            svy = svy * alpha + prev.vy * beta
+        }
+    }
+
+    let det = evaluate_lattice_fullres(rgba, w, h, sox, soy, sux, suy, svx, svy, best_matched, anchors, calibrated, prev)
+    if !det.found {
+        if prev.found && d.miss_frames < 3u64 {
+            let p_eval = evaluate_lattice_fullres(rgba, w, h, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, 4u64, anchors, calibrated, prev)
+            if p_eval.found && p_eval.quality > 0.48 {
+                d.miss_frames += 1u64
+                return p_eval
+            }
+        }
+        d.miss_frames = 0u64
+        d.pending_ok = false
+        return empty
+    }
+
+    // Acquire hysteresis: lock instantly on high-confidence 6+ blob detections, require 2 consistent frames
+    // for marginal 5-blob detections so random clutter never blinks an AR box for 1 frame!
+    if !prev.found && (best_matched < 6u64 || det.quality < 0.55) {
+        let mx = det.ox + det.ux + det.vx
+        let my = det.oy + det.uy + det.vy
+        let step_l = sqrt_f32(det.ux * det.ux + det.uy * det.uy)
+        let consistent = d.pending_ok && abs_f32(mx - d.pending_cx) < step_l * 0.45 && abs_f32(my - d.pending_cy) < step_l * 0.45
+        d.pending_ok = true
+        d.pending_cx = mx
+        d.pending_cy = my
+        if !consistent { return empty }
+    }
+
+    d.miss_frames = 0u64
+    d.pending_ok = false
+    det
+}

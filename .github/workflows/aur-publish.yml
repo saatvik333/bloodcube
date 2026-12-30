@@ -1,0 +1,101 @@
+name: Publish to AUR
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Published GitHub release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+    secrets:
+      AUR_USERNAME:
+        required: false
+      AUR_EMAIL:
+        required: false
+      AUR_SSH_PRIVATE_KEY:
+        required: false
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: aur-publish
+  cancel-in-progress: false
+
+jobs:
+  aur-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check AUR credentials
+        id: creds
+        env:
+          HAS_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
+          HAS_USER: ${{ secrets.AUR_USERNAME != '' }}
+          HAS_EMAIL: ${{ secrets.AUR_EMAIL != '' }}
+        run: |
+          if [ "$HAS_KEY" = "true" ] && [ "$HAS_USER" = "true" ] && [ "$HAS_EMAIL" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping AUR publish: configure AUR_USERNAME, AUR_EMAIL, and AUR_SSH_PRIVATE_KEY repository secrets."
+          fi
+
+      - name: Generate PKGBUILD from release SHA256SUMS
+        if: steps.creds.outputs.ready == 'true'
+        id: pkg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "workflow_call" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REL_TAG"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "error: invalid release tag: $TAG" >&2; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+          ARCHIVE="bloodcube-${VERSION}-linux-x86_64.tar.gz"
+          SUMS_URL="https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS"
+          curl -fsSL --proto '=https' --tlsv1.2 "$SUMS_URL" -o SHA256SUMS
+          SHA256="$(awk -v name="$ARCHIVE" '$2 == name || $2 == ("*" name) { print $1; exit }' SHA256SUMS)"
+          if [ -z "$SHA256" ]; then
+            echo "error: checksum for $ARCHIVE not found in $SUMS_URL" >&2
+            exit 1
+          fi
+          sed \
+            -e "s/@VERSION@/${VERSION}/g" \
+            -e "s/@SHA256@/${SHA256}/g" \
+            packaging/aur/PKGBUILD.in > PKGBUILD
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish bloodcube-bin to AUR
+        if: steps.creds.outputs.ready == 'true'
+        uses: KSXGitHub/github-actions-deploy-aur@abe8ac26b51011c88be58c8809fd2ac674068ea5 # v4.1.2
+        with:
+          pkgname: bloodcube-bin
+          pkgbuild: ./PKGBUILD
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "Update bloodcube-bin to ${{ steps.pkg.outputs.tag }}"
+          force_push: false

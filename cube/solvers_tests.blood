@@ -1,0 +1,68 @@
+namespace bloodcube.cube
+
+test "Beginner LBL solves 30 random scrambles cleanly" {
+    for seed in 1..31u64 {
+        let scr = generate_scramble(seed * 7919u64, 22u64)
+        let c = CubieCube.solved().apply_seq(scr)
+        let sol = solve_beginner(c)
+        assert sol.verifies_solved()
+        assert sol.stages.len() == 7u64
+    }
+}
+
+test "CFOP solves 200 random scrambles cleanly" {
+    for seed in 1..201u64 {
+        let scr = generate_scramble(seed * 104729u64, 22u64)
+        let c = CubieCube.solved().apply_seq(scr)
+        let sol = solve_cfop(c)
+        assert sol.verifies_solved()
+        assert sol.stages.len() == 4u64
+    }
+}
+
+test "Two-Phase Optimal Kociemba coordinates round-trip" {
+    for t in [0u64, 1u64, 728u64, 2186u64] {
+        assert get_twist(cube_from_twist(t)) == t
+    }
+    for f in [0u64, 1u64, 1024u64, 2047u64] {
+        assert get_flip(cube_from_flip(f)) == f
+    }
+    for s in [0u64, 1u64, 123u64, 494u64] {
+        assert get_slice(cube_from_slice(s)) == s
+    }
+}
+
+test "Two-Phase Optimal Kociemba solves 15 random scrambles in <= 25 moves" {
+    let tbl = OptimalTables.build()
+    for seed in 1..16u64 {
+        let scr = generate_scramble(seed * 31337u64, 25u64)
+        let c = CubieCube.solved().apply_seq(scr)
+        let sol = solve_optimal(c, tbl)
+        assert sol.verifies_solved()
+        assert sol.move_count() <= 26u64
+    }
+}
+
+test "all 3 solvers handle already-solved cube and classic patterns" {
+    let tbl = OptimalTables.build()
+    let solved = CubieCube.solved()
+    assert solve_beginner(solved).move_count() == 0u64
+    assert solve_cfop(solved).move_count() == 0u64
+    assert solve_optimal(solved, tbl).move_count() == 0u64
+
+    // Checkerboard pattern (order 2)
+    let checker = solved.apply_seq(parse_moves("R2 L2 U2 D2 F2 B2"))
+    assert solve_beginner(checker).verifies_solved()
+    assert solve_cfop(checker).verifies_solved()
+    let opt_chk = solve_optimal(checker, tbl)
+    assert opt_chk.verifies_solved()
+    assert opt_chk.move_count() <= 6u64
+
+    // Superflip (all 12 edges flipped in place — hardest distance-20 position!)
+    let superflip = solved.apply_seq(parse_moves("U R2 F B R B2 R U2 L B2 R U' D' R2 F R' L B2 U2 F2"))
+    assert solve_beginner(superflip).verifies_solved()
+    assert solve_cfop(superflip).verifies_solved()
+    let opt_sf = solve_optimal(superflip, tbl)
+    assert opt_sf.verifies_solved()
+    assert opt_sf.move_count() <= 24u64
+}

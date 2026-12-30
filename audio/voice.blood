@@ -1,0 +1,193 @@
+namespace bloodcube.audio
+
+// Cross-platform non-blocking WAV voice player.
+// Linux: pw-play -> paplay -> aplay; macOS: afplay; Windows: PowerShell Media.SoundPlayer.
+// Linear IoChild ownership guarantees zero leaked or overlapping audio processes.
+
+pub const SPEAK_SOLVED: u8 = 254u8
+pub const SPEAK_STOP: u8 = 255u8
+
+pub struct VoicePlayer {
+    pub voice_dir: str = ""
+    pub active: Option<std.sys.IoChild> = .None
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn dir_has_clips(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    file_exists(std.path.join(dir, "mv_00.wav"))
+}
+
+pub fn resolve_voice_dir_from(
+    exe_opt: Option<str>,
+    env_override: Option<str>,
+    xdg_data_home: Option<str>,
+    cwd_fallback: str,
+) -> str needs { std.sys.Fs } {
+    if env_override is .Some(dir) {
+        if dir_has_clips(dir) { return dir.clone() }
+    }
+    if exe_opt is .Some(exe_path) {
+        let dir_opt: Option<str> = try {
+            .Some(std.path.parent(exe_path)?)
+        } catch {
+            NotFound => .None
+        }
+        if dir_opt is .Some(exe_dir) {
+            let beside = std.path.join(exe_dir, std.path.join("assets", "voice"))
+            if dir_has_clips(beside) { return beside }
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(exe_dir)?)
+            } catch {
+                NotFound => .None
+            }
+            if parent_opt is .Some(prefix_dir) {
+                // Covers both /usr/bin -> /usr/share/bloodcube/voice and ~/.local/bin -> ~/.local/share/bloodcube/voice.
+                let share_voice = std.path.join(prefix_dir, std.path.join("share", std.path.join("bloodcube", "voice")))
+                if dir_has_clips(share_voice) { return share_voice }
+                let share_assets = std.path.join(prefix_dir, std.path.join("share", std.path.join("bloodcube", std.path.join("assets", "voice"))))
+                if dir_has_clips(share_assets) { return share_assets }
+                let mac_res = std.path.join(prefix_dir, std.path.join("Resources", std.path.join("assets", "voice")))
+                if dir_has_clips(mac_res) { return mac_res }
+            }
+        }
+    }
+    if xdg_data_home is .Some(xdg) {
+        if !xdg.is_empty() {
+            let xdg_voice = std.path.join(xdg, std.path.join("bloodcube", "voice"))
+            if dir_has_clips(xdg_voice) { return xdg_voice }
+        }
+    }
+    if dir_has_clips("/usr/local/share/bloodcube/voice") { return "/usr/local/share/bloodcube/voice" }
+    if dir_has_clips("/usr/share/bloodcube/voice") { return "/usr/share/bloodcube/voice" }
+    if dir_has_clips(cwd_fallback) { return cwd_fallback.clone() }
+    ""
+}
+
+priv fn resolve_voice_dir() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let exe_opt: Option<str> = try {
+        .Some(std.os.self_path()?)
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+    resolve_voice_dir_from(
+        exe_opt,
+        std.sys.Env.var("BLOODCUBE_VOICE_DIR"),
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.path.join("assets", "voice"),
+    )
+}
+
+pub fn VoicePlayer.init() -> VoicePlayer needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    VoicePlayer { voice_dir: resolve_voice_dir(), active: .None }
+}
+
+pub fn VoicePlayer.available(vp: VoicePlayer) -> bool {
+    !vp.voice_dir.is_empty()
+}
+
+/// Immediately stop any currently speaking voice clip (idempotent, zero zombies).
+pub fn VoicePlayer.stop(mut vp: VoicePlayer) needs { std.sys.Process } {
+    let old = move vp.active
+    vp.active = .None
+    match move old {
+        .Some(child) => child.abort()
+        .None => {}
+    }
+}
+
+/// Consume and shut down the VoicePlayer cleanly at scope exit (`defer voice.destroy()`).
+pub fn VoicePlayer.destroy(move vp: VoicePlayer) needs { std.sys.Process } {
+    let owned = move vp
+    match move owned.active {
+        .Some(child) => child.abort()
+        .None => {}
+    }
+}
+
+/// Non-blocking check: reaps finished audio child and returns true while a clip is still speaking.
+pub fn VoicePlayer.poll_playing(mut vp: VoicePlayer) -> bool needs { std.sys.Process } {
+    let old = move vp.active
+    let (playing, next): (bool, Option<std.sys.IoChild>) = match move old {
+        .Some(child) => {
+            let done = try {
+                child.try_wait()? is .Some(_)
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            if done {
+                child.abort()
+                (false, .None)
+            } else {
+                (true, .Some(move child))
+            }
+        }
+        .None => (false, .None)
+    }
+    vp.active = move next
+    playing
+}
+
+priv fn spawn_player_cmd(prog: str, args: [str]) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn play_wav_path(mut vp: VoicePlayer, wav_path: str) needs { std.sys.Process, std.sys.Fs } {
+    let old = move vp.active
+    match move old {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+    if !file_exists(wav_path) {
+        vp.active = .None
+        return
+    }
+
+    let os_id = std.os.target_os()
+    let child: Option<std.sys.IoChild> = if os_id == 0u8 {
+        match move spawn_player_cmd("pw-play", [wav_path.clone()]) {
+            .Some(c) => .Some(move c)
+            .None => match move spawn_player_cmd("paplay", [wav_path.clone()]) {
+                .Some(c) => .Some(move c)
+                .None => spawn_player_cmd("aplay", ["-q", wav_path.clone()])
+            }
+        }
+    } else if os_id == 1u8 {
+        spawn_player_cmd("afplay", [wav_path.clone()])
+    } else {
+        let ps_cmd = "(New-Object Media.SoundPlayer '${wav_path}').PlaySync()"
+        spawn_player_cmd("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd])
+    }
+    vp.active = move child
+}
+
+priv fn move_clip_name(mv: u8) -> str {
+    if mv < 10u8 { "mv_0${mv}.wav" } else { "mv_${mv}.wav" }
+}
+
+/// Speak a move instruction (`0..17`), `"solved"` (`SPEAK_SOLVED`), or stop (`SPEAK_STOP`).
+pub fn VoicePlayer.speak(mut vp: VoicePlayer, code: u8) needs { std.sys.Process, std.sys.Fs } {
+    if code == SPEAK_STOP {
+        vp.stop()
+        return
+    }
+    if vp.voice_dir.is_empty() { return }
+    let file = if code == SPEAK_SOLVED {
+        "solved.wav"
+    } else if code < 18u8 {
+        move_clip_name(code)
+    } else {
+        return
+    }
+    play_wav_path(mut vp, std.path.join(vp.voice_dir, file))
+}

@@ -1,0 +1,772 @@
+namespace bloodcube.cube
+
+// Canonical face & color indices (Western WCA cube, Yellow-on-Top / White-on-Bottom):
+//   0 = U (Yellow / Top — Last Layer)
+//   1 = R (Orange / Right)
+//   2 = F (Green / Front)
+//   3 = D (White / Bottom — First Layer Cross)
+//   4 = L (Red / Left)
+//   5 = B (Blue / Back)
+// Holding White on bottom and Yellow on top eliminates mid-solve cube flips so every
+// beginner & CFOP algorithm (Sexy Move, Sune, OLL, PLL) runs cleanly on the Top (U) layer!
+pub const FACE_U: u8 = 0u8
+pub const FACE_R: u8 = 1u8
+pub const FACE_F: u8 = 2u8
+pub const FACE_D: u8 = 3u8
+pub const FACE_L: u8 = 4u8
+pub const FACE_B: u8 = 5u8
+
+// 18 standard outer-layer moves:
+//   face * 3 + power  where power: 0 = CW 90°, 1 = 180° (2), 2 = CCW 90° (')
+pub const MV_U: u8 = 0u8
+pub const MV_U2: u8 = 1u8
+pub const MV_UP: u8 = 2u8
+pub const MV_R: u8 = 3u8
+pub const MV_R2: u8 = 4u8
+pub const MV_RP: u8 = 5u8
+pub const MV_F: u8 = 6u8
+pub const MV_F2: u8 = 7u8
+pub const MV_FP: u8 = 8u8
+pub const MV_D: u8 = 9u8
+pub const MV_D2: u8 = 10u8
+pub const MV_DP: u8 = 11u8
+pub const MV_L: u8 = 12u8
+pub const MV_L2: u8 = 13u8
+pub const MV_LP: u8 = 14u8
+pub const MV_B: u8 = 15u8
+pub const MV_B2: u8 = 16u8
+pub const MV_BP: u8 = 17u8
+
+pub fn move_inverse(m: u8) -> u8 {
+    let f = m / 3u8
+    let p = m % 3u8
+    if p == 0u8 { f * 3u8 + 2u8 }
+    else if p == 2u8 { f * 3u8 }
+    else { m }
+}
+
+pub fn move_notation(m: u8) -> str {
+    match m {
+        0u8 => "U",   1u8 => "U2",  2u8 => "U'"
+        3u8 => "R",   4u8 => "R2",  5u8 => "R'"
+        6u8 => "F",   7u8 => "F2",  8u8 => "F'"
+        9u8 => "D",   10u8 => "D2", 11u8 => "D'"
+        12u8 => "L",  13u8 => "L2", 14u8 => "L'"
+        15u8 => "B",  16u8 => "B2", 17u8 => "B'"
+        _ => "?"
+    }
+}
+
+pub fn face_name(f: u8) -> str {
+    match f {
+        0u8 => "Top (Yellow)"
+        1u8 => "Right (Orange)"
+        2u8 => "Front (Green)"
+        3u8 => "Bottom (White)"
+        4u8 => "Left (Red)"
+        5u8 => "Back (Blue)"
+        _ => "Unknown"
+    }
+}
+
+pub fn color_name(c: u8) -> str {
+    match c {
+        0u8 => "Yellow"
+        1u8 => "Orange"
+        2u8 => "Green"
+        3u8 => "White"
+        4u8 => "Red"
+        5u8 => "Blue"
+        _ => "Unknown"
+    }
+}
+
+pub fn face_letter(f: u8) -> str {
+    match f {
+        0u8 => "U", 1u8 => "R", 2u8 => "F", 3u8 => "D", 4u8 => "L", 5u8 => "B", _ => "?"
+    }
+}
+
+/// Fingertrick coaching cue for each move.
+pub fn move_finger_cue(m: u8) -> str {
+    match m {
+        0u8 => "Flick top-back-right with right index finger"
+        1u8 => "Double-flick with right index then middle finger"
+        2u8 => "Flick top-back-left with left index finger"
+        3u8 => "Roll right wrist upward with thumb on front"
+        4u8 => "Quick 180° wrist turn on right face"
+        5u8 => "Pull right wrist downward toward yourself"
+        6u8 => "Push top-right front sticker down with right index"
+        7u8 => "Double push with right index + middle on front"
+        8u8 => "Lift bottom-right front sticker with right thumb"
+        9u8 => "Push bottom-back-left forward with left ring finger"
+        10u8 => "Double flick bottom with left ring + pinky"
+        11u8 => "Push bottom-back-right forward with right ring finger"
+        12u8 => "Roll left wrist downward toward yourself"
+        13u8 => "Quick 180° wrist turn on left face"
+        14u8 => "Roll left wrist upward away from you"
+        15u8 => "Pull top-back-right down with right index finger"
+        16u8 => "Double flick back with right index + middle"
+        17u8 => "Pull top-back-left down with left index finger"
+        _ => ""
+    }
+}
+
+/// Parse space-separated WCA move notation like "R U R' U' F2".
+pub fn parse_moves(seq: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let parts = seq.split(" ")
+    for raw in parts {
+        let tok = raw.trim()
+        if tok.is_empty() { continue }
+        let mv: Option<u8> = match tok {
+            "U" => .Some(MV_U),   "U2" => .Some(MV_U2), "U'" => .Some(MV_UP)
+            "R" => .Some(MV_R),   "R2" => .Some(MV_R2), "R'" => .Some(MV_RP)
+            "F" => .Some(MV_F),   "F2" => .Some(MV_F2), "F'" => .Some(MV_FP)
+            "D" => .Some(MV_D),   "D2" => .Some(MV_D2), "D'" => .Some(MV_DP)
+            "L" => .Some(MV_L),   "L2" => .Some(MV_L2), "L'" => .Some(MV_LP)
+            "B" => .Some(MV_B),   "B2" => .Some(MV_B2), "B'" => .Some(MV_BP)
+            _ => .None
+        }
+        if mv is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// Simplify a move sequence by merging same-face turns and commuting opposite faces (U/D, R/L, F/B).
+pub fn simplify_moves(moves: [u8]) -> Vec<u8> {
+    let res: Vec<u8> = []
+    for m in moves {
+        res.push(m)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let next: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < res.len() {
+            let cur = res[i]
+            if next.len() > 0u64 {
+                let last = next[next.len() - 1u64]
+                let f1 = last / 3u8
+                let f2 = cur / 3u8
+                if f1 == f2 {
+                    let q1 = (last % 3u8) + 1u8
+                    let q2 = (cur % 3u8) + 1u8
+                    let q = (q1 + q2) % 4u8
+                    let _ = next.pop() catch { NotFound => 0u8 }
+                    if q > 0u8 {
+                        next.push(f1 * 3u8 + (q - 1u8))
+                    }
+                    changed = true
+                    i += 1u64
+                    continue
+                }
+                // Canonical order for commuting opposite faces: U before D, R before L, F before B
+                if (f1 % 3u8) == (f2 % 3u8) && f1 > f2 {
+                    let _ = next.pop() catch { NotFound => 0u8 }
+                    next.push(cur)
+                    next.push(last)
+                    changed = true
+                    i += 1u64
+                    continue
+                }
+            }
+            next.push(cur)
+            i += 1u64
+        }
+        res = next
+    }
+    res
+}
+
+/// 54-sticker cube state. Indices 0..53 are faces U, R, F, D, L, B (9 stickers each).
+@derive(Copy, Eq)
+pub struct FaceletCube {
+    pub s: [u8; 54]
+}
+
+pub fn FaceletCube.solved() -> FaceletCube {
+    let arr: [u8; 54] = [0u8; 54]
+    for f in 0..6u64 {
+        for i in 0..9u64 {
+            arr[f * 9u64 + i] = f.to_u8()
+        }
+    }
+    FaceletCube { s: arr }
+}
+
+pub fn FaceletCube.is_solved(c: FaceletCube) -> bool {
+    for f in 0..6u64 {
+        let center = c.s[f * 9u64 + 4u64]
+        for i in 0..9u64 {
+            if c.s[f * 9u64 + i] != center { return false }
+        }
+    }
+    true
+}
+
+/// Cubie-level cube state: exact permutation and orientation of all 8 corners and 12 edges.
+@derive(Copy, Eq)
+pub struct CubieCube {
+    pub cp: [u8; 8]
+    pub co: [u8; 8]
+    pub ep: [u8; 12]
+    pub eo: [u8; 12]
+}
+
+pub fn CubieCube.solved() -> CubieCube {
+    CubieCube {
+        cp: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+        co: [0u8; 8]
+        ep: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+        eo: [0u8; 12]
+    }
+}
+
+pub fn CubieCube.is_solved(c: CubieCube) -> bool {
+    for i in 0..8u64 {
+        if c.cp[i] != i.to_u8() || c.co[i] != 0u8 { return false }
+    }
+    for i in 0..12u64 {
+        if c.ep[i] != i.to_u8() || c.eo[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Compose two cube states: `a.mul(b)` applies `b` after `a`.
+pub fn CubieCube.mul(a: CubieCube, b: CubieCube) -> CubieCube {
+    let cp: [u8; 8] = [0u8; 8]
+    let co: [u8; 8] = [0u8; 8]
+    let ep: [u8; 12] = [0u8; 12]
+    let eo: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 {
+        let src = b.cp[i].to_u64()
+        cp[i] = a.cp[src]
+        co[i] = (a.co[src] + b.co[i]) % 3u8
+    }
+    for i in 0..12u64 {
+        let src = b.ep[i].to_u64()
+        ep[i] = a.ep[src]
+        eo[i] = (a.eo[src] + b.eo[i]) % 2u8
+    }
+    CubieCube { cp, co, ep, eo }
+}
+
+/// Inverse cube state (`c.mul(c.inv()) == solved`).
+pub fn CubieCube.inv(c: CubieCube) -> CubieCube {
+    let cp: [u8; 8] = [0u8; 8]
+    let co: [u8; 8] = [0u8; 8]
+    let ep: [u8; 12] = [0u8; 12]
+    let eo: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 {
+        let dst = c.cp[i].to_u64()
+        cp[dst] = i.to_u8()
+        co[dst] = (3u8 - c.co[i]) % 3u8
+    }
+    for i in 0..12u64 {
+        let dst = c.ep[i].to_u64()
+        ep[dst] = i.to_u8()
+        eo[dst] = c.eo[i]
+    }
+    CubieCube { cp, co, ep, eo }
+}
+
+/// Quarter-turn (CW 90°) cubie delta for face `0..5` (U, R, F, D, L, B).
+pub fn basic_move(face: u8) -> CubieCube {
+    match face {
+        0u8 => CubieCube { // U
+            cp: [3u8, 0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8]
+            co: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            ep: [3u8, 0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+            eo: [0u8; 12]
+        }
+        1u8 => CubieCube { // R
+            cp: [4u8, 1u8, 2u8, 0u8, 7u8, 5u8, 6u8, 3u8]
+            co: [2u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 2u8]
+            ep: [8u8, 1u8, 2u8, 3u8, 11u8, 5u8, 6u8, 7u8, 4u8, 9u8, 10u8, 0u8]
+            eo: [0u8; 12]
+        }
+        2u8 => CubieCube { // F
+            cp: [1u8, 5u8, 2u8, 3u8, 0u8, 4u8, 6u8, 7u8]
+            co: [1u8, 2u8, 0u8, 0u8, 2u8, 1u8, 0u8, 0u8]
+            ep: [0u8, 9u8, 2u8, 3u8, 4u8, 8u8, 6u8, 7u8, 1u8, 5u8, 10u8, 11u8]
+            eo: [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8]
+        }
+        3u8 => CubieCube { // D
+            cp: [0u8, 1u8, 2u8, 3u8, 5u8, 6u8, 7u8, 4u8]
+            co: [0u8; 8]
+            ep: [0u8, 1u8, 2u8, 3u8, 5u8, 6u8, 7u8, 4u8, 8u8, 9u8, 10u8, 11u8]
+            eo: [0u8; 12]
+        }
+        4u8 => CubieCube { // L
+            cp: [0u8, 2u8, 6u8, 3u8, 4u8, 1u8, 5u8, 7u8]
+            co: [0u8, 1u8, 2u8, 0u8, 0u8, 2u8, 1u8, 0u8]
+            ep: [0u8, 1u8, 10u8, 3u8, 4u8, 5u8, 9u8, 7u8, 8u8, 2u8, 6u8, 11u8]
+            eo: [0u8; 12]
+        }
+        _ => CubieCube { // B (5)
+            cp: [0u8, 1u8, 3u8, 7u8, 4u8, 5u8, 2u8, 6u8]
+            co: [0u8, 0u8, 1u8, 2u8, 0u8, 0u8, 2u8, 1u8]
+            ep: [0u8, 1u8, 2u8, 11u8, 4u8, 5u8, 6u8, 10u8, 8u8, 9u8, 3u8, 7u8]
+            eo: [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8]
+        }
+    }
+}
+
+pub fn move_cube(m: u8) -> CubieCube {
+    let f = m / 3u8
+    let p = m % 3u8
+    let q = basic_move(f)
+    if p == 0u8 { q }
+    else if p == 1u8 { q.mul(q) }
+    else { q.mul(q).mul(q) }
+}
+
+pub fn CubieCube.apply(c: CubieCube, m: u8) -> CubieCube {
+    c.mul(move_cube(m))
+}
+
+pub fn CubieCube.apply_seq(c: CubieCube, moves: [u8]) -> CubieCube {
+    let cur = c
+    for m in moves {
+        cur = cur.apply(m)
+    }
+    cur
+}
+
+// Corner and edge facelet index tables (U, R, F, D, L, B = 0..5).
+pub const CORNER_FACELETS: [[u8; 3]; 8] = [
+    [8u8, 9u8, 20u8],   // 0: URF
+    [6u8, 18u8, 38u8],  // 1: UFL
+    [0u8, 36u8, 47u8],  // 2: ULB
+    [2u8, 45u8, 11u8],  // 3: UBR
+    [29u8, 26u8, 15u8], // 4: DFR
+    [27u8, 44u8, 24u8], // 5: DLF
+    [33u8, 53u8, 42u8], // 6: DBL
+    [35u8, 17u8, 51u8], // 7: DRB
+]
+
+pub const CORNER_COLORS: [[u8; 3]; 8] = [
+    [0u8, 1u8, 2u8], // URF
+    [0u8, 2u8, 4u8], // UFL
+    [0u8, 4u8, 5u8], // ULB
+    [0u8, 5u8, 1u8], // UBR
+    [3u8, 2u8, 1u8], // DFR
+    [3u8, 4u8, 2u8], // DLF
+    [3u8, 5u8, 4u8], // DBL
+    [3u8, 1u8, 5u8], // DRB
+]
+
+pub const EDGE_FACELETS: [[u8; 2]; 12] = [
+    [5u8, 10u8],  // 0: UR
+    [7u8, 19u8],  // 1: UF
+    [3u8, 37u8],  // 2: UL
+    [1u8, 46u8],  // 3: UB
+    [32u8, 16u8], // 4: DR
+    [28u8, 25u8], // 5: DF
+    [30u8, 43u8], // 6: DL
+    [34u8, 52u8], // 7: DB
+    [23u8, 12u8], // 8: FR
+    [21u8, 41u8], // 9: FL
+    [50u8, 39u8], // 10: BL
+    [48u8, 14u8], // 11: BR
+]
+
+pub const EDGE_COLORS: [[u8; 2]; 12] = [
+    [0u8, 1u8], // UR
+    [0u8, 2u8], // UF
+    [0u8, 4u8], // UL
+    [0u8, 5u8], // UB
+    [3u8, 1u8], // DR
+    [3u8, 2u8], // DF
+    [3u8, 4u8], // DL
+    [3u8, 5u8], // DB
+    [2u8, 1u8], // FR
+    [2u8, 4u8], // FL
+    [5u8, 4u8], // BL
+    [5u8, 1u8], // BR
+]
+
+pub fn CubieCube.to_facelets(c: CubieCube) -> FaceletCube {
+    let f = FaceletCube.solved()
+    // Centers stay fixed
+    for k in 0..6u64 {
+        f.s[k * 9u64 + 4u64] = k.to_u8()
+    }
+    for i in 0..8u64 {
+        let cubie = c.cp[i].to_u64()
+        let ori = c.co[i].to_u64()
+        for k in 0..3u64 {
+            let dst = CORNER_FACELETS[i][(k + ori) % 3u64].to_u64()
+            f.s[dst] = CORNER_COLORS[cubie][k]
+        }
+    }
+    for i in 0..12u64 {
+        let cubie = c.ep[i].to_u64()
+        let ori = c.eo[i].to_u64()
+        for k in 0..2u64 {
+            let dst = EDGE_FACELETS[i][(k + ori) % 2u64].to_u64()
+            f.s[dst] = EDGE_COLORS[cubie][k]
+        }
+    }
+    f
+}
+
+/// Apply a move directly on a FaceletCube (works even on arbitrary sticker paints!).
+pub fn FaceletCube.apply(fc: FaceletCube, m: u8) -> FaceletCube {
+    let f = m / 3u8
+    let p = m % 3u8
+    let times = p + 1u8
+    let cur = fc
+    for _t in 0..times.to_u64() {
+        cur = apply_facelet_cw(cur, f)
+    }
+    cur
+}
+
+pub fn FaceletCube.apply_seq(fc: FaceletCube, moves: [u8]) -> FaceletCube {
+    let cur = fc
+    for m in moves {
+        cur = cur.apply(m)
+    }
+    cur
+}
+
+priv fn rotate_face_cw(src: [u8; 54], base: u64) -> [u8; 54] {
+    let s = src
+    let t0 = s[base + 0u64]
+    let t1 = s[base + 1u64]
+    let t2 = s[base + 2u64]
+    let t3 = s[base + 3u64]
+    let t5 = s[base + 5u64]
+    let t6 = s[base + 6u64]
+    let t7 = s[base + 7u64]
+    let t8 = s[base + 8u64]
+    s[base + 0u64] = t6
+    s[base + 1u64] = t3
+    s[base + 2u64] = t0
+    s[base + 3u64] = t7
+    s[base + 5u64] = t1
+    s[base + 6u64] = t8
+    s[base + 7u64] = t5
+    s[base + 8u64] = t2
+    s
+}
+
+priv fn cycle4(src: [u8; 54], a: u64, b: u64, c: u64, d: u64) -> [u8; 54] {
+    // a -> b -> c -> d -> a
+    let s = src
+    let tmp = s[d]
+    s[d] = s[c]
+    s[c] = s[b]
+    s[b] = s[a]
+    s[a] = tmp
+    s
+}
+
+priv fn apply_facelet_cw(fc: FaceletCube, face: u8) -> FaceletCube {
+    let s = rotate_face_cw(fc.s, face.to_u64() * 9u64)
+    match face {
+        0u8 => { // U: F012 -> L012 -> B012 -> R012 -> F012
+            s = cycle4(s, 18u64, 36u64, 45u64, 9u64)
+            s = cycle4(s, 19u64, 37u64, 46u64, 10u64)
+            s = cycle4(s, 20u64, 38u64, 47u64, 11u64)
+        }
+        1u8 => { // R: F258 -> U258 -> B630 -> D258 -> F258
+            s = cycle4(s, 20u64, 2u64, 51u64, 29u64)
+            s = cycle4(s, 23u64, 5u64, 48u64, 32u64)
+            s = cycle4(s, 26u64, 8u64, 45u64, 35u64)
+        }
+        2u8 => { // F: U678 -> R036 -> D210 -> L852 -> U678
+            s = cycle4(s, 6u64, 9u64, 29u64, 44u64)
+            s = cycle4(s, 7u64, 12u64, 28u64, 41u64)
+            s = cycle4(s, 8u64, 15u64, 27u64, 38u64)
+        }
+        3u8 => { // D: F678 -> R678 -> B678 -> L678 -> F678
+            s = cycle4(s, 24u64, 15u64, 51u64, 42u64)
+            s = cycle4(s, 25u64, 16u64, 52u64, 43u64)
+            s = cycle4(s, 26u64, 17u64, 53u64, 44u64)
+        }
+        4u8 => { // L: U036 -> F036 -> D036 -> B852 -> U036
+            s = cycle4(s, 0u64, 18u64, 27u64, 53u64)
+            s = cycle4(s, 3u64, 21u64, 30u64, 50u64)
+            s = cycle4(s, 6u64, 24u64, 33u64, 47u64)
+        }
+        _ => { // B: U210 -> L036 -> D678 -> R852 -> U210
+            s = cycle4(s, 2u64, 36u64, 33u64, 17u64)
+            s = cycle4(s, 1u64, 39u64, 34u64, 14u64)
+            s = cycle4(s, 0u8.to_u64(), 42u64, 35u64, 11u64)
+        }
+    }
+    FaceletCube { s }
+}
+
+/// Validation result explaining any physical cube impossibility in clear human language.
+pub enum Validation {
+    Valid { cube: CubieCube }
+    BadCenters { detail: str }
+    BadColorCount { counts: [u8; 6], detail: str }
+    BadCornerPiece { slot: u8, detail: str }
+    BadEdgePiece { slot: u8, detail: str }
+    CornerTwistParity { detail: str }
+    EdgeFlipParity { detail: str }
+    SwapParity { detail: str }
+}
+
+pub fn Validation.is_valid(v: Validation) -> bool {
+    v is .Valid { .. }
+}
+
+priv fn corner_parity(cp: [u8; 8]) -> u8 {
+    let inv: u64 = 0u64
+    for i in 0..8u64 {
+        for j in (i + 1u64)..8u64 {
+            if cp[i] > cp[j] { inv += 1u64 }
+        }
+    }
+    (inv % 2u64).to_u8()
+}
+
+priv fn edge_parity(ep: [u8; 12]) -> u8 {
+    let inv: u64 = 0u64
+    for i in 0..12u64 {
+        for j in (i + 1u64)..12u64 {
+            if ep[i] > ep[j] { inv += 1u64 }
+        }
+    }
+    (inv % 2u64).to_u8()
+}
+
+/// Normalize colors relative to the 6 center stickers, validate all 4 Rubik's cube group invariants,
+/// and return either a valid `CubieCube` or a specific, actionable diagnostic.
+pub fn validate_facelets(fc: FaceletCube) -> Validation {
+    // 1. Check all 6 centers are distinct 0..5
+    let center_to_face: [u8; 6] = [255u8; 6]
+    for f in 0..6u64 {
+        let c = fc.s[f * 9u64 + 4u64]
+        if c >= 6u8 {
+            return .BadCenters { detail: "Center sticker on ${face_name(f.to_u8())} has an unknown color." }
+        }
+        if center_to_face[c.to_u64()] != 255u8 {
+            return .BadCenters { detail: "Two faces share the ${color_name(c)} center. Re-scan one of those faces." }
+        }
+        center_to_face[c.to_u64()] = f.to_u8()
+    }
+
+    // Remap facelet colors to canonical face indices 0..5 based on centers
+    let norm: [u8; 54] = [0u8; 54]
+    let counts: [u8; 6] = [0u8; 6]
+    for i in 0..54u64 {
+        let raw = fc.s[i]
+        if raw >= 6u8 {
+            return .BadColorCount { counts, detail: "Sticker #${i + 1u64} is unpainted. Tap it to pick a color." }
+        }
+        let mapped = center_to_face[raw.to_u64()]
+        norm[i] = mapped
+        counts[mapped.to_u64()] += 1u8
+    }
+
+    // 2. Check exact counts (9 of each)
+    let too_many = ""
+    let too_few = ""
+    let bad_count = false
+    for c in 0..6u64 {
+        if counts[c] != 9u8 {
+            bad_count = true
+            let cname = color_name(fc.s[c * 9u64 + 4u64])
+            if counts[c] > 9u8 {
+                if !too_many.is_empty() { too_many.push(", ") }
+                too_many.push("${counts[c]} ${cname}")
+            } else {
+                if !too_few.is_empty() { too_few.push(", ") }
+                too_few.push("${counts[c]} ${cname}")
+            }
+        }
+    }
+    if bad_count {
+        return .BadColorCount {
+            counts
+            detail: "${too_many}, ${too_few} — tap a sticker or Auto-Fix"
+        }
+    }
+
+    // 3. Identify all 8 corners
+    let cp: [u8; 8] = [0u8; 8]
+    let co: [u8; 8] = [0u8; 8]
+    let seen_c: [bool; 8] = [false; 8]
+    for i in 0..8u64 {
+        let f0 = norm[CORNER_FACELETS[i][0u64].to_u64()]
+        let f1 = norm[CORNER_FACELETS[i][1u64].to_u64()]
+        let f2 = norm[CORNER_FACELETS[i][2u64].to_u64()]
+        let found = false
+        for ori in 0..3u64 {
+            let c0 = if ori == 0u64 { f0 } else if ori == 1u64 { f1 } else { f2 }
+            let c1 = if ori == 0u64 { f1 } else if ori == 1u64 { f2 } else { f0 }
+            let c2 = if ori == 0u64 { f2 } else if ori == 1u64 { f0 } else { f1 }
+            if c0 == 0u8 || c0 == 3u8 {
+                for j in 0..8u64 {
+                    if CORNER_COLORS[j][0u64] == c0 && CORNER_COLORS[j][1u64] == c1 && CORNER_COLORS[j][2u64] == c2 {
+                        if seen_c[j] {
+                            return .BadCornerPiece {
+                                slot: i.to_u8()
+                                detail: "Duplicate ${color_name(c0)}-${color_name(c1)}-${color_name(c2)} corner — tap to fix or re-scan"
+                            }
+                        }
+                        seen_c[j] = true
+                        cp[i] = j.to_u8()
+                        co[i] = ori.to_u8()
+                        found = true
+                        break
+                    }
+                }
+            }
+            if found { break }
+        }
+        if !found {
+            return .BadCornerPiece {
+                slot: i.to_u8()
+                detail: "Corner sticker mismatch (${color_name(f0)}-${color_name(f1)}-${color_name(f2)}) — tap to fix or re-scan"
+            }
+        }
+    }
+
+    // 4. Identify all 12 edges
+    let ep: [u8; 12] = [0u8; 12]
+    let eo: [u8; 12] = [0u8; 12]
+    let seen_e: [bool; 12] = [false; 12]
+    for i in 0..12u64 {
+        let a = norm[EDGE_FACELETS[i][0u64].to_u64()]
+        let b = norm[EDGE_FACELETS[i][1u64].to_u64()]
+        let found = for j in 0..12u64 {
+            if EDGE_COLORS[j][0u64] == a && EDGE_COLORS[j][1u64] == b {
+                if seen_e[j] {
+                    return .BadEdgePiece {
+                        slot: i.to_u8()
+                        detail: "Duplicate edge piece (${color_name(a)}-${color_name(b)}). Check the matching edge stickers."
+                    }
+                }
+                seen_e[j] = true
+                ep[i] = j.to_u8()
+                eo[i] = 0u8
+                break true
+            }
+            if EDGE_COLORS[j][0u64] == b && EDGE_COLORS[j][1u64] == a {
+                if seen_e[j] {
+                    return .BadEdgePiece {
+                        slot: i.to_u8()
+                        detail: "Duplicate edge piece (${color_name(a)}-${color_name(b)}). Check the matching edge stickers."
+                    }
+                }
+                seen_e[j] = true
+                ep[i] = j.to_u8()
+                eo[i] = 1u8
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return .BadEdgePiece {
+                slot: i.to_u8()
+                detail: "Impossible edge colors (${color_name(a)}-${color_name(b)}). Opposite colors can't share an edge."
+            }
+        }
+    }
+
+    // 5. Parity laws
+    let co_sum: u64 = 0u64
+    for i in 0..8u64 { co_sum += co[i].to_u64() }
+    if co_sum % 3u64 != 0u64 {
+        return .CornerTwistParity {
+            detail: "Corner twist parity error — one corner is misread (or physically twisted on the cube). Check corner colors."
+        }
+    }
+
+    let eo_sum: u64 = 0u64
+    for i in 0..12u64 { eo_sum += eo[i].to_u64() }
+    if eo_sum % 2u64 != 0u64 {
+        return .EdgeFlipParity {
+            detail: "Edge flip parity error — one edge sticker is misread (or an edge was flipped). Check Red/Orange & White/Yellow edges."
+        }
+    }
+
+    if corner_parity(cp) != edge_parity(ep) {
+        return .SwapParity {
+            detail: "Swap parity error — two pieces appear swapped. Re-check similar colors (Red vs Orange) or re-scan one face."
+        }
+    }
+
+    .Valid { cube: CubieCube { cp, co, ep, eo } }
+}
+
+/// Suggests a minimal single-sticker or two-sticker swap fix when a scanned cube has a slight misread.
+@derive(Copy, Eq)
+pub struct StickerFix {
+    pub idx_a: u8
+    pub new_a: u8
+    pub idx_b: u8 // 255 if single-sticker edit
+    pub new_b: u8
+}
+
+/// Try every single-sticker change (non-center) first; if none works, try swapping two stickers.
+pub fn suggest_fix(fc: FaceletCube) -> Option<StickerFix> {
+    if validate_facelets(fc).is_valid() { return .None }
+    // 1. Single sticker edit (handles 10/8 count error)
+    for i in 0..54u64 {
+        if (i % 9u64) == 4u64 { continue }
+        let orig = fc.s[i]
+        for c in 0..6u8 {
+            if c == orig { continue }
+            let cand = fc
+            cand.s[i] = c
+            if validate_facelets(cand).is_valid() {
+                return .Some(StickerFix { idx_a: i.to_u8(), new_a: c, idx_b: 255u8, new_b: 0u8 })
+            }
+        }
+    }
+    // 2. Single pair swap (handles Red/Orange or White/Yellow swap on two stickers)
+    for i in 0..54u64 {
+        if (i % 9u64) == 4u64 { continue }
+        for j in (i + 1u64)..54u64 {
+            if (j % 9u64) == 4u64 { continue }
+            if fc.s[i] == fc.s[j] { continue }
+            let cand = fc
+            cand.s[i] = fc.s[j]
+            cand.s[j] = fc.s[i]
+            if validate_facelets(cand).is_valid() {
+                return .Some(StickerFix { idx_a: i.to_u8(), new_a: fc.s[j], idx_b: j.to_u8(), new_b: fc.s[i] })
+            }
+        }
+    }
+    .None
+}
+
+/// Deterministic fast PRNG scramble generator (WCA-style non-redundant 20-move scramble).
+pub fn generate_scramble(seed: u64, length: u64) -> Vec<u8> {
+    let s = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    let out: Vec<u8> = []
+    let prev_face: u8 = 255u8
+    let prev2_face: u8 = 255u8
+    while out.len() < length {
+        s = splitmix64(s)
+        let f = (s % 6u64).to_u8()
+        if f == prev_face { continue }
+        if prev2_face != 255u8 && (f % 3u8) == (prev_face % 3u8) && f == prev2_face { continue }
+        s = splitmix64(s)
+        let p = (s % 3u64).to_u8()
+        out.push(f * 3u8 + p)
+        prev2_face = prev_face
+        prev_face = f
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn splitmix64(x_in: u64) -> u64 {
+    let x = x_in + 0x9E3779B97F4A7C15u64
+    let z = x
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}

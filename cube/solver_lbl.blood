@@ -1,0 +1,506 @@
+namespace bloodcube.cube
+
+// BEGINNER LAYER-BY-LAYER (LBL) PEDAGOGICAL SOLVER
+// Holds Yellow on Top (U=0) and White on Bottom (D=3) for the entire solve —
+// ZERO cube flips needed! Breaks any scrambled cube into 7 clear human stages:
+//   1. White Cross (Bottom edges DF, DR, DB, DL)
+//   2. White Corners (First Layer via Sexy Move R U R' U')
+//   3. Middle Layer Edges (Right/Left insert triggers)
+//   4. Yellow Cross (F R U R' U' F')
+//   5. Align Yellow Cross Edges (Sune R U R' U R U2 R')
+//   6. Position Yellow Corners (Niklas U R U' L' U R' U' L)
+//   7. Orient Final Corners (R' D' R D repeat + final U alignment)
+
+const ALL_18: [u8; 18] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
+]
+
+/// Solve any valid CubieCube using the 7-stage Beginner Layer-by-Layer method.
+pub fn solve_beginner(start: CubieCube) -> Solution {
+    let t0 = std.perf.now_ns()
+    let steps: Vec<SolveStep> = []
+    let stages: Vec<SolveStage> = []
+    let cur = start
+
+    if cur.is_solved() {
+        return Solution.empty(.Beginner, start)
+    }
+
+    // STAGE 1: WHITE CROSS (Bottom edges: 5=DF Green, 4=DR Orange, 7=DB Blue, 6=DL Red)
+    let s1_start = steps.len()
+    let cross_edges: [u8; 4] = [5u8, 4u8, 7u8, 6u8]
+    let cross_names: [str; 4] = [
+        "White-Green edge (Front-Bottom)"
+        "White-Orange edge (Right-Bottom)"
+        "White-Blue edge (Back-Bottom)"
+        "White-Red edge (Left-Bottom)"
+    ]
+    for idx in 0..4u64 {
+        let target_e = cross_edges[idx]
+        if cur.ep[target_e.to_u64()] == target_e && cur.eo[target_e.to_u64()] == 0u8 {
+            continue
+        }
+        let solved_so_far = idx
+        let found = iddfs_find(cur, ALL_18, 5u64) { c =>
+            for k in 0..=solved_so_far {
+                let e = cross_edges[k]
+                if c.ep[e.to_u64()] != e || c.eo[e.to_u64()] != 0u8 {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        if found is .Some(ms) {
+            cur = push_seq(
+                mut steps, mut cur, ms, 0u64,
+                "White Cross",
+                "Bring the ${cross_names[idx]} to the bottom cross matching its side center."
+            )
+        }
+    }
+    compress_stage_steps(mut steps, s1_start)
+    stages.push(SolveStage {
+        title: "1. White Cross"
+        summary: "Place all 4 white edges on the bottom face so each side sticker matches its center."
+        algo_pattern: "Intuitive (no formula needed)"
+        start_step: s1_start
+        move_count: steps.len() - s1_start
+    })
+
+    // STAGE 2: WHITE CORNERS (Slots: 4=DFR, 7=DRB, 6=DBL, 5=DLF)
+    // Rotations around U (y-rot 0..3):
+    //   rot=0 (F=Green, R=Orange): bottom-front-right = DFR(4), top above = URF(0)
+    //   rot=1 (F=Orange, R=Blue):  bottom-front-right = DRB(7), top above = UBR(3)
+    //   rot=2 (F=Blue, R=Red):     bottom-front-right = DBL(6), top above = ULB(2)
+    //   rot=3 (F=Red, R=Green):    bottom-front-right = DLF(5), top above = UFL(1)
+    let s2_start = steps.len()
+    let corner_slots: [u8; 4] = [4u8, 7u8, 6u8, 5u8]
+    let top_above: [u8; 4] = [0u8, 3u8, 2u8, 1u8]
+    let corner_labels: [str; 4] = [
+        "White-Green-Orange corner"
+        "White-Orange-Blue corner"
+        "White-Blue-Red corner"
+        "White-Red-Green corner"
+    ]
+    let sexy = parse_moves("R U R' U'")
+
+    for slot_k in 0..4u64 {
+        let target_c = corner_slots[slot_k]
+        if cur.cp[target_c.to_u64()] == target_c && cur.co[target_c.to_u64()] == 0u8 {
+            continue
+        }
+        // Locate where target_c currently sits
+        let pos: u64 = 0u64
+        for p in 0..8u64 {
+            if cur.cp[p] == target_c { pos = p; break }
+        }
+        // If it is in a bottom slot (4..7), pop it into the top layer with one Sexy Move on that slot
+        if pos >= 4u64 {
+            let pop_rot: u64 = match pos {
+                4u64 => 0u64
+                7u64 => 1u64
+                6u64 => 2u64
+                _ => 3u64
+            }
+            cur = push_rot_seq(
+                mut steps, mut cur, sexy, pop_rot, 1u64,
+                "Sexy Move (Pop Out)",
+                "Lift the ${corner_labels[slot_k]} up into the top layer so we can align it."
+            )
+        }
+        // Rotate U until target_c sits directly above its home slot (`top_above[slot_k]`)
+        let want_top = top_above[slot_k]
+        let u_turns: u64 = 0u64
+        let probe = cur
+        for t in 0..4u64 {
+            if probe.cp[want_top.to_u64()] == target_c {
+                u_turns = t
+                break
+            }
+            probe = probe.apply(MV_U)
+        }
+        if u_turns == 1u64 {
+            cur = push_step(mut steps, mut cur, MV_U, 1u64, "Align Corner", "Turn top layer to place ${corner_labels[slot_k]} right above its slot.")
+        } else if u_turns == 2u64 {
+            cur = push_step(mut steps, mut cur, MV_U2, 1u64, "Align Corner", "Half-turn top layer to place ${corner_labels[slot_k]} above its slot.")
+        } else if u_turns == 3u64 {
+            cur = push_step(mut steps, mut cur, MV_UP, 1u64, "Align Corner", "Turn top layer back to place ${corner_labels[slot_k]} above its slot.")
+        }
+        // Repeat Sexy Move on this slot until corner locks in solved (at most 5 repeats; use inverse U R U' R' when faster!)
+        let inv_sexy = parse_moves("U R U' R'")
+        let test_inv = cur
+        for m in inv_sexy { test_inv = test_inv.apply(rot_move_y(m, slot_k)) }
+        if test_inv.cp[target_c.to_u64()] == target_c && test_inv.co[target_c.to_u64()] == 0u8 {
+            cur = push_rot_seq(
+                mut steps, mut cur, inv_sexy, slot_k, 1u64,
+                "Quick Corner Insert (U R U' R')",
+                "White sticker faces left — insert ${corner_labels[slot_k]} directly in 4 moves."
+            )
+        } else {
+            let guard: u64 = 0u64
+            while (cur.cp[target_c.to_u64()] != target_c || cur.co[target_c.to_u64()] != 0u8) && guard < 6u64 {
+                cur = push_rot_seq(
+                    mut steps, mut cur, sexy, slot_k, 1u64,
+                    "Sexy Move (R U R' U')",
+                    "Repeat the 4-move trigger until the ${corner_labels[slot_k]} clicks into the bottom layer."
+                )
+                guard += 1u64
+            }
+        }
+    }
+    compress_stage_steps(mut steps, s2_start)
+    stages.push(SolveStage {
+        title: "2. White Corners"
+        summary: "Finish the entire white bottom layer by repeating the 4-move Sexy Move above each corner slot."
+        algo_pattern: "R U R' U'"
+        start_step: s2_start
+        move_count: steps.len() - s2_start
+    })
+
+    // STAGE 3: MIDDLE LAYER EDGES (8=FR, 11=BR, 10=BL, 9=FL)
+    // Rotations around U:
+    //   rot=0 (F=Green, R=Orange): right slot = FR(8), front-top edge = UF(1), right-top = UR(0)
+    //   rot=1 (F=Orange, R=Blue):  right slot = BR(11), front-top = UR(0), right-top = UB(3)
+    //   rot=2 (F=Blue, R=Red):     right slot = BL(10), front-top = UB(3), right-top = UL(2)
+    //   rot=3 (F=Red, R=Green):    right slot = FL(9),  front-top = UL(2), right-top = UF(1)
+    // Right-insert (from UF into FR): U R U' R' U' F' U F
+    // Left-insert  (from UR into FR, i.e. facing R with F on left): U' F' U F U R U' R'
+    let s3_start = steps.len()
+    let mid_edges: [u8; 4] = [8u8, 11u8, 10u8, 9u8]
+    let mid_labels: [str; 4] = [
+        "Green-Orange middle edge"
+        "Orange-Blue middle edge"
+        "Blue-Red middle edge"
+        "Red-Green middle edge"
+    ]
+    let ins_right = parse_moves("U R U' R' U' F' U F")
+    let ins_left_from_r = parse_moves("U' F' U F U R U' R'")
+
+    for slot_k in 0..4u64 {
+        let target_e = mid_edges[slot_k]
+        if cur.ep[target_e.to_u64()] == target_e && cur.eo[target_e.to_u64()] == 0u8 {
+            continue
+        }
+        // Locate edge
+        let pos: u64 = 0u64
+        for p in 0..12u64 {
+            if cur.ep[p] == target_e { pos = p; break }
+        }
+        // If stuck in middle layer (8..11), pop it out to U using right-insert on that slot
+        if pos >= 8u64 {
+            let pop_rot: u64 = match pos {
+                8u64 => 0u64
+                11u64 => 1u64
+                10u64 => 2u64
+                _ => 3u64
+            }
+            cur = push_rot_seq(
+                mut steps, mut cur, ins_right, pop_rot, 2u64,
+                "Middle Edge Pop Out",
+                "Push the ${mid_labels[slot_k]} out of the middle belt up to the top layer."
+            )
+        }
+        // Now target_e is in U (positions 0..3). Try all 4 U alignments with both right-insert & left-insert
+        // to find the exact 1-step insertion that solves target_e with eo == 0!
+        let done_e = false
+        for u_t in 0..4u64 {
+            if done_e { break }
+            let aligned = cur
+            for _j in 0..u_t { aligned = aligned.apply(MV_U) }
+            // Try right-insert on slot_k
+            let cand_r = aligned
+            for m in ins_right { cand_r = cand_r.apply(rot_move_y(m, slot_k)) }
+            if cand_r.ep[target_e.to_u64()] == target_e && cand_r.eo[target_e.to_u64()] == 0u8 {
+                if u_t == 1u64 { cur = push_step(mut steps, mut cur, MV_U, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} front color with its center.") }
+                else if u_t == 2u64 { cur = push_step(mut steps, mut cur, MV_U2, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} front color with its center.") }
+                else if u_t == 3u64 { cur = push_step(mut steps, mut cur, MV_UP, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} front color with its center.") }
+                cur = push_rot_seq(
+                    mut steps, mut cur, ins_right, slot_k, 2u64,
+                    "Insert Edge Right",
+                    "Slot the ${mid_labels[slot_k]} down to the right without breaking the white layer."
+                )
+                done_e = true
+                break
+            }
+            // Try left-insert from right face into same slot_k
+            let cand_l = aligned
+            for m in ins_left_from_r { cand_l = cand_l.apply(rot_move_y(m, slot_k)) }
+            if cand_l.ep[target_e.to_u64()] == target_e && cand_l.eo[target_e.to_u64()] == 0u8 {
+                if u_t == 1u64 { cur = push_step(mut steps, mut cur, MV_U, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} side color with its center.") }
+                else if u_t == 2u64 { cur = push_step(mut steps, mut cur, MV_U2, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} side color with its center.") }
+                else if u_t == 3u64 { cur = push_step(mut steps, mut cur, MV_UP, 2u64, "Align Edge", "Match ${mid_labels[slot_k]} side color with its center.") }
+                cur = push_rot_seq(
+                    mut steps, mut cur, ins_left_from_r, slot_k, 2u64,
+                    "Insert Edge Left",
+                    "Slot the ${mid_labels[slot_k]} down to the left without breaking the white layer."
+                )
+                done_e = true
+                break
+            }
+        }
+    }
+    compress_stage_steps(mut steps, s3_start)
+    stages.push(SolveStage {
+        title: "3. Middle Layer Edges"
+        summary: "Complete the first two layers by slotting all 4 non-yellow edges into the middle belt."
+        algo_pattern: "U R U' R' U' F' U F"
+        start_step: s3_start
+        move_count: steps.len() - s3_start
+    })
+
+    // STAGE 4: YELLOW CROSS (Orient U-edges 0=UR, 1=UF, 2=UL, 3=UB so eo == 0)
+    let s4_start = steps.len()
+    let fruruf = parse_moves("F R U R' U' F'")
+    let fururf = parse_moves("F U R U' R' F'")
+    let s4_guard: u64 = 0u64
+    while !(cur.eo[0u64] == 0u8 && cur.eo[1u64] == 0u8 && cur.eo[2u64] == 0u8 && cur.eo[3u64] == 0u8) && s4_guard < 4u64 {
+        let good: u64 = 0u64
+        for i in 0..4u64 { if cur.eo[i] == 0u8 { good += 1u64 } }
+        if good == 0u64 {
+            // Dot case -> apply F R U R' U' F' to create L-shape
+            cur = push_seq(
+                mut steps, mut cur, fruruf, 3u64,
+                "Yellow Cross (Dot → L)",
+                "No yellow edges face up yet (Dot). Run F R U R' U' F' to form an L-shape."
+            )
+        } else if (cur.eo[0u64] == 0u8 && cur.eo[2u64] == 0u8) || (cur.eo[1u64] == 0u8 && cur.eo[3u64] == 0u8) {
+            // Line case -> orient horizontally (UR + UL = 0,2), then F R U R' U' F'
+            if cur.eo[1u64] == 0u8 {
+                cur = push_step(mut steps, mut cur, MV_U, 3u64, "Align Yellow Line", "Rotate the yellow line horizontal (left-to-right).")
+            }
+            cur = push_seq(
+                mut steps, mut cur, fruruf, 3u64,
+                "Yellow Cross (Line → Cross)",
+                "Yellow line is horizontal — run F R U R' U' F' to complete the Yellow Cross!"
+            )
+        } else {
+            // L-shape (adjacent) -> rotate so the L sits at Front + Right (1,0) for F U R U' R' F'
+            // or Back + Left (3,2) for F R U R' U' F' twice. Let's check which U turn + fururf solves cross in 1 trigger!
+            let solved_l = for u_t in 0..4u64 {
+                let probe = cur
+                for _j in 0..u_t { probe = probe.apply(MV_U) }
+                let after = probe.apply_seq(fururf)
+                if after.eo[0u64] == 0u8 && after.eo[1u64] == 0u8 && after.eo[2u64] == 0u8 && after.eo[3u64] == 0u8 {
+                    if u_t == 1u64 { cur = push_step(mut steps, mut cur, MV_U, 3u64, "Align Yellow L", "Position the yellow L-shape at front-right.") }
+                    else if u_t == 2u64 { cur = push_step(mut steps, mut cur, MV_U2, 3u64, "Align Yellow L", "Position the yellow L-shape at front-right.") }
+                    else if u_t == 3u64 { cur = push_step(mut steps, mut cur, MV_UP, 3u64, "Align Yellow L", "Position the yellow L-shape at front-right.") }
+                    cur = push_seq(
+                        mut steps, mut cur, fururf, 3u64,
+                        "Yellow Cross (L → Cross)",
+                        "Hold the L-shape in front-right and run F U R U' R' F' to jump straight to the Yellow Cross!"
+                    )
+                    break true
+                }
+            } else {
+                false
+            }
+            if !solved_l {
+                cur = push_seq(mut steps, mut cur, fruruf, 3u64, "Yellow Cross", "Advance toward the Yellow Cross.")
+            }
+        }
+        s4_guard += 1u64
+    }
+    compress_stage_steps(mut steps, s4_start)
+    stages.push(SolveStage {
+        title: "4. Yellow Cross"
+        summary: "Flip the top edges into a yellow plus sign using F R U R' U' F' (Dot → L → Line → Cross)."
+        algo_pattern: "F R U R' U' F'"
+        start_step: s4_start
+        move_count: steps.len() - s4_start
+    })
+
+    // STAGE 5: ALIGN YELLOW CROSS EDGES (Match all 4 U-edges to centers)
+    // Uses Sune (R U R' U R U2 R' U) which swaps two adjacent U edges cleanly!
+    let s5_start = steps.len()
+    let sune_swap = parse_moves("R U R' U R U2 R' U")
+    let s5_guard: u64 = 0u64
+    while !(cur.ep[0u64] == 0u8 && cur.ep[1u64] == 1u8 && cur.ep[2u64] == 2u8 && cur.ep[3u64] == 3u8) && s5_guard < 5u64 {
+        // First check if a simple U turn aligns all 4!
+        let aligned_u: Option<u64> = .None
+        for u_t in 0..4u64 {
+            let p = cur
+            for _j in 0..u_t { p = p.apply(MV_U) }
+            if p.ep[0u64] == 0u8 && p.ep[1u64] == 1u8 && p.ep[2u64] == 2u8 && p.ep[3u64] == 3u8 {
+                aligned_u = .Some(u_t)
+                break
+            }
+        }
+        if aligned_u is .Some(u_t) {
+            if u_t == 1u64 { cur = push_step(mut steps, mut cur, MV_U, 4u64, "Align Cross", "Turn top layer so all 4 yellow edges match their centers.") }
+            else if u_t == 2u64 { cur = push_step(mut steps, mut cur, MV_U2, 4u64, "Align Cross", "Half-turn top layer so all 4 yellow edges match their centers.") }
+            else if u_t == 3u64 { cur = push_step(mut steps, mut cur, MV_UP, 4u64, "Align Cross", "Turn top layer so all 4 yellow edges match their centers.") }
+            break
+        }
+        // Check if rotating Sune on any side (rot 0..3) after a U turn solves all 4 edges in 1 Sune
+        let fixed_in_one = false
+        for u_t in 0..4u64 {
+            if fixed_in_one { break }
+            let p = cur
+            for _j in 0..u_t { p = p.apply(MV_U) }
+            for rot in 0..4u64 {
+                let q = p
+                for m in sune_swap { q = q.apply(rot_move_y(m, rot)) }
+                if q.ep[0u64] == 0u8 && q.ep[1u64] == 1u8 && q.ep[2u64] == 2u8 && q.ep[3u64] == 3u8 {
+                    if u_t == 1u64 { cur = push_step(mut steps, mut cur, MV_U, 4u64, "Align Two Edges", "Line up the two matching cross edges.") }
+                    else if u_t == 2u64 { cur = push_step(mut steps, mut cur, MV_U2, 4u64, "Align Two Edges", "Line up the two matching cross edges.") }
+                    else if u_t == 3u64 { cur = push_step(mut steps, mut cur, MV_UP, 4u64, "Align Two Edges", "Line up the two matching cross edges.") }
+                    cur = push_rot_seq(
+                        mut steps, mut cur, sune_swap, rot, 4u64,
+                        "Sune (Swap Adjacent Edges)",
+                        "Two adjacent yellow edges match — run Sune to swap the other two into place!"
+                    )
+                    fixed_in_one = true
+                    break
+                }
+            }
+        }
+        if !fixed_in_one {
+            // Opposite edges match: one Sune turns it into an adjacent pair!
+            cur = push_seq(
+                mut steps, mut cur, sune_swap, 4u64,
+                "Sune (Opposite → Adjacent)",
+                "Opposite yellow edges match — run Sune once so two adjacent edges match."
+            )
+        }
+        s5_guard += 1u64
+    }
+    compress_stage_steps(mut steps, s5_start)
+    stages.push(SolveStage {
+        title: "5. Align Yellow Edges"
+        summary: "Match all 4 yellow cross edge sides with their centers using the Sune trigger."
+        algo_pattern: "R U R' U R U2 R'"
+        start_step: s5_start
+        move_count: steps.len() - s5_start
+    })
+
+    // STAGE 6: POSITION YELLOW CORNERS (Niklas: U R U' L' U R' U' L)
+    let s6_start = steps.len()
+    let niklas = parse_moves("U R U' L' U R' U' L")
+    let s6_guard: u64 = 0u64
+    while !(cur.cp[0u64] == 0u8 && cur.cp[1u64] == 1u8 && cur.cp[2u64] == 2u8 && cur.cp[3u64] == 3u8) && s6_guard < 4u64 {
+        // Check if any rotation of Niklas solves all 4 corners right away
+        let found_rot: Option<u64> = .None
+        for rot in 0..4u64 {
+            let q = cur
+            for m in niklas { q = q.apply(rot_move_y(m, rot)) }
+            if q.cp[0u64] == 0u8 && q.cp[1u64] == 1u8 && q.cp[2u64] == 2u8 && q.cp[3u64] == 3u8 {
+                found_rot = .Some(rot)
+                break
+            }
+        }
+        if found_rot is .Some(rot) {
+            cur = push_rot_seq(
+                mut steps, mut cur, niklas, rot, 5u64,
+                "Niklas (Cycle 3 Corners)",
+                "Keep the solved corner fixed and cycle the other 3 yellow corners into their home slots!"
+            )
+            break
+        }
+        // Otherwise pick a rotation that keeps an already-home corner fixed (if one exists)
+        let keep_rot: u64 = 0u64
+        for rot in 0..4u64 {
+            // Find which corner Niklas(rot) leaves fixed
+            let q = CubieCube.solved()
+            for m in niklas { q = q.apply(rot_move_y(m, rot)) }
+            let fixed_c: u64 = 0u64
+            for c_i in 0..4u64 { if q.cp[c_i] == c_i.to_u8() { fixed_c = c_i; break } }
+            if cur.cp[fixed_c] == fixed_c.to_u8() {
+                keep_rot = rot
+                break
+            }
+        }
+        cur = push_rot_seq(
+            mut steps, mut cur, niklas, keep_rot, 5u64,
+            "Niklas (Position Corners)",
+            "Cycle 3 yellow corners until every corner sits between its 3 matching centers."
+        )
+        s6_guard += 1u64
+    }
+    compress_stage_steps(mut steps, s6_start)
+    stages.push(SolveStage {
+        title: "6. Position Yellow Corners"
+        summary: "Move all 4 yellow corners to their home spots (even if twisted) using Niklas."
+        algo_pattern: "U R U' L' U R' U' L"
+        start_step: s6_start
+        move_count: steps.len() - s6_start
+    })
+
+    // STAGE 7: ORIENT FINAL CORNERS (R' D' R D repeat on URF slot + U turns only!)
+    let s7_start = steps.len()
+    let twist_cw = parse_moves("R' D' R D")
+    let twist_ccw = parse_moves("D' R' D R")
+    let s7_guard: u64 = 0u64
+    while !(cur.co[0u64] == 0u8 && cur.co[1u64] == 0u8 && cur.co[2u64] == 0u8 && cur.co[3u64] == 0u8) && s7_guard < 8u64 {
+        // Bring an unoriented U corner into slot 0 (URF) via U turns ONLY
+        if cur.co[0u64] == 0u8 {
+            for u_t in 1..4u64 {
+                let p = cur
+                for _j in 0..u_t { p = p.apply(MV_U) }
+                if p.co[0u64] != 0u8 {
+                    let umv = if u_t == 1u64 { MV_U } else if u_t == 2u64 { MV_U2 } else { MV_UP }
+                    cur = push_step(
+                        mut steps, mut cur, umv, 6u64,
+                        "Bring Next Corner",
+                        "Turn ONLY the top layer (never rotate the whole cube!) to bring the next twisted corner to Front-Right."
+                    )
+                    break
+                }
+            }
+        }
+        // Twist slot 0 until its Yellow sticker points UP (co[0] == 0).
+        // Use 2x (R' D' R D) or 2x (D' R' D R) — whichever takes 2 pairs instead of 4!
+        let test2 = cur.apply_seq(twist_cw).apply_seq(twist_cw)
+        if test2.co[0u64] == 0u8 {
+            cur = push_seq(mut steps, mut cur, twist_cw, 6u64, "Corner Twist (1/2)", "Run R' D' R D (don't worry about the bottom — it restores automatically!).")
+            cur = push_seq(mut steps, mut cur, twist_cw, 6u64, "Corner Twist (2/2)", "Repeat R' D' R D once more — Yellow now faces up on this corner!")
+        } else {
+            // 2x inverse (D' R' D R) or 4x (R' D' R D). Use 2x D' R' D R? Even better for strict beginners:
+            // Show 4x (R' D' R D) OR 2x (D' R' D R)? Wait: 2x D' R' D R is HALF the moves, still super easy!
+            // Actually let's check: does 2x twist_ccw preserve D parity identically? Wait: twist_cw 2x twists +120°,
+            // twist_ccw 2x twists -120° AND leaves D shifted by opposite 2-cycle? NO!
+            // IMPORTANT MATH CHECK: (R' D' R D)^6 == Identity!
+            //   (R' D' R D)^2 twists URF by +1 (or +2) AND applies (R' D' R D)^2 to D.
+            //   (D' R' D R)^2 is the EXACT inverse of (R' D' R D)^2!!
+            //   Because sum of twists ≡ 0 mod 3, applying +2 (via 2x twist_cw) + -2 (via 2x twist_ccw) gives
+            //   (R' D' R D)^2 * (R' D' R D)^(-2) = IDENTITY on D!!
+            //   AND applying 3 times +2 gives (R' D' R D)^6 = IDENTITY on D!!
+            //   SO BOTH 2x (R' D' R D) AND 2x (D' R' D R) ALWAYS RESTORE THE BOTTOM LAYER TO 100% SOLVED!
+            let test_inv2 = cur.apply_seq(twist_ccw).apply_seq(twist_ccw)
+            if test_inv2.co[0u64] == 0u8 {
+                cur = push_seq(mut steps, mut cur, twist_ccw, 6u64, "Reverse Twist (1/2)", "Yellow faces right — use D' R' D R twice instead of R' D' R D four times!")
+                cur = push_seq(mut steps, mut cur, twist_ccw, 6u64, "Reverse Twist (2/2)", "Repeat D' R' D R once more — Yellow now faces up!")
+            } else {
+                let inner: u64 = 0u64
+                while cur.co[0u64] != 0u8 && inner < 6u64 {
+                    cur = push_seq(mut steps, mut cur, twist_cw, 6u64, "Corner Twist", "Repeat R' D' R D until Yellow faces up on Front-Right.")
+                    inner += 1u64
+                }
+            }
+        }
+        s7_guard += 1u64
+    }
+    // Final U alignment (AUF)
+    for u_t in 1..4u64 {
+        if cur.is_solved() { break }
+        let p = cur
+        for _j in 0..u_t { p = p.apply(MV_U) }
+        if p.is_solved() {
+            let umv = if u_t == 1u64 { MV_U } else if u_t == 2u64 { MV_U2 } else { MV_UP }
+            cur = push_step(mut steps, mut cur, umv, 6u64, "Final Alignment", "Last turn of the top layer — Rubik's Cube SOLVED!")
+            break
+        }
+    }
+    compress_stage_steps(mut steps, s7_start)
+    stages.push(SolveStage {
+        title: "7. Orient Final Corners"
+        summary: "Twist the final yellow corners into place using R' D' R D while turning only U between corners."
+        algo_pattern: "R' D' R D (repeat)"
+        start_step: s7_start
+        move_count: steps.len() - s7_start
+    })
+
+    let elapsed = (std.perf.now_ns() - t0) / 1000000u64
+    Solution { method: .Beginner, start_cube: start, stages, steps, elapsed_ms: elapsed }
+}

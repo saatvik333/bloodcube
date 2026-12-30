@@ -1,0 +1,386 @@
+namespace bloodcube.learn
+
+// BEGINNER-TO-MASTER INTERACTIVE RUBIK'S CUBE LEARNING ACADEMY
+// Every lesson includes verified WCA notation, plain-English intuition,
+// visual pattern recognition cues, fingertrick tips, and an exact setup case
+// so the user can watch & step through EVERY algorithm live on the 3D cube!
+
+@derive(Copy, Eq, Show)
+pub enum SkillTier {
+    Beginner     // Zero experience -> First full solve (Layer-by-Layer)
+    Intermediate // CFOP Foundations (F2L intuition + 2-Look OLL)
+    Advanced     // 2-Look & Full PLL speedcubing algorithms
+    Master       // Lookahead, X-Cross, and Kociemba two-phase theory
+}
+
+pub fn SkillTier.label(t: SkillTier) -> str {
+    match t {
+        .Beginner => "Beginner"
+        .Intermediate => "Intermediate"
+        .Advanced => "Advanced"
+        .Master => "Master"
+    }
+}
+
+pub fn SkillTier.goal(t: SkillTier) -> str {
+    match t {
+        .Beginner => "Your first solve from scratch — 5 easy triggers, zero memorization overload"
+        .Intermediate => "Break 40 seconds — pair F2L blocks and orient Yellow in 2 looks"
+        .Advanced => "Sub-20 speedcubing — fast PLL recognition and ergonomic fingertricks"
+        .Master => "Sub-10 mindset — cross+1 inspection, lookahead, and 20-move optimal theory"
+    }
+}
+
+pub struct Lesson {
+    pub id: str
+    pub tier: SkillTier
+    pub category: str
+    pub title: str
+    pub notation: str        // Verified executable WCA algorithm
+    pub recognition: str     // How to spot this case on your cube
+    pub explanation: str     // Why it works in plain language
+    pub fingertrick: str     // Ergonomic hand/finger execution tip
+    pub repeats_to_identity: u64 // Fun fact / drill count
+}
+
+/// Compute the exact setup cube so running `lesson.notation` from it lands cleanly on Solved!
+pub fn Lesson.setup_cube(l: Lesson) -> bloodcube.cube.CubieCube {
+    let ms = bloodcube.cube.parse_moves(l.notation)
+    bloodcube.cube.CubieCube.solved().apply_seq(ms).inv()
+}
+
+/// Turn any Lesson directly into an interactive step-by-step Solution for the 3D Coach!
+pub fn Lesson.to_demo_solution(l: Lesson) -> bloodcube.cube.Solution {
+    let start = l.setup_cube()
+    let ms = bloodcube.cube.parse_moves(l.notation)
+    let steps: Vec<bloodcube.cube.SolveStep> = []
+    let cur = start
+    for m in ms {
+        cur = bloodcube.cube.push_step(mut steps, mut cur, m, 0u64, l.title, l.explanation)
+    }
+    let stages: Vec<bloodcube.cube.SolveStage> = [
+        bloodcube.cube.SolveStage {
+            title: l.title.clone()
+            summary: l.explanation.clone()
+            algo_pattern: l.notation.clone()
+            start_step: 0u64
+            move_count: steps.len()
+        }
+    ]
+    bloodcube.cube.Solution {
+        method: .Beginner
+        start_cube: start
+        stages
+        steps
+        elapsed_ms: 0u64
+    }
+}
+
+pub fn all_lessons() -> Vec<Lesson> {
+    [
+        // ---------------- TIER 1: BEGINNER ----------------
+        Lesson {
+            id: "b_notation"
+            tier: .Beginner
+            category: "Basics"
+            title: "Move Notation"
+            notation: "R U R' U' F2 U2"
+            recognition: "Plain letter = clockwise 90° looking at that face. Apostrophe (') = counter-clockwise. '2' = half turn (180°)."
+            explanation: "Every Rubik's cube formula uses just 6 letters: U (Up/Yellow), D (Down/White), F (Front/Green), B (Back/Blue), R (Right/Orange), L (Left/Red)."
+            fingertrick: "Keep your thumbs on the front face and index fingers resting on the top-back corners."
+            repeats_to_identity: 1u64
+        },
+        Lesson {
+            id: "b_sexy"
+            tier: .Beginner
+            category: "Trigger #1"
+            title: "Sexy Move"
+            notation: "R U R' U'"
+            recognition: "Hold a White corner on top-front-right above its bottom slot and repeat until it clicks in."
+            explanation: "The single most useful 4-move sequence in cubing. Do it 1, 3, or 5 times to insert any White corner without memorizing separate cases."
+            fingertrick: "Right wrist up (R), right index flick (U), wrist down (R'), left index flick (U')."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "b_left_trig"
+            tier: .Beginner
+            category: "Trigger #2"
+            title: "Left Trigger"
+            notation: "L' U' L U"
+            recognition: "Symmetric mirror of the Sexy Move for the left-front corner slot."
+            explanation: "Training your left hand early makes middle-layer edges and F2L twice as fast and avoids awkward cube rotations."
+            fingertrick: "Left wrist up (L'), left index flick (U'), left wrist down (L), right index flick (U)."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "b_mid_right"
+            tier: .Beginner
+            category: "Middle Layer"
+            title: "Middle Edge · Right"
+            notation: "U R U' R' U' F' U F"
+            recognition: "Top-front edge matches the Front center, and its top color belongs on the Right face."
+            explanation: "First turns the edge away (U), lifts the right corner out (R U' R'), pairs them, then re-inserts the white corner from the front (U' F' U F)."
+            fingertrick: "Think of it as two clean halves: [U R U' R'] then [U' F' U F]."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "b_mid_left"
+            tier: .Beginner
+            category: "Middle Layer"
+            title: "Middle Edge · Left"
+            notation: "U' L' U L U F U' F'"
+            recognition: "Top-front edge matches the Front center, and its top color belongs on the Left face."
+            explanation: "Exact mirror of Insert Right: moves the edge away to the right, pairs it with the left white corner, and drops both into the slot."
+            fingertrick: "Chunk as [U' L' U L] then [U F U' F']."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "b_ycross"
+            tier: .Beginner
+            category: "Yellow Layer"
+            title: "Yellow Cross"
+            notation: "F R U R' U' F'"
+            recognition: "Hold a horizontal Yellow Line across the middle (or hold Dot anywhere; for an L-shape hold it at back-left)."
+            explanation: "Notice the middle 4 moves are just the Sexy Move! You simply open the front (F), do one Sexy Move (R U R' U'), and close the front (F')."
+            fingertrick: "Right index pushes F down, fluid Sexy Move, right thumb pushes F' back up."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "b_sune"
+            tier: .Beginner
+            category: "Yellow Layer"
+            title: "Sune"
+            notation: "R U R' U R U2 R'"
+            recognition: "Two adjacent yellow cross edges match their side centers (hold one in Back, one on Right) — or 1 yellow corner faces up at front-left."
+            explanation: "Pulls the front-right pair out, moves it away with U, sends it further with U2, and drops it right back. Essential in both Beginner and Pro CFOP!"
+            fingertrick: "All right-hand + U turns — you never regrip! Double-flick U2 with right index + middle."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "b_niklas"
+            tier: .Beginner
+            category: "Yellow Layer"
+            title: "Niklas"
+            notation: "U R U' L' U R' U' L"
+            recognition: "Keep one corner that is already in its home spot at Front-Right; the other 3 corners cycle cleanly around."
+            explanation: "A classic commutator: lifts Right, trades top corners, lifts Left, then reverses both lifts. Preserves your entire Yellow Cross!"
+            fingertrick: "Alternating right/left rhythm: U-R, U'-L', U-R', U'-L."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "b_twist"
+            tier: .Beginner
+            category: "Final Step"
+            title: "Corner Twist"
+            notation: "R' D' R D R' D' R D"
+            recognition: "Put an untwisted Yellow corner at Front-Right. Repeat R' D' R D until Yellow points UP, then turn ONLY U for the next corner."
+            explanation: "The bottom looks scrambled mid-way — that's completely normal! Because corner twists always sum to a multiple of 3, the bottom restores itself on the final corner."
+            fingertrick: "Keep the whole cube anchored in your left hand; NEVER rotate the cube between corners — turn only U!"
+            repeats_to_identity: 3u64
+        },
+
+        // ---------------- TIER 2: INTERMEDIATE (CFOP) ----------------
+        Lesson {
+            id: "i_f2l_basic"
+            tier: .Intermediate
+            category: "F2L Intuition"
+            title: "F2L · Direct Insert"
+            notation: "R U R'"
+            recognition: "White corner and its matching middle edge are already paired (or pair immediately when lifting the slot)."
+            explanation: "In CFOP, you never solve white corners and middle edges separately — pair them in the top layer and drop both into the slot together."
+            fingertrick: "Smooth single-motion trigger with zero pause before scanning your next pair."
+            repeats_to_identity: 4u64
+        },
+        Lesson {
+            id: "i_f2l_split"
+            tier: .Intermediate
+            category: "F2L Intuition"
+            title: "F2L · Split & Pair"
+            notation: "R U2 R' U' R U R'"
+            recognition: "White sticker of the corner faces UP on top; match the edge's side sticker to its center first."
+            explanation: "Hides the edge cleanly, brings the white corner directly on top of the edge with U2 so they fuse into a bar, then inserts the pair with R U R'."
+            fingertrick: "One fluid 2-gen R/U combo — practice until your eyes can already hunt for F2L Pair #2."
+            repeats_to_identity: 1u64
+        },
+        Lesson {
+            id: "i_oll_antisune"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 26 · Antisune"
+            notation: "R U2 R' U' R U' R'"
+            recognition: "Yellow Cross + 1 yellow corner pointing UP at Back-Right (mirror of Sune)."
+            explanation: "Exact inverse of Sune! Cuts a 2-Sune beginner finish down to a single 7-move burst."
+            fingertrick: "Double-flick U2 with right index+middle, then left index for both U' flicks."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "i_oll_h"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 21 · H"
+            notation: "R U R' U R U' R' U R U2 R'"
+            recognition: "Yellow Cross only (0 yellow corners up), with 2 yellow headlights on Front AND 2 on Back."
+            explanation: "Feels like a double Sune fused in the middle — keeps all F2L and Cross edges untouched."
+            fingertrick: "Pure R/U 2-gen: push right-index U and left-index U' without moving your thumbs."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "i_oll_pi"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 22 · Pi"
+            notation: "R U2 R2 U' R2 U' R2 U2 R"
+            recognition: "Yellow Cross only (0 corners up), 1 pair of headlights on Left, two stickers pointing opposite on Right."
+            explanation: "Famous speedcuber favorite — pure R/U moves using rhythmic R2 half-turns."
+            fingertrick: "Keep right thumb anchored on front-right through all three R2 turns."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "i_oll_u"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 23 · Headlights"
+            notation: "R2 D R' U2 R D' R' U2 R'"
+            recognition: "2 adjacent yellow corners up at Back; the 2 Front corners shine forward like car headlights."
+            explanation: "A clean commutator using D and U2 that twists both front corners simultaneously without touching edges."
+            fingertrick: "Left ring finger pushes D, right ring finger pulls D' back."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "i_oll_t"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 24 · Chameleon"
+            notation: "L F R' F' L' F R F'"
+            recognition: "2 adjacent yellow corners up on Right; the 2 Left corners look outward (Front & Back)."
+            explanation: "Compact 8-move commutator — rotates both left corners cleanly into a solid yellow top."
+            fingertrick: "Keep wrists relaxed; push F with right index and pull F' with right thumb."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "i_oll_l"
+            tier: .Intermediate
+            category: "2-Look OLL"
+            title: "OLL 25 · Bowtie"
+            notation: "F' L F R' F' L' F R"
+            recognition: "2 diagonal yellow corners face up (looks like a bowtie or figure-8)."
+            explanation: "Pure 8-move commutator swapping corner twists across the diagonal cleanly."
+            fingertrick: "Notice it's just OLL 24 started from F' instead of L!"
+            repeats_to_identity: 3u64
+        },
+
+        // ---------------- TIER 3: ADVANCED (PLL) ----------------
+        Lesson {
+            id: "a_tperm"
+            tier: .Advanced
+            category: "Corner PLL"
+            title: "T-Perm"
+            notation: "R U R' U' R' F R2 U' R' U' R U R' F'"
+            recognition: "Hold matching corner headlights on the Left face; swaps the two Right corners and Left/Right edges."
+            explanation: "The most famous algorithm in speedcubing — starts with a Sexy Move, merges into a Sledgehammer finish."
+            fingertrick: "Start at home grip; execute [R U R' U'] [R' F R2 U' R' U'] [R U R' F'] in under 0.9 seconds."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "a_yperm"
+            tier: .Advanced
+            category: "Corner PLL"
+            title: "Y-Perm"
+            notation: "F R U' R' U' R U R' F' R U R' U' R' F R F'"
+            recognition: "No matching corner headlights on any side — swaps Front-Right and Back-Left diagonal corners."
+            explanation: "Two short OLLs glued together! Once you recognize the two halves, Y-Perm becomes effortless."
+            fingertrick: "Chunk as [F R U' R' U' R U R' F'] + [R U R' U'] + [R' F R F']."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "a_uaperm"
+            tier: .Advanced
+            category: "Edge PLL"
+            title: "Ua-Perm"
+            notation: "R U' R U R U R U' R' U' R2"
+            recognition: "All 4 corners solved + 1 solid solved bar at Back. Front edge needs to go Left."
+            explanation: "Pure 2-gen R/U edge 3-cycle — zero regrips and lightning fast once drilled."
+            fingertrick: "Use left index for U', right index for U, smooth R2 finish."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "a_ubperm"
+            tier: .Advanced
+            category: "Edge PLL"
+            title: "Ub-Perm"
+            notation: "R2 U R U R' U' R' U' R' U R'"
+            recognition: "All 4 corners solved + 1 solid solved bar at Back. Front edge needs to go Right."
+            explanation: "Exact inverse of Ua-Perm! Pair Ua and Ub in drills to master 2-Look PLL finishes."
+            fingertrick: "Lead with an explosive R2 U, then cascade R' U' cleanly."
+            repeats_to_identity: 3u64
+        },
+        Lesson {
+            id: "a_jbperm"
+            tier: .Advanced
+            category: "Full PLL"
+            title: "Jb-Perm"
+            notation: "R U R' F' R U R' U' R' F R2 U' R' U'"
+            recognition: "Solid 3-sticker bar on the Left face; swaps the two Right corners and Front/Right edges."
+            explanation: "Literally T-Perm shifted by 4 moves! Many top cubers execute Jb-Perm in under 0.5 seconds."
+            fingertrick: "Right index flicks F' right after R U R', then flows straight into T-Perm's body."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "a_hperm"
+            tier: .Advanced
+            category: "Edge PLL"
+            title: "H-Perm"
+            notation: "R2 U2 R U2 R2 U2 R2 U2 R U2 R2"
+            recognition: "Every top edge is the exact opposite color of its surrounding corners (checkerboard sides)."
+            explanation: "2-gen outer-layer H-Perm swaps Front↔Back and Left↔Right edges symmetrically."
+            fingertrick: "Double-flick every U2 with right index+middle for a rhythmic metronome cadence."
+            repeats_to_identity: 2u64
+        },
+        Lesson {
+            id: "a_zperm"
+            tier: .Advanced
+            category: "Edge PLL"
+            title: "Z-Perm"
+            notation: "R' U' R U' R U R U' R' U R U R2 U' R'"
+            recognition: "Swaps Front↔Right AND Back↔Left edges while leaving all 4 corners untouched."
+            explanation: "Outer-layer 2-gen Z-Perm avoids M-slice catches on tight cubes while staying blazing fast."
+            fingertrick: "Keep steady R/U flow; no regrips from start to finish."
+            repeats_to_identity: 2u64
+        },
+
+        // ---------------- TIER 4: MASTER ----------------
+        Lesson {
+            id: "m_sledge"
+            tier: .Master
+            category: "Edge Control"
+            title: "Sledgehammer"
+            notation: "R' F R F'"
+            recognition: "When inserting your final F2L pair, if 0 yellow edges are oriented on top, insert with Sledgehammer instead of R U' R'!"
+            explanation: "Partial Edge Control (ZBLS foundation): swapping a standard insert for R' F R F' flips 2 top edges for free and eliminates slow Dot OLL cases."
+            fingertrick: "Right thumb drops R', right index pushes F, lift R, right thumb lifts F'."
+            repeats_to_identity: 6u64
+        },
+        Lesson {
+            id: "m_keyhole"
+            tier: .Master
+            category: "Pro F2L"
+            title: "Keyhole F2L"
+            notation: "D' R U' R' D"
+            recognition: "A bottom corner is solved early, and another corner slot is still open — use the open slot as a 'keyhole' to insert a middle edge in 5 moves!"
+            explanation: "Instead of an 8-move pairing trigger, shift the bottom layer (D'), drop the edge through the unsolved corner slot, and restore D."
+            fingertrick: "Use ring fingers on D'/D so your top grip never moves."
+            repeats_to_identity: 1u64
+        },
+        Lesson {
+            id: "m_kociemba"
+            tier: .Master
+            category: "Optimal Theory"
+            title: "Kociemba Subgroup G1"
+            notation: "R2 U2 F2 D2 L2 B2"
+            recognition: "Inside Kociemba's subgroup G1, every edge and corner is already oriented and the 4 middle edges sit in the belt."
+            explanation: "Every 3×3 Rubik's cube can be solved in ≤ 20 moves (God's Number). Switch this app to 'Pro (Optimal)' mode to inspect real ~20-move Two-Phase solutions on your own cube!"
+            fingertrick: "Study Optimal vs CFOP side-by-side in the Solve tab to discover short Cross and X-Cross shortcuts."
+            repeats_to_identity: 2u64
+        },
+    ]
+}

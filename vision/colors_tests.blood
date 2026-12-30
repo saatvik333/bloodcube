@@ -1,0 +1,285 @@
+namespace bloodcube.vision
+
+test "global 6-face calibrated classifier separates warm-shifted Orange/Red and White/Yellow" {
+    let warm_palette: [Rgb8; 6] = [
+        Rgb8 { r: 245u8, g: 225u8, b: 80u8 },  // 0: Yellow
+        Rgb8 { r: 240u8, g: 125u8, b: 50u8 },  // 1: Orange
+        Rgb8 { r: 65u8,  g: 175u8, b: 75u8 },  // 2: Green
+        Rgb8 { r: 242u8, g: 232u8, b: 195u8 }, // 3: Warm White
+        Rgb8 { r: 205u8, g: 60u8,  b: 48u8 },  // 4: Warm Red
+        Rgb8 { r: 50u8,  g: 100u8, b: 190u8 }, // 5: Blue
+    ]
+
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2 U R'"))
+
+    let raw_labs: [Lab; 54] = [Lab {}; 54]
+    for i in 0..54u64 {
+        let base = warm_palette[fc.s[i].to_u64()]
+        let jitter: i32 = ((i * 17u64) % 25u64).to_i32() - 12i32
+        let r = if base.r.to_i32() + jitter < 0i32 { 0u8 } else if base.r.to_i32() + jitter > 255i32 { 255u8 } else { (base.r.to_i32() + jitter).to_u8() }
+        let g = if base.g.to_i32() + jitter < 0i32 { 0u8 } else if base.g.to_i32() + jitter > 255i32 { 255u8 } else { (base.g.to_i32() + jitter).to_u8() }
+        let b = if base.b.to_i32() + jitter < 0i32 { 0u8 } else if base.b.to_i32() + jitter > 255i32 { 255u8 } else { (base.b.to_i32() + jitter).to_u8() }
+        raw_labs[i] = rgb_to_lab(Rgb8 { r, g, b })
+    }
+
+    let classified = classify_all_calibrated(raw_labs)
+    let out_fc = bloodcube.cube.FaceletCube { s: classified }
+    assert out_fc == fc
+    assert bloodcube.cube.validate_facelets(out_fc).is_valid()
+}
+
+test "sample_quad_reticle rejects bright specular glare and flat wall without seams" {
+    let w: u64 = 180u64; let h: u64 = 180u64
+    let rgba = Vec.filled<u8>(w * h * 4u64, 0u8)
+    for p in 0..(w * h) {
+        rgba[p * 4u64] = 30u8; rgba[p * 4u64 + 1u64] = 170u8; rgba[p * 4u64 + 2u64] = 70u8; rgba[p * 4u64 + 3u64] = 255u8
+    }
+    for y in 88..90u64 {
+        for x in 88..90u64 {
+            let p = (y * w + x) * 4u64
+            rgba[p] = 255u8; rgba[p + 1u64] = 255u8; rgba[p + 2u64] = 255u8
+        }
+    }
+    let q = sample_quad_reticle(rgba, w, h, 40.0, 40.0, 140.0, 40.0, 40.0, 140.0, default_anchors(), [false; 6])
+    assert q.reading.valid
+    for i in 0..9u64 { assert q.reading.colors[i] == 2u8 }
+    assert !q.is_cube_face
+}
+
+test "reconstruct_verified_cube recovers shuffled order, arbitrary 90-deg rotations, and warm lighting" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2 U R' F D2"))
+
+    let order: [u64; 6] = [5u64, 3u64, 4u64, 0u64, 2u64, 1u64]
+    let rots: [u64; 6] = [1u64, 2u64, 3u64, 1u64, 0u64, 2u64]
+    let slot_labs: [Lab; 54] = [Lab {}; 54]
+    for s in 0..6u64 {
+        let f = order[s]; let t = rots[s]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                let (nr, nc) = match t {
+                    1u64 => (c, 2u64 - r)
+                    2u64 => (2u64 - r, 2u64 - c)
+                    3u64 => (2u64 - c, r)
+                    _    => (r, c)
+                }
+                slot_labs[s * 9u64 + nr * 3u64 + nc] = refs[fc.s[f * 9u64 + r * 3u64 + c].to_u64()]
+            }
+        }
+    }
+
+    let res = reconstruct_verified_cube(slot_labs)
+    assert res is .Verified { cube } && cube == fc
+}
+
+test "continuous self-verifying loop refuses falsification, flags corrupt face, and verifies once re-shown" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("U R2 F' B L' D2 R U'"))
+
+    let pool = FaceEvidencePool {}
+    // Commit all 6 faces, but heavily corrupt face 4 (Red) with wrong colors!
+    for f in 0..6u64 {
+        let labs9: [Lab; 9] = [Lab {}; 9]
+        for i in 0..9u64 {
+            let cid = if f == 4u64 && i != 4u64 { (fc.s[f * 9u64 + i] + 2u8) % 6u8 } else { fc.s[f * 9u64 + i] }
+            labs9[i] = refs[cid.to_u64()]
+        }
+        let _ = pool.commit_face(labs9, 0.70, true)
+    }
+
+    // MUST refuse to falsify an invalid cube and instead flag the corrupted face!
+    let r1 = reconstruct_verified_cube(pool.labs)
+    assert r1 is .NeedsMore { .. }
+    if r1 is .NeedsMore { suspect_slot } {
+        pool.suspect_slot = suspect_slot
+    }
+
+    // Now simulate the user showing the true Red face once cleanly -> auto-updates & verifies!
+    let clean_red: [Lab; 9] = [Lab {}; 9]
+    for i in 0..9u64 { clean_red[i] = refs[fc.s[4u64 * 9u64 + i].to_u64()] }
+    let changed = pool.commit_face(clean_red, 0.85, false)
+    assert changed
+    let r2 = reconstruct_verified_cube(pool.labs)
+    assert r2 is .Verified { cube } && cube == fc
+}
+
+test "FaceEvidencePool auto-merges duplicate split color slots when the 6th true color arrives" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U' F2 D' L"))
+
+    let pool = FaceEvidencePool {}
+    // Simulate 5 true faces (0..4), PLUS a bright/dim duplicate split of face 1 taking slot 5!
+    for f in 0..5u64 {
+        let labs9: [Lab; 9] = [Lab {}; 9]
+        for i in 0..9u64 { labs9[i] = refs[fc.s[f * 9u64 + i].to_u64()] }
+        let _ = pool.commit_face(labs9, 0.82, true)
+    }
+    // Force a duplicate of face 1 with heavily shifted lightness into slot 5 (simulating split lighting)
+    let dup_labs: [Lab; 9] = [Lab {}; 9]
+    for i in 0..9u64 {
+        let base = refs[fc.s[9u64 + i].to_u64()]
+        dup_labs[i] = Lab { l: base.l - 12.0, a: base.a + 14.0, b: base.b - 10.0 }
+    }
+    for i in 0..9u64 { pool.labs[5u64 * 9u64 + i] = dup_labs[i] }
+    pool.centers[5u64] = dup_labs[4u64]
+    pool.quality[5u64] = 0.50
+    pool.count = 6u64
+
+    // Now the missing 6th color (Blue = face 5) is shown -> pool auto-merges duplicate slot 5 and verifies!
+    let blue_labs: [Lab; 9] = [Lab {}; 9]
+    for i in 0..9u64 { blue_labs[i] = refs[fc.s[5u64 * 9u64 + i].to_u64()] }
+    let changed = pool.commit_face(blue_labs, 0.90, false)
+    assert changed
+    let r = reconstruct_verified_cube(pool.labs)
+    assert r is .Verified { cube } && cube == fc
+}
+
+test "reconstruct_verified_cube pinpoints ANY corrupted face (U/R/F/D/L/B) accurately" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2 U R' F"))
+
+    let order: [u64; 6] = [2u64, 5u64, 1u64, 0u64, 4u64, 3u64]
+    let rots: [u64; 6] = [1u64, 3u64, 2u64, 0u64, 1u64, 2u64]
+    for bad_slot in 0..6u64 {
+        let bad_face = order[bad_slot]
+        let slot_labs: [Lab; 54] = [Lab {}; 54]
+        for s in 0..6u64 {
+            let f = order[s]; let t = rots[s]
+            for r in 0..3u64 {
+                for c in 0..3u64 {
+                    let (nr, nc) = match t {
+                        1u64 => (c, 2u64 - r)
+                        2u64 => (2u64 - r, 2u64 - c)
+                        3u64 => (2u64 - c, r)
+                        _    => (r, c)
+                    }
+                    let raw_c = fc.s[f * 9u64 + r * 3u64 + c]
+                    let cid = if f == bad_face && !(r == 1u64 && c == 1u64) { (raw_c + 2u8) % 6u8 } else { raw_c }
+                    slot_labs[s * 9u64 + nr * 3u64 + nc] = refs[cid.to_u64()]
+                }
+            }
+        }
+        let res = reconstruct_verified_cube(slot_labs)
+        assert res is .NeedsMore { .. }
+        if res is .NeedsMore { suspect_slot } {
+            assert suspect_slot == bad_slot
+        }
+    }
+}
+
+test "reconstruct_verified_cube resolves genuinely borderline Red/Orange pair on URF corner" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("F R U' B' L D2 F' R2 U"))
+
+    // Find one Orange (1) and one Red (4) sticker, at least one on U/R/F (0..26), and push both
+    // right to the perceptual midpoint between Red & Orange (genuinely ambiguous shadowed lighting!)
+    let o_idx: u64 = 99u64
+    let r_idx: u64 = 99u64
+    for i in 0..27u64 {
+        if (i % 9u64) == 4u64 { continue }
+        if fc.s[i] == 1u8 && o_idx == 99u64 { o_idx = i }
+        if fc.s[i] == 4u8 && r_idx == 99u64 { r_idx = i }
+    }
+    assert o_idx < 27u64 && r_idx < 27u64
+
+    let mid = Lab {
+        l: (refs[1u64].l + refs[4u64].l) * 0.5
+        a: (refs[1u64].a + refs[4u64].a) * 0.5
+        b: (refs[1u64].b + refs[4u64].b) * 0.5
+    }
+    // Slight nudge to the wrong side of midpoint so SPFA swaps just those two borderline stickers!
+    let borderline_o = Lab { l: mid.l - 1.5, a: mid.a + 1.5, b: mid.b - 2.0 }
+    let borderline_r = Lab { l: mid.l + 1.5, a: mid.a - 1.5, b: mid.b + 2.0 }
+
+    let rots: [u64; 6] = [2u64, 1u64, 3u64, 1u64, 2u64, 0u64]
+    let slot_labs: [Lab; 54] = [Lab {}; 54]
+    for f in 0..6u64 {
+        let t = rots[f]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                let idx = f * 9u64 + r * 3u64 + c
+                let (nr, nc) = match t {
+                    1u64 => (c, 2u64 - r)
+                    2u64 => (2u64 - r, 2u64 - c)
+                    3u64 => (2u64 - c, r)
+                    _    => (r, c)
+                }
+                slot_labs[f * 9u64 + nr * 3u64 + nc] = if idx == o_idx {
+                    borderline_o
+                } else if idx == r_idx {
+                    borderline_r
+                } else {
+                    refs[fc.s[idx].to_u64()]
+                }
+            }
+        }
+    }
+
+    let res = reconstruct_verified_cube(slot_labs)
+    assert res is .Verified { cube } && cube == fc
+}
+
+test "FaceEvidencePool accepts cleaner re-scan of non-suspect face when pool is still unverified" {
+    let refs = default_anchors()
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' F' U2 L' D B"))
+
+    let pool = FaceEvidencePool {}
+    for f in 0..6u64 {
+        let labs9: [Lab; 9] = [Lab {}; 9]
+        for i in 0..9u64 {
+            let cid = if f == 0u64 && i == 8u64 { (fc.s[8u64] + 1u8) % 6u8 } else { fc.s[f * 9u64 + i] }
+            labs9[i] = refs[cid.to_u64()]
+        }
+        let _ = pool.commit_face(labs9, 0.88, true)
+    }
+    // Simulate suspect_slot pointing to an adjacent face (e.g. slot 2) while slot 0 holds the glare error!
+    pool.suspect_slot = 2u64
+
+    // User shows face 0 cleanly at slightly lower nominal quality (0.82 < 0.88) -> MUST still verify!
+    let clean_u: [Lab; 9] = [Lab {}; 9]
+    for i in 0..9u64 { clean_u[i] = refs[fc.s[i].to_u64()] }
+    let changed = pool.commit_face(clean_u, 0.82, false)
+    assert changed
+    let r = reconstruct_verified_cube(pool.labs)
+    assert r is .Verified { cube } && cube == fc
+}
+
+test "center_match_dist merges bright/shadowed same colors while separating all 15 distinct pairs" {
+    let bright: [Rgb8; 6] = [
+        Rgb8 { r: 245u8, g: 222u8, b: 48u8 },  // 0: Yellow
+        Rgb8 { r: 242u8, g: 120u8, b: 34u8 },  // 1: Orange
+        Rgb8 { r: 34u8,  g: 185u8, b: 78u8 },  // 2: Green
+        Rgb8 { r: 242u8, g: 240u8, b: 235u8 }, // 3: White
+        Rgb8 { r: 215u8, g: 40u8,  b: 45u8 },  // 4: Red
+        Rgb8 { r: 38u8,  g: 96u8,  b: 220u8 }, // 5: Blue
+    ]
+    let dim: [Rgb8; 6] = [
+        Rgb8 { r: 158u8, g: 142u8, b: 26u8 },  // 0: Shadowed Yellow (~64%)
+        Rgb8 { r: 156u8, g: 76u8,  b: 18u8 },  // 1: Shadowed Orange (~64%)
+        Rgb8 { r: 20u8,  g: 118u8, b: 48u8 },  // 2: Shadowed Green (~64%)
+        Rgb8 { r: 154u8, g: 152u8, b: 148u8 }, // 3: Shadowed White (~64%)
+        Rgb8 { r: 138u8, g: 24u8,  b: 28u8 },  // 4: Shadowed Red (~64%)
+        Rgb8 { r: 22u8,  g: 60u8,  b: 142u8 }, // 5: Shadowed Blue (~64%)
+    ]
+    // Every same-color bright-vs-shadow pair MUST match (< 19.5)!
+    for c in 0..6u64 {
+        let d_same = center_match_dist(rgb_to_lab(bright[c]), rgb_to_lab(dim[c]))
+        assert d_same < 19.5
+    }
+    // Every distinct pair across bright and dim MUST stay separated (>= 21.0)!
+    for i in 0..6u64 {
+        for j in (i + 1u64)..6u64 {
+            assert center_match_dist(rgb_to_lab(bright[i]), rgb_to_lab(bright[j])) >= 21.0
+            assert center_match_dist(rgb_to_lab(dim[i]), rgb_to_lab(dim[j])) >= 21.0
+            assert center_match_dist(rgb_to_lab(bright[i]), rgb_to_lab(dim[j])) >= 21.0
+            assert center_match_dist(rgb_to_lab(dim[i]), rgb_to_lab(bright[j])) >= 21.0
+        }
+    }
+}

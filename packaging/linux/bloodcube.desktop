@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=BloodCube
+GenericName=Rubik's Cube Solver & Coach
+Comment=Scan a Rubik's cube with your webcam and learn to solve it in 3D with voice instructions
+Exec=bloodcube
+Icon=bloodcube
+Terminal=false
+Categories=Game;LogicGame;
+Keywords=rubik;cube;solver;cfop;kociemba;puzzle;
+StartupWMClass=BloodCube

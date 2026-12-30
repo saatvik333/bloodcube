@@ -1,0 +1,243 @@
+namespace bloodcube
+
+// BloodCube desktop entry point.
+
+pub const APP_VERSION: str = "0.1.0"
+
+priv fn platform_font_names() -> (str, str) {
+    let os_id = std.os.target_os()
+    if os_id == 1u8 {
+        ("SF Pro Text", "SF Mono")
+    } else if os_id == 2u8 {
+        ("Segoe UI", "Cascadia Mono")
+    } else {
+        ("Google Sans", "JetBrainsMono Nerd Font")
+    }
+}
+
+priv fn register_fonts(mut r: ui.app.Runner<app.WinId, app.Msg>) needs { ui.WindowHost } {
+    let (sans, mono) = platform_font_names()
+    r.font(ui.FACE_REGULAR, sans, 0u8)
+    r.font(ui.FACE_MEDIUM, sans, 1u8)
+    r.font(ui.FACE_SEMIBOLD, sans, 2u8)
+    r.font(ui.FACE_BOLD, sans, 3u8)
+    r.font(ui.FACE_MONO, mono, 0u8)
+    r.font(ui.FACE_TABULAR_MONO, mono, 1u8)
+}
+
+priv fn open_camera_index(move prev_cam: camera.CameraStream, mut s: app.AppState, idx: u64) -> camera.CameraStream needs { camera.V4l2Libc, std.sys.Process } {
+    prev_cam.destroy()
+    s.cam_streaming = false
+    if idx >= s.cam_paths.len() {
+        s.cam_error = "No camera found."
+        return camera.CameraStream.empty()
+    }
+    let opened = camera.CameraStream.open(s.cam_paths[idx], s.cam_names[idx])
+    if opened.is_streaming() {
+        s.cam_streaming = true
+        s.cam_w = opened.out_w
+        s.cam_h = opened.out_h
+        s.cam_error = ""
+    } else {
+        s.cam_error = match opened.status {
+            .Error { reason } => reason.clone()
+            _ => "Camera offline"
+        }
+    }
+    move opened
+}
+
+/// Run zero-alloc native-resolution perspective AR cube face detection on the live camera frame.
+priv fn update_live_detection(mut det: vision.CubeDetector, mut st: app.AppState, rgba: [u8], w: u64, h: u64) {
+    let (refs, cal) = st.pool.live_anchors()
+    let prev = st.detected
+    st.detected = det.detect(rgba, w, h, refs, cal, prev)
+}
+
+/// Headless Retina screenshot renderer: `bloodcube --shot <out.png> <scan|fix|solve|drawer|learn> [light|wide|narrow]`
+priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 needs { ui.WindowHost } {
+    let light = mode_flag == "light"
+    let (win_w, win_h): (f32, f32) = if mode_flag == "wide" {
+        (1920.0, 1080.0)
+    } else if mode_flag == "narrow" {
+        (720.0, 560.0)
+    } else {
+        (1240.0, 800.0)
+    }
+    let theme: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let sh = ui.Window.open(win_w, win_h, "BloodCube", theme, .Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let (sans, mono) = platform_font_names()
+    let _ = sh.font(ui.FACE_REGULAR, sans, 0u8)
+    let _ = sh.font(ui.FACE_MEDIUM, sans, 1u8)
+    let _ = sh.font(ui.FACE_SEMIBOLD, sans, 2u8)
+    let _ = sh.font(ui.FACE_BOLD, sans, 3u8)
+    let _ = sh.font(ui.FACE_MONO, mono, 0u8)
+    let _ = sh.font(ui.FACE_TABULAR_MONO, mono, 1u8)
+
+    let mock_devs: Vec<camera.CameraDevice> = [
+        camera.CameraDevice { path: "/dev/video0", name: "USB Webcam", driver: "uvcvideo", is_hardware: true }
+        camera.CameraDevice { path: "/dev/video2", name: "Integrated Camera", driver: "uvcvideo", is_hardware: true }
+    ]
+    let st = app.AppState.init(mock_devs)
+    st.dark = !light
+    app.sync_icon_atlas(mut st.icons, mut sh, st.dark)
+
+    let scr = cube.generate_scramble(2026u64, 18u64)
+    st.facelets = cube.FaceletCube.solved().apply_seq(scr)
+    app.recompute_solutions(mut st)
+    if tab_name == "solve" {
+        st.tab = .Solve
+        st.step_idx = 3u64
+    } else if tab_name == "drawer" {
+        st.tab = .Solve
+        st.step_idx = 3u64
+        st.stage_drawer_open = true
+    } else if tab_name == "fix" {
+        st.tab = .Scan
+        st.scan_phase = .ReviewFix
+        st.facelets.s[0u64] = 3u8
+    } else if tab_name == "learn" {
+        st.tab = .Learn
+        st.selected_lesson = 1u64
+        st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+    } else {
+        st.tab = .Scan
+        let refs = vision.default_anchors()
+        let labs_g: [vision.Lab; 9] = [refs[2u64]; 9]
+        let labs_o: [vision.Lab; 9] = [refs[1u64]; 9]
+        let _ = st.pool.commit_face(labs_g, 0.9, true)
+        let _ = st.pool.commit_face(labs_o, 0.9, true)
+    }
+
+    let sc = ui.Scene.open<app.Msg>(2048u64, win_w, win_h)
+    for _f in 0..2u64 {
+        let _ = sc.step_host_with(st, mut sh, { s, mut v =>
+            app.draw_root(.Main, s, mut v)
+        })
+        let _ = sh.present_offscreen(mut sc, .Relayout, true)
+    }
+    if sh.screenshot(out_path) { 0u8 } else { 3u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() >= 1u64 {
+        let a0 = args[0u64]
+        if a0 == "--version" || a0 == "-V" {
+            return try {
+                std.os.print("bloodcube ${APP_VERSION}\n")?
+                0u8
+            } catch {
+                std.os.Errno { .. } => 1u8
+            }
+        }
+        if a0 == "--help" || a0 == "-h" {
+            let help = "BloodCube ${APP_VERSION} - Native Rubik's cube scanner, solver, and 3D voice coach\n\nUsage:\n  bloodcube                      Launch the desktop application\n  bloodcube --version | -V       Print version and exit\n  bloodcube --help    | -h       Print this help text\n"
+            return try {
+                std.os.print(help)?
+                0u8
+            } catch {
+                std.os.Errno { .. } => 1u8
+            }
+        }
+    }
+    if args.len() >= 3u64 && args[0u64] == "--shot" {
+        let mode_flag = if args.len() >= 4u64 { args[3u64] } else { "" }
+        return provide { ui.WindowHost } { run_headless_shot(args[1u64], args[2u64], mode_flag) }
+    }
+
+    provide { camera.V4l2Libc, ui.WindowHost } {
+        let devs = camera.enumerate_cameras()
+        let st = app.AppState.init(devs)
+        let cam = camera.CameraStream.empty()
+        let detector = vision.CubeDetector {}
+        let voice = audio.VoicePlayer.init()
+        st.voice_available = voice.available()
+        defer cam.destroy()
+        defer voice.destroy()
+
+        if st.cam_paths.len() > 0u64 {
+            cam = open_camera_index(move cam, mut st, 0u64)
+            if !st.cam_streaming && st.cam_paths.len() > 1u64 {
+                st.active_cam = 1u64
+                cam = open_camera_index(move cam, mut st, 1u64)
+            }
+        }
+
+        let runner = ui.app.Runner.open<app.WinId, app.Msg>()
+        defer runner.close()
+        register_fonts(mut runner)
+
+        let running = true
+        while running {
+            if !st.icons.loaded || st.icons.dark != st.dark {
+                let want_dark = st.dark
+                let atlas = st.icons
+                let synced = runner.with_window(.Main) { mut w =>
+                    app.sync_icon_atlas(mut atlas, mut w, want_dark)
+                }
+                st.icons = atlas
+                if synced { runner.invalidate(.Main) }
+            }
+
+            if st.want_cam_switch is .Some(next_idx) {
+                st.want_cam_switch = .None
+                cam = open_camera_index(move cam, mut st, next_idx)
+                runner.invalidate(.Main)
+            }
+
+            if st.want_speak is .Some(code) {
+                st.want_speak = .None
+                voice.speak(code)
+            }
+            st.voice_busy = voice.poll_playing()
+
+            if st.tab == .Scan && cam.is_streaming() {
+                if cam.poll_frame(st.mirror_cam) {
+                    update_live_detection(mut detector, mut st, cam.rgba, cam.out_w, cam.out_h)
+                    st.cam_frame_seq += 1u64
+                    let cur_id = st.cam_image
+                    let new_id = cur_id
+                    let _ = runner.with_window(.Main) { mut w =>
+                        new_id = w.replace_image(cur_id, cam.rgba, cam.out_w, cam.out_h)
+                    }
+                    st.cam_image = new_id
+                    runner.invalidate(.Main)
+                }
+            }
+
+            let step_ok = runner.next(
+                mut st,
+                { s, mut sh =>
+                    let spec = ui.app.WindowSpec {
+                        kind: .Standard {
+                            initial_size: ui.Size { w: 1240.0, h: 800.0 }
+                            initial_origin: .None
+                            min: .Some(ui.Size { w: 720.0, h: 560.0 })
+                            toolbar: .None
+                            close: .Close
+                            visible: true
+                            tabbed: false
+                        }
+                        theme: if s.dark { .Dark } else { .Light }
+                        motion: .Full
+                        screen_share_private: false
+                        capacity: 2048u64
+                    }
+                    sh.window_with(.Main, "BloodCube", spec)
+                    let need_fast = !s.icons.loaded || s.anim_active || s.playing || s.demo_anim_active || s.demo_playing || s.reveal_ticks > 0u64 || s.tab == .Scan || s.voice_busy || (s.tab == .Solve && s.idle_spin_phase > 0.0)
+                    let interval = if need_fast { std.time.millis(16i64) } else { std.time.millis(120i64) }
+                    sh.every("tick", interval, .Tick)
+                },
+                app.draw_root,
+                app.update,
+            )
+            if !step_ok {
+                running = false
+            }
+        }
+        0u8
+    }
+}
