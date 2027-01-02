@@ -21,7 +21,7 @@ priv fn make_test_state(dark: bool, touch: bool, edges: EdgeInsets) -> AppState 
     st.can_torch = touch
     st.icons.loaded = true
     st.icons.dark = dark
-    st.icons.ids = [ui.ImageId { raw: 1u32 }; 175]
+    st.icons.ids = [ui.ImageId { raw: 1u32 }; 180]
     let scr = bloodcube.cube.generate_scramble(2026u64, 18u64)
     st.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
     recompute_solutions(mut st)
@@ -710,4 +710,258 @@ test "gemini nav drawer, settings overlay, reduce-motion override & external lin
     let saw_gh = for c in hc { if c is .OpenLink { link: .GitHubRepo } { break true } } else { false }
     let saw_dev = for c in hc { if c is .OpenLink { link: .DeveloperSite } { break true } } else { false }
     assert saw_gh && saw_dev
+}
+
+priv fn count_haptic(cmds: [HostCmd], want: HapticEvent) -> u64 {
+    let n: u64 = 0u64
+    for c in cmds {
+        if c is .Haptic { event } && event == want {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "swipe gestures: live nav drawer pull-open, hysteresis threshold, commit spring, and abort" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    s.tab = .Solve
+    let _ = s.drain_host_cmds()
+
+    // Pull right past 92pt: Threshold fires once, resets below 76pt, fires again when re-crossing
+    update(mut s, .StageSwipeStart(.NavAndUp, 296.0, 560.0), mut cmds)
+    update(mut s, .Tick(0.016), mut cmds)
+    update(mut s, .StageSwipeMove(50.0, 4.0), mut cmds)
+    assert s.peek_kind == .NavDrawer && (s.peek_px - 50.0).abs() < 0.1
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 0u64
+
+    update(mut s, .StageSwipeMove(110.0, 4.0), mut cmds)
+    update(mut s, .StageSwipeMove(130.0, 4.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+
+    update(mut s, .StageSwipeMove(70.0, 4.0), mut cmds)
+    update(mut s, .StageSwipeMove(120.0, 4.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+
+    // Release commits NavDrawer with smooth spring handoff from (296 - 120)
+    update(mut s, .StageSwipeEnd, mut cmds)
+    assert s.nav_drawer_open && s.peek_kind == .Idle
+    assert s.sheet_from_peek && s.sheet_spring_active
+    assert (s.sheet_drag_y - 176.0).abs() < 0.5
+    assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.sheet_spring_active && !s.sheet_from_peek && s.sheet_drag_y == 0.0
+
+    // Partial pull (< 92pt) after pause springs back to closed and unmounts peek
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .StageSwipeStart(.NavAndUp, 296.0, 560.0), mut cmds)
+    update(mut s, .StageSwipeMove(52.0, 0.0), mut cmds)
+    for _ in 0..6u64 { update(mut s, .Tick(0.016), mut cmds) }
+    update(mut s, .StageSwipeEnd, mut cmds)
+    assert !s.nav_drawer_open && s.peek_kind == .NavDrawer && s.peek_spring_active
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.peek_kind == .Idle && !s.peek_spring_active && s.peek_px == 0.0
+
+    // Render check while mid-peek stays clean on non-ClipSlice rules, and full slide (296pt) is 0 findings
+    s.peek_kind = .NavDrawer
+    s.peek_px = 168.0
+    {
+        let sc_mid = step_scene(s, 412.0, 915.0)
+        let cfg_mid = ui.LayoutLintConfig {
+            theme: .Dark
+            check_viewport_read: true
+            check_text_below_6pt: true
+            flags: ui.LINT_CONCENTRIC_RADIUS | ui.LINT_REDUNDANT_OVERDRAW
+            min_hit_pt: 48.0
+        }
+        let fs = ui.lint_layout(sc_mid, cfg_mid)
+        for f in fs {
+            assert f.rule is ui.LayoutRule.ClipSlice
+        }
+    }
+    s.peek_px = 296.0
+    assert check_frame(s, 412.0, 915.0, 48.0) == 0u64
+    s.theme_mode = .Light
+    s.dark = false
+    s.icons.dark = false
+    assert check_frame(s, 412.0, 915.0, 48.0) == 0u64
+}
+
+priv fn test_draw_main(st: AppState, mut v: ui.View<Msg>) {
+    draw_root(.Main, st, mut v)
+}
+
+priv fn test_on_main(mut st: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut st, move msg, mut cmds)
+    move cmds
+}
+
+test "swipe gestures: live ui.Scene pointer drag opens nav drawer unoccluded while cube center orbits" {
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    s.tab = .Solve
+    s.step_idx = 3u64
+    let sc = ui.Scene.open<Msg>(2048u64, 412.0, 915.0)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+
+    // Locate hero_stage empty band above the 3D cube
+    let stage_id = ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("hero_stage")
+    let cube_id = stage_id.child("cube_center").child("hero_3d")
+    let snaps = ui.snapshot_rects(sc, [stage_id, cube_id])
+    assert snaps.len() == 2u64
+    let st_r = snaps[0u64].rect
+    let cb_r = snaps[1u64].rect
+    let start_x = st_r.x + 24.0
+    let start_y = st_r.y + 24.0
+    assert start_y < cb_r.y
+
+    sc.input_with(mut s, ui.Input.Down { x: start_x, y: start_y }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: start_x + 40.0, y: start_y }, test_draw_main, test_on_main)
+    assert s.peek_kind == .NavDrawer
+    // Re-step so the live `nav_drawer` overlay actually mounts over `solve_swipe_bg` mid-drag!
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+    sc.input_with(mut s, ui.Input.Move { x: start_x + 120.0, y: start_y }, test_draw_main, test_on_main)
+    assert s.peek_px >= 115.0
+    sc.input_with(mut s, ui.Input.Up { x: start_x + 120.0, y: start_y }, test_draw_main, test_on_main)
+    assert s.nav_drawer_open
+
+    // Close drawer, then drag dead-center on hero_3d -> orbits cube without opening peek
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+    let cx = cb_r.x + cb_r.w * 0.5
+    let cy = cb_r.y + cb_r.h * 0.5
+    let yaw0 = s.yaw
+    sc.input_with(mut s, ui.Input.Down { x: cx, y: cy }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: cx + 80.0, y: cy }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Up { x: cx + 80.0, y: cy }, test_draw_main, test_on_main)
+    assert s.peek_kind == .Idle && !s.nav_drawer_open
+    assert (s.yaw - yaw0).abs() > 0.2
+}
+
+test "swipe gestures: swipe-up Stages/Lessons, ReviewFix back, drawer tap vs swipe-close, move cue swipe" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+
+    // 1. Swipe up on Solve -> StagesSheet
+    s.tab = .Solve
+    update(mut s, .StageSwipeStart(.NavAndUp, 296.0, 560.0), mut cmds)
+    update(mut s, .StageSwipeMove(0.0, -110.0), mut cmds)
+    assert s.peek_kind == .StagesSheet
+    update(mut s, .StageSwipeEnd, mut cmds)
+    assert s.stage_drawer_open
+
+    // 2. Swipe up on Learn -> LessonsSheet
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    s.tab = .Learn
+    update(mut s, .StageSwipeStart(.NavAndUp, 296.0, 560.0), mut cmds)
+    update(mut s, .StageSwipeMove(0.0, -110.0), mut cmds)
+    assert s.peek_kind == .LessonsSheet
+    update(mut s, .StageSwipeEnd, mut cmds)
+    assert s.lesson_sheet_open
+
+    // 3. Swipe right on Scan ReviewFix -> returns to live Capturing
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    s.tab = .Scan
+    s.scan_phase = .ReviewFix
+    let _ = s.drain_host_cmds()
+    update(mut s, .StageSwipeStart(.ReviewBack, 296.0, 440.0), mut cmds)
+    update(mut s, .StageSwipeMove(80.0, 0.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .StageSwipeEnd, mut cmds)
+    assert s.scan_phase == .Capturing
+    assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
+
+    // 4. Drawer tap vs swipe-close on nav rows & scrim
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    update(mut s, .DrawerSwipeStart(.SetTab(.Solve)), mut cmds)
+    update(mut s, .DrawerSwipeMove(-3.0, -3.0, 1.0), mut cmds)
+    update(mut s, .DrawerSwipeEnd, mut cmds)
+    assert s.tab == .Solve && !s.nav_drawer_open
+
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    update(mut s, .DrawerSwipeStart(.CloseOverlay), mut cmds)
+    update(mut s, .DrawerSwipeMove(-2.0, -2.0, 0.0), mut cmds)
+    update(mut s, .DrawerSwipeEnd, mut cmds)
+    assert !s.nav_drawer_open
+
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .DrawerSwipeStart(.SetTab(.Learn)), mut cmds)
+    update(mut s, .DrawerSwipeMove(110.0, -110.0, 4.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .DrawerSwipeEnd, mut cmds)
+    assert !s.nav_drawer_open && s.tab == .Solve
+    assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
+
+    // 5. Horizontal move-cue swipe on Solve advances & retreats steps
+    s.tab = .Solve
+    s.step_idx = 2u64
+    update(mut s, .MoveSwipeStart, mut cmds)
+    update(mut s, .MoveSwipeMove(-48.0, 2.0), mut cmds)
+    update(mut s, .MoveSwipeEnd, mut cmds)
+    assert s.anim_active && s.solve_turn_outcome == .AdvanceStep
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.step_idx == 3u64
+
+    update(mut s, .MoveSwipeStart, mut cmds)
+    update(mut s, .MoveSwipeMove(48.0, 2.0), mut cmds)
+    update(mut s, .MoveSwipeEnd, mut cmds)
+    assert s.anim_active && s.solve_turn_outcome == .RetreatStep
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.step_idx == 2u64
+}
+
+test "haptics: magnetic step settle, auto-demo silence, orbit pitch boundary, and mute toggle" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+
+    // 1. Solve turn settle emits Step haptic
+    s.tab = .Solve
+    s.step_idx = 1u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .StepForward, mut cmds)
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Step) >= 1u64
+
+    // 2. Sandbox turn settle emits Step haptic
+    s.tab = .Learn
+    let _ = s.drain_host_cmds()
+    update(mut s, .SandboxMove(bloodcube.cube.MV_R), mut cmds)
+    for _ in 0..80u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Step) >= 1u64
+
+    // 3. Passive looping Learn auto-demo does NOT spam Step haptic
+    s.show_sandbox = false
+    s.demo_playing = true
+    s.demo_step = 0u64
+    s.demo_pause_s = 0.0
+    let _ = s.drain_host_cmds()
+    for _ in 0..120u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Step) == 0u64
+
+    // 4. Orbit pitch clamp emits Threshold once per hit (resets when moving away)
+    update(mut s, .OrbitStart(0.0, 0.0), mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .OrbitMove(0.0, 400.0), mut cmds)
+    update(mut s, .OrbitMove(0.0, 450.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .OrbitMove(0.0, 0.0), mut cmds)
+    update(mut s, .OrbitMove(0.0, 400.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+
+    // 5. ToggleHaptics mutes all haptics; re-enabling emits Commit preview
+    update(mut s, .ToggleHaptics, mut cmds)
+    assert !s.haptics_enabled
+    let _ = s.drain_host_cmds()
+    update(mut s, .CycleTheme, mut cmds)
+    update(mut s, .OrbitReset, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 0u64
+    update(mut s, .ToggleHaptics, mut cmds)
+    assert s.haptics_enabled
+    assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
 }

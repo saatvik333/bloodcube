@@ -175,8 +175,19 @@ priv fn draw_learn_alg_dock(
     let use_two_row = learn_alg_needs_two_rows(l, dock_w, touch)
 
     if use_two_row {
+        let is_short_alg = s.demo_sol is .Some(sol) && sol.steps.len() <= 6u64
         v.col("alg_dock_2", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
             v.row("ad_top", ui.Box { w: .Fill, h: .Hug, min_h: btn_sz, align: .Center, justify: .Center, gap: if touch { 4.0 } else { 8.0 }, pad: ui.Insets.xy(if touch { 0.0 } else { 4.0 }, 0.0) }) { mut v =>
+                if !is_short_alg {
+                    v.on_drag { ev =>
+                        match ev.kind {
+                            .Start => .Some(.MoveSwipeStart)
+                            .Move => .Some(.MoveSwipeMove(ev.dx, ev.dy))
+                            .End => .Some(.MoveSwipeEnd)
+                            .Cancel => .Some(.MoveSwipeCancel)
+                        }
+                    }
+                }
                 if s.demo_sol is .Some(sol) && sol.steps.len() <= 6u64 {
                     for k in 0..sol.steps.len() {
                         dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == disp_demo, if touch { .Fill } else { .Hug }, btn_sz, p, .JumpLessonStep(k))
@@ -231,6 +242,14 @@ priv fn draw_learn_alg_dock(
                 }
             } else {
                 v.row("alg_txt_w", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    v.on_drag { ev =>
+                        match ev.kind {
+                            .Start => .Some(.MoveSwipeStart)
+                            .Move => .Some(.MoveSwipeMove(ev.dx, ev.dy))
+                            .End => .Some(.MoveSwipeEnd)
+                            .Cancel => .Some(.MoveSwipeCancel)
+                        }
+                    }
                     if next_mv < 18u8 {
                         let mb_st = v.style(ui.Style { bg: .Some(p.accent), radius: 10.0 })
                         v.row("lmb", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: mb_st }) { mut v =>
@@ -345,7 +364,13 @@ priv fn draw_learn_canvas(
             }
 
             // 2. Full-Height Hero 3D Cube + Non-Shifting Floating Controls
+            let vp_sz = v.vp()
+            let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { stage_w })
+            let sheet_h = modal_sheet_size(lc, if vp_sz.w > 100.0 { vp_sz.w } else { stage_w }, if vp_sz.h > 100.0 { vp_sz.h } else { body_h })
             v.stack("learn_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if !(lc is .Desktop) {
+                    draw_stage_swipe_bg(mut v, "learn_swipe_bg", if is_port { .NavAndUp } else { .UpOnly }, nav_w, sheet_h)
+                }
                 v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                         yaw: s.yaw
@@ -410,9 +435,13 @@ priv fn draw_learn_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
         let m = if left_w < body_h - 16.0 { left_w } else { body_h - 16.0 }
         if m > 360.0 { 360.0 } else if m < 180.0 { 180.0 } else { m }
     }
+    let vp_sz = v.vp()
+    let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { vp_w })
+    let sheet_h = modal_sheet_size(.MobileLandscape, if vp_sz.w > 100.0 { vp_sz.w } else { vp_w }, if vp_sz.h > 100.0 { vp_sz.h } else { body_h })
     let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
     v.row("l_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
         v.stack("ll_cube", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_stage_swipe_bg(mut v, "learn_swipe_bg", .NavOnly, nav_w, sheet_h)
             v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                     yaw: s.yaw, pitch: s.pitch, active_move: next_mv, anim_angle_rad: angle_rad,

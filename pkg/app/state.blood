@@ -61,11 +61,43 @@ pub struct CameraInfo {
 
 @derive(Copy, Eq, Show)
 pub enum HapticEvent {
-    Tick
-    FaceLocked
-    CubeVerified
-    Solved
-    Warning
+    Tick         // Light UI tap, tab switch, slider 5% detent
+    Step         // Crisp speedcube magnetic-detent slice settle
+    FaceLocked   // Solid AR face lock
+    CubeVerified // Double-pulse 6-face verification
+    Solved       // Celebratory ascending solve finish
+    Warning      // Reject double-buzz (parity / invalid cube)
+    Threshold    // Subtle detent bump once per drag/orbit threshold crossing
+    Commit       // Affirmative snap on swipe commit, orbit reset, scramble, haptics-on preview
+}
+
+@derive(Copy, Eq, Show)
+pub enum PeekKind {
+    Idle
+    NavDrawer
+    StagesSheet
+    LessonsSheet
+}
+
+@derive(Copy, Eq, Show)
+pub enum StageSwipeMode {
+    NavOnly      // Scan capturing: swipe right -> live 1:1 NavDrawer
+    NavAndUp     // Solve/Learn MobilePortrait: swipe right -> NavDrawer, swipe up -> Stages/Lessons
+    UpOnly       // Solve/Learn Compact: swipe up -> Stages/Lessons
+    ReviewBack   // Scan ReviewFix: swipe right -> BackToCamera
+}
+
+@derive(Copy, Eq)
+pub enum DrawerTapAction {
+    NoOp
+    CloseOverlay
+    SetTab(Tab)
+    NavToStages
+    NavToLessons
+    NavToSandbox
+    LoadSampleScramble
+    ToggleSettings
+    CycleTheme
 }
 
 @derive(Copy, Eq, Show)
@@ -124,6 +156,7 @@ pub enum Msg {
     SetSystemDark(bool)
     SetReduceMotion(bool)
     ToggleReduceMotion
+    ToggleHaptics
     SetTouchHost(bool)
     SetCamPermission(CamPermission)
     SetCanTorch(bool)
@@ -186,6 +219,17 @@ pub enum Msg {
     SheetDragMove(f32)
     SheetDragEnd
     SheetDragCancel
+    DrawerSwipeStart(DrawerTapAction)
+    DrawerSwipeMove(f32, f32, f32)
+    DrawerSwipeEnd
+    StageSwipeStart(StageSwipeMode, f32, f32)
+    StageSwipeMove(f32, f32)
+    StageSwipeEnd
+    StageSwipeCancel
+    MoveSwipeStart
+    MoveSwipeMove(f32, f32)
+    MoveSwipeEnd
+    MoveSwipeCancel
     BackPreviewStart
     BackPreviewProgress(f32)
     BackPreviewCancel
@@ -262,6 +306,7 @@ pub struct AppState {
     pub voice_enabled: bool = true
     pub voice_available: bool = true
     pub voice_busy: bool = false
+    pub haptics_enabled: bool = true
     pub show_hints: bool = false
     pub stage_drawer_open: bool = false
     pub lesson_sheet_open: bool = false
@@ -287,6 +332,7 @@ pub struct AppState {
     pub pitch_vel: f32 = 0.0
     pub last_dt_s: f32 = 0.016
     pub orbit_reset_active: bool = false
+    pub orbit_pitch_clamped: bool = false
     pub orbit_tap_timer_s: f32 = 0.0
     pub orbit_drag_max_sq: f32 = 0.0
     pub idle_spin_phase: f32 = 0.0
@@ -296,10 +342,35 @@ pub struct AppState {
     pub sheet_drag_vel: f32 = 0.0
     pub sheet_drag_elapsed_s: f32 = 0.0
     pub sheet_dragging: bool = false
+    pub sheet_from_peek: bool = false
+    pub sheet_threshold_hit: bool = false
+    pub drawer_tap_action: DrawerTapAction = .NoOp
+    pub drawer_drag_max_sq: f32 = 0.0
     pub sheet_spring: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
     pub sheet_spring_active: bool = false
     pub back_preview: f32 = 0.0
     pub back_preview_active: bool = false
+
+    // Live Interactive Stage Swipe & Drawer Peek State
+    pub stage_swipe_active: bool = false
+    pub stage_swipe_mode: StageSwipeMode = .NavOnly
+    pub stage_swipe_nav_w: f32 = 296.0
+    pub stage_swipe_sheet_h: f32 = 440.0
+    pub stage_swipe_threshold_hit: bool = false
+    pub peek_kind: PeekKind = .Idle
+    pub peek_px: f32 = 0.0
+    pub peek_vel: f32 = 0.0
+    pub peek_elapsed_s: f32 = 0.0
+    pub peek_spring: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub peek_spring_active: bool = false
+
+    // Horizontal Move-Cue Swipe State (Solve / Learn)
+    pub move_swipe_active: bool = false
+    pub move_swipe_dx: f32 = 0.0
+    pub move_swipe_dy: f32 = 0.0
+    pub move_swipe_vel: f32 = 0.0
+    pub move_swipe_elapsed_s: f32 = 0.0
+    pub move_swipe_threshold_hit: bool = false
 
     // Choreographed Turn Arrow (delegated to `pkg/render/motion_physics.ArrowMotion`)
     pub arrow_motion: bloodcube.render.ArrowMotion = bloodcube.render.ArrowMotion {
@@ -387,6 +458,7 @@ pub fn AppState.wants_high_refresh(s: AppState) -> bool {
     }
     if s.solve_step_queue != 0i64 || s.demo_step_queue != 0i64 { return true }
     if s.sheet_dragging || s.sheet_spring_active || s.back_preview_active { return true }
+    if s.stage_swipe_active || s.peek_spring_active || s.peek_kind != .Idle || s.move_swipe_active { return true }
     if s.orbit.is_moving() || s.orbit_reset_active || s.drag_active { return true }
     let mode = bloodcube.render.motion_mode(s.reduce_motion)
     if s.arrow_motion.is_animating(arrow_target_visible(s), mode) { return true }
@@ -498,6 +570,7 @@ priv fn sync_keep_screen_on(mut s: AppState) {
 }
 
 priv fn emit_haptic(mut s: AppState, event: HapticEvent) {
+    if !s.haptics_enabled { return }
     push_cmd(mut s, .Haptic { event })
 }
 
@@ -661,10 +734,294 @@ priv fn reset_sheet_motion(mut s: AppState) {
     s.sheet_drag_vel = 0.0
     s.sheet_drag_elapsed_s = 0.0
     s.sheet_dragging = false
+    s.sheet_from_peek = false
+    s.sheet_threshold_hit = false
+    s.drawer_tap_action = .NoOp
+    s.drawer_drag_max_sq = 0.0
     s.sheet_spring = motion.rest(0.0)
     s.sheet_spring_active = false
     s.back_preview = 0.0
     s.back_preview_active = false
+}
+
+priv fn reset_peek_motion(mut s: AppState) {
+    s.stage_swipe_active = false
+    s.stage_swipe_threshold_hit = false
+    s.peek_kind = .Idle
+    s.peek_px = 0.0
+    s.peek_vel = 0.0
+    s.peek_elapsed_s = 0.0
+    s.peek_spring = motion.rest(0.0)
+    s.peek_spring_active = false
+}
+
+priv fn reset_move_swipe(mut s: AppState) {
+    s.move_swipe_active = false
+    s.move_swipe_dx = 0.0
+    s.move_swipe_dy = 0.0
+    s.move_swipe_vel = 0.0
+    s.move_swipe_elapsed_s = 0.0
+    s.move_swipe_threshold_hit = false
+}
+
+priv fn update_threshold_haptic(mut s: AppState, current: f32, hi: f32, lo: f32, hit: bool) -> bool {
+    if !hit && current >= hi {
+        emit_haptic(mut s, .Threshold)
+        true
+    } else if hit && current < lo {
+        false
+    } else {
+        hit
+    }
+}
+
+priv fn run_solve_step_forward(mut s: AppState) {
+    s.playing = false
+    if s.reduce_motion {
+        s.anim_active = false
+        s.anim_angle_rad = 0.0
+        s.solve_step_queue = 0i64
+        let total = active_sol_len(s)
+        if s.step_idx < total {
+            let mv = active_sol_move(s, s.step_idx)
+            s.step_idx += 1u64
+            if s.step_idx >= total {
+                queue_voice(mut s, VOICE_SOLVED)
+                emit_haptic(mut s, .Solved)
+            } else if mv < 18u8 {
+                queue_voice(mut s, mv)
+                emit_haptic(mut s, .Step)
+            }
+        }
+    } else if !s.anim_active {
+        begin_solve_step_forward(mut s)
+    } else if s.solve_turn_outcome == .RetreatStep {
+        s.solve_step_queue = 0i64
+        s.solve_turn.retarget_zero(.Full)
+        s.solve_turn_outcome = .ReturnToRest
+        emit_haptic(mut s, .Tick)
+    } else if s.solve_step_queue < 6i64 {
+        s.solve_step_queue += 1i64
+        emit_haptic(mut s, .Tick)
+    }
+    sync_keep_screen_on(mut s)
+}
+
+priv fn run_solve_step_back(mut s: AppState) {
+    s.playing = false
+    if s.reduce_motion {
+        s.anim_active = false
+        s.anim_angle_rad = 0.0
+        s.solve_step_queue = 0i64
+        if s.step_idx > 0u64 {
+            s.step_idx -= 1u64
+            queue_voice(mut s, VOICE_STOP)
+            emit_haptic(mut s, .Step)
+        }
+    } else if !s.anim_active {
+        begin_solve_step_back(mut s)
+    } else if s.solve_turn_outcome == .AdvanceStep {
+        s.solve_step_queue = 0i64
+        s.solve_turn.retarget_zero(.Full)
+        s.solve_turn_outcome = .ReturnToRest
+        queue_voice(mut s, VOICE_STOP)
+        emit_haptic(mut s, .Tick)
+    } else if s.solve_step_queue > -6i64 {
+        s.solve_step_queue -= 1i64
+        queue_voice(mut s, VOICE_STOP)
+        emit_haptic(mut s, .Tick)
+    }
+    sync_keep_screen_on(mut s)
+}
+
+priv fn run_demo_step_forward(mut s: AppState) {
+    s.show_sandbox = false
+    s.demo_playing = false
+    if s.reduce_motion {
+        s.demo_anim_active = false
+        s.demo_angle_rad = 0.0
+        s.demo_step_queue = 0i64
+        if s.demo_sol is .Some(sol) && s.demo_step < sol.move_count() {
+            let mv = sol.steps[s.demo_step].mv
+            s.demo_step += 1u64
+            queue_voice(mut s, mv)
+            emit_haptic(mut s, .Step)
+        }
+    } else if !s.demo_anim_active {
+        begin_demo_step_forward(mut s)
+    } else if s.demo_turn_outcome == .RetreatStep {
+        s.demo_step_queue = 0i64
+        s.demo_turn.retarget_zero(.Full)
+        s.demo_turn_outcome = .ReturnToRest
+        emit_haptic(mut s, .Tick)
+    } else if s.demo_step_queue < 6i64 {
+        s.demo_step_queue += 1i64
+        emit_haptic(mut s, .Tick)
+    }
+    sync_keep_screen_on(mut s)
+}
+
+priv fn run_demo_step_back(mut s: AppState) {
+    s.show_sandbox = false
+    s.demo_playing = false
+    if s.reduce_motion {
+        s.demo_anim_active = false
+        s.demo_angle_rad = 0.0
+        s.demo_step_queue = 0i64
+        if s.demo_step > 0u64 {
+            s.demo_step -= 1u64
+            queue_voice(mut s, VOICE_STOP)
+            emit_haptic(mut s, .Step)
+        }
+    } else if !s.demo_anim_active {
+        begin_demo_step_back(mut s)
+    } else if s.demo_turn_outcome == .AdvanceStep {
+        s.demo_step_queue = 0i64
+        s.demo_turn.retarget_zero(.Full)
+        s.demo_turn_outcome = .ReturnToRest
+        queue_voice(mut s, VOICE_STOP)
+        emit_haptic(mut s, .Tick)
+    } else if s.demo_step_queue > -6i64 {
+        s.demo_step_queue -= 1i64
+        queue_voice(mut s, VOICE_STOP)
+        emit_haptic(mut s, .Tick)
+    }
+    sync_keep_screen_on(mut s)
+}
+
+priv fn close_all_overlays(mut s: AppState) {
+    s.stage_drawer_open = false
+    s.lesson_sheet_open = false
+    s.settings_open = false
+    s.nav_drawer_open = false
+    reset_sheet_motion(mut s)
+    reset_peek_motion(mut s)
+}
+
+priv fn apply_tab(mut s: AppState, t: Tab) {
+    if s.tab != t { emit_haptic(mut s, .Tick) }
+    s.tab = t
+    close_all_overlays(mut s)
+    reset_move_swipe(mut s)
+    if t != .Solve {
+        s.playing = false
+        s.solve_step_queue = 0i64
+        queue_voice(mut s, VOICE_STOP)
+    }
+    if t == .Solve && s.sol_lbl is .None {
+        recompute_solutions(mut s)
+    }
+    sync_keep_screen_on(mut s)
+}
+
+priv fn apply_load_scramble(mut s: AppState) {
+    s.scramble_seed += 137u64
+    let scr = bloodcube.cube.generate_scramble(s.scramble_seed, 18u64)
+    s.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
+    recompute_solutions(mut s)
+    s.idle_spin_phase = 0.0
+    s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
+    sync_orbit_fields(mut s)
+    s.tab = .Solve
+    s.scan_phase = .Capturing
+    close_all_overlays(mut s)
+    reset_move_swipe(mut s)
+    s.solve_step_queue = 0i64
+    s.demo_step_queue = 0i64
+    queue_voice(mut s, VOICE_STOP)
+    emit_haptic(mut s, .Commit)
+    sync_keep_screen_on(mut s)
+}
+
+priv fn apply_sheet_drag_move(mut s: AppState, dy: f32) {
+    let next_y: f32 = if dy < 0.0 {
+        let rb = dy * 0.14
+        if rb < -24.0 { -24.0 } else { rb }
+    } else {
+        dy
+    }
+    let sample_dt = if s.sheet_drag_elapsed_s >= 0.004 {
+        bloodcube.render.clamp_dt(s.sheet_drag_elapsed_s)
+    } else if s.last_dt_s >= 0.004 {
+        s.last_dt_s
+    } else {
+        0.0083
+    }
+    s.sheet_drag_elapsed_s = 0.0
+    let inst_v = (next_y - s.sheet_drag_y) / sample_dt
+    let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
+    s.sheet_drag_vel = s.sheet_drag_vel * (1.0 - alpha) + inst_v * alpha
+    s.sheet_drag_y = next_y
+    s.sheet_threshold_hit = update_threshold_haptic(mut s, s.sheet_drag_y, 84.0, 68.0, s.sheet_threshold_hit)
+}
+
+priv fn apply_sheet_drag_end(mut s: AppState) {
+    s.sheet_dragging = false
+    if s.sheet_drag_y > 84.0 || (s.sheet_drag_y > 28.0 && s.sheet_drag_vel > 420.0) {
+        close_all_overlays(mut s)
+        emit_haptic(mut s, .Commit)
+    } else if s.reduce_motion {
+        s.sheet_drag_y = 0.0
+        s.sheet_drag_vel = 0.0
+        s.sheet_threshold_hit = false
+        s.sheet_spring_active = false
+    } else {
+        s.sheet_spring = motion.Value { x: s.sheet_drag_y, v: s.sheet_drag_vel, to: 0.0 }
+        s.sheet_spring_active = true
+    }
+}
+
+priv fn run_drawer_tap_action(mut s: AppState, act: DrawerTapAction) {
+    match act {
+        .NoOp => {}
+        .CloseOverlay => {
+            close_all_overlays(mut s)
+            emit_haptic(mut s, .Tick)
+        }
+        .SetTab(t) => apply_tab(mut s, t)
+        .NavToStages => {
+            s.tab = .Solve
+            if s.sol_lbl is .None { recompute_solutions(mut s) }
+            close_all_overlays(mut s)
+            s.stage_drawer_open = true
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .NavToLessons => {
+            s.tab = .Learn
+            s.show_sandbox = false
+            close_all_overlays(mut s)
+            s.lesson_sheet_open = true
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .NavToSandbox => {
+            s.tab = .Learn
+            s.show_sandbox = true
+            s.demo_playing = false
+            s.demo_anim_active = false
+            s.demo_angle_rad = 0.0
+            close_all_overlays(mut s)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .LoadSampleScramble => apply_load_scramble(mut s)
+        .ToggleSettings => {
+            let next = !s.settings_open
+            close_all_overlays(mut s)
+            s.settings_open = next
+            emit_haptic(mut s, .Tick)
+        }
+        .CycleTheme => {
+            s.theme_mode = match s.theme_mode {
+                .System => .Dark
+                .Dark => .Light
+                .Light => .System
+            }
+            sync_effective_theme(mut s)
+            emit_haptic(mut s, .Tick)
+        }
+    }
 }
 
 priv fn start_solve_turn(mut s: AppState, mv: u8, outcome: TurnOutcome) {
@@ -689,17 +1046,13 @@ priv fn begin_solve_step_forward(mut s: AppState) {
     if mv < 18u8 {
         if s.reduce_motion {
             s.step_idx += 1u64
-            let next_mv = active_sol_move(s, s.step_idx)
             if total > 0u64 && s.step_idx >= total {
                 s.playing = false
                 queue_voice(mut s, VOICE_SOLVED)
                 emit_haptic(mut s, .Solved)
-            } else if next_mv < 18u8 {
-                queue_voice(mut s, mv)
-                emit_haptic(mut s, .Tick)
             } else {
                 queue_voice(mut s, mv)
-                emit_haptic(mut s, .Tick)
+                emit_haptic(mut s, .Step)
             }
             return
         }
@@ -719,7 +1072,7 @@ priv fn begin_solve_step_back(mut s: AppState) {
         if s.reduce_motion {
             s.step_idx -= 1u64
             queue_voice(mut s, VOICE_STOP)
-            emit_haptic(mut s, .Tick)
+            emit_haptic(mut s, .Step)
             return
         }
         start_solve_turn(mut s, bloodcube.cube.move_inverse(mv), .RetreatStep)
@@ -750,7 +1103,7 @@ priv fn begin_demo_step_forward(mut s: AppState) {
         if s.reduce_motion {
             s.demo_step += 1u64
             queue_voice(mut s, mv)
-            emit_haptic(mut s, .Tick)
+            emit_haptic(mut s, .Step)
             return
         }
         start_demo_turn(mut s, mv, .AdvanceStep)
@@ -770,7 +1123,7 @@ priv fn begin_demo_step_back(mut s: AppState) {
             if s.reduce_motion {
                 s.demo_step = prev
                 queue_voice(mut s, VOICE_STOP)
-                emit_haptic(mut s, .Tick)
+                emit_haptic(mut s, .Step)
                 return
             }
             let mv = sol.steps[prev].mv
@@ -791,6 +1144,7 @@ priv fn pop_next_sandbox_move(mut s: AppState) {
     s.sandbox_queue = move next_q
     if s.reduce_motion {
         s.sandbox_cube = s.sandbox_cube.apply(mv)
+        emit_haptic(mut s, .Step)
         return
     }
     let dur = bloodcube.render.sandbox_turn_duration_s(mv, s.sandbox_queue.len())
@@ -833,6 +1187,7 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
         if s.reduce_motion {
             s.sheet_drag_y = 0.0
             s.sheet_drag_vel = 0.0
+            s.sheet_from_peek = false
             s.sheet_spring = motion.rest(0.0)
             s.sheet_spring_active = false
         } else {
@@ -842,8 +1197,38 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
             if !moving {
                 s.sheet_drag_y = 0.0
                 s.sheet_drag_vel = 0.0
+                s.sheet_from_peek = false
                 s.sheet_spring_active = false
             }
+        }
+    }
+
+    if s.stage_swipe_active {
+        s.peek_elapsed_s += dt_s
+        if s.peek_elapsed_s > 0.075 {
+            s.peek_vel = 0.0
+        } else if s.peek_elapsed_s > 0.035 {
+            s.peek_vel *= (-(30.0 * dt_s)).exp()
+        }
+    } else if s.peek_spring_active {
+        if s.reduce_motion {
+            reset_peek_motion(mut s)
+        } else {
+            let sp = motion.Spring { duration: 0.22, bounce: 0.0 }
+            let moving = motion.advance(mut s.peek_spring, sp, dt_s, 0.5)
+            s.peek_px = s.peek_spring.x
+            if !moving || s.peek_spring.x <= 0.5 {
+                reset_peek_motion(mut s)
+            }
+        }
+    }
+
+    if s.move_swipe_active {
+        s.move_swipe_elapsed_s += dt_s
+        if s.move_swipe_elapsed_s > 0.075 {
+            s.move_swipe_vel = 0.0
+        } else if s.move_swipe_elapsed_s > 0.035 {
+            s.move_swipe_vel *= (-(30.0 * dt_s)).exp()
         }
     }
 
@@ -898,10 +1283,13 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
                         queue_voice(mut s, VOICE_SOLVED)
                         emit_haptic(mut s, .Solved)
                         sync_keep_screen_on(mut s)
+                    } else {
+                        emit_haptic(mut s, .Step)
                     }
                 }
                 .RetreatStep => {
                     if s.step_idx > 0u64 { s.step_idx -= 1u64 }
+                    emit_haptic(mut s, .Step)
                 }
                 .ReturnToRest => {}
             }
@@ -944,9 +1332,13 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
             s.demo_anim_active = false
             s.demo_angle_rad = 0.0
             match s.demo_turn_outcome {
-                .AdvanceStep => s.demo_step += 1u64
+                .AdvanceStep => {
+                    s.demo_step += 1u64
+                    if !s.demo_playing { emit_haptic(mut s, .Step) }
+                }
                 .RetreatStep => {
                     if s.demo_step > 0u64 { s.demo_step -= 1u64 }
+                    if !s.demo_playing { emit_haptic(mut s, .Step) }
                 }
                 .ReturnToRest => {}
             }
@@ -989,6 +1381,7 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
             s.sandbox_angle_rad = 0.0
             if s.sandbox_anim_move < 18u8 {
                 s.sandbox_cube = s.sandbox_cube.apply(s.sandbox_anim_move)
+                emit_haptic(mut s, .Step)
             }
             s.sandbox_anim_move = 255u8
             pop_next_sandbox_move(mut s)
@@ -1020,6 +1413,10 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             apply_reduce_motion(mut s)
             emit_haptic(mut s, .Tick)
         }
+        .ToggleHaptics => {
+            s.haptics_enabled = !s.haptics_enabled
+            if s.haptics_enabled { emit_haptic(mut s, .Commit) }
+        }
         .SetTouchHost(th) => s.touch_host = th
         .SetCamPermission(perm) => s.cam_permission = perm
         .SetCanTorch(can) => {
@@ -1034,11 +1431,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .SetVoiceBusy(busy) => s.voice_busy = busy
         .BackPressed => {
             if s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open {
-                s.nav_drawer_open = false
-                s.settings_open = false
-                s.stage_drawer_open = false
-                s.lesson_sheet_open = false
-                reset_sheet_motion(mut s)
+                close_all_overlays(mut s)
             } else if s.tab == .Scan && s.scan_phase == .ReviewFix {
                 s.scan_phase = .Capturing
             } else if s.tab != .Scan {
@@ -1051,24 +1444,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             sync_keep_screen_on(mut s)
         }
 
-        .SetTab(t) => {
-            if s.tab != t { emit_haptic(mut s, .Tick) }
-            s.tab = t
-            s.nav_drawer_open = false
-            s.settings_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            reset_sheet_motion(mut s)
-            if t != .Solve {
-                s.playing = false
-                s.solve_step_queue = 0i64
-                queue_voice(mut s, VOICE_STOP)
-            }
-            if t == .Solve && s.sol_lbl is .None {
-                recompute_solutions(mut s)
-            }
-            sync_keep_screen_on(mut s)
-        }
+        .SetTab(t) => apply_tab(mut s, t)
         .CycleTheme => {
             s.theme_mode = match s.theme_mode {
                 .System => .Dark
@@ -1079,55 +1455,18 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             emit_haptic(mut s, .Tick)
         }
         .ToggleNavDrawer => {
-            s.nav_drawer_open = !s.nav_drawer_open
-            s.settings_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            reset_sheet_motion(mut s)
+            let next = !s.nav_drawer_open
+            close_all_overlays(mut s)
+            s.nav_drawer_open = next
             emit_haptic(mut s, .Tick)
         }
-        .NavToStages => {
-            s.tab = .Solve
-            if s.sol_lbl is .None { recompute_solutions(mut s) }
-            s.nav_drawer_open = false
-            s.settings_open = false
-            s.lesson_sheet_open = false
-            s.stage_drawer_open = true
-            reset_sheet_motion(mut s)
-            emit_haptic(mut s, .Tick)
-            sync_keep_screen_on(mut s)
-        }
-        .NavToLessons => {
-            s.tab = .Learn
-            s.show_sandbox = false
-            s.nav_drawer_open = false
-            s.settings_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = true
-            reset_sheet_motion(mut s)
-            emit_haptic(mut s, .Tick)
-            sync_keep_screen_on(mut s)
-        }
-        .NavToSandbox => {
-            s.tab = .Learn
-            s.show_sandbox = true
-            s.demo_playing = false
-            s.demo_anim_active = false
-            s.demo_angle_rad = 0.0
-            s.nav_drawer_open = false
-            s.settings_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            reset_sheet_motion(mut s)
-            emit_haptic(mut s, .Tick)
-            sync_keep_screen_on(mut s)
-        }
+        .NavToStages => run_drawer_tap_action(mut s, .NavToStages)
+        .NavToLessons => run_drawer_tap_action(mut s, .NavToLessons)
+        .NavToSandbox => run_drawer_tap_action(mut s, .NavToSandbox)
         .ToggleSettings => {
-            s.settings_open = !s.settings_open
-            s.nav_drawer_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            reset_sheet_motion(mut s)
+            let next = !s.settings_open
+            close_all_overlays(mut s)
+            s.settings_open = next
             emit_haptic(mut s, .Tick)
         }
         .OpenExternalLink(link) => {
@@ -1224,27 +1563,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 emit_haptic(mut s, .Warning)
             }
         }
-        .LoadSampleScramble => {
-            s.scramble_seed += 137u64
-            let scr = bloodcube.cube.generate_scramble(s.scramble_seed, 18u64)
-            s.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
-            recompute_solutions(mut s)
-            s.idle_spin_phase = 0.0
-            s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
-            sync_orbit_fields(mut s)
-            s.tab = .Solve
-            s.scan_phase = .Capturing
-            s.nav_drawer_open = false
-            s.settings_open = false
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            reset_sheet_motion(mut s)
-            s.solve_step_queue = 0i64
-            s.demo_step_queue = 0i64
-            queue_voice(mut s, VOICE_STOP)
-            emit_haptic(mut s, .Tick)
-            sync_keep_screen_on(mut s)
-        }
+        .LoadSampleScramble => apply_load_scramble(mut s)
         .ResetSolved => {
             s.sandbox_cube = bloodcube.cube.FaceletCube.solved()
             s.sandbox_queue.clear()
@@ -1252,7 +1571,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sandbox_anim_move = 255u8
             s.sandbox_angle_rad = 0.0
             s.idle_spin_phase = 0.0
-            emit_haptic(mut s, .Tick)
+            emit_haptic(mut s, .Commit)
         }
         .ProceedToSolve => {
             recompute_solutions(mut s)
@@ -1293,63 +1612,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             emit_haptic(mut s, .Tick)
             sync_keep_screen_on(mut s)
         }
-        .StepForward => {
-            s.playing = false
-            if s.reduce_motion {
-                s.anim_active = false
-                s.anim_angle_rad = 0.0
-                s.solve_step_queue = 0i64
-                let total = active_sol_len(s)
-                if s.step_idx < total {
-                    let mv = active_sol_move(s, s.step_idx)
-                    s.step_idx += 1u64
-                    if s.step_idx >= total {
-                        queue_voice(mut s, VOICE_SOLVED)
-                        emit_haptic(mut s, .Solved)
-                    } else if mv < 18u8 {
-                        queue_voice(mut s, mv)
-                        emit_haptic(mut s, .Tick)
-                    }
-                }
-            } else if !s.anim_active {
-                begin_solve_step_forward(mut s)
-            } else if s.solve_turn_outcome == .RetreatStep {
-                s.solve_step_queue = 0i64
-                s.solve_turn.retarget_zero(.Full)
-                s.solve_turn_outcome = .ReturnToRest
-                emit_haptic(mut s, .Tick)
-            } else if s.solve_step_queue < 6i64 {
-                s.solve_step_queue += 1i64
-                emit_haptic(mut s, .Tick)
-            }
-            sync_keep_screen_on(mut s)
-        }
-        .StepBack => {
-            s.playing = false
-            if s.reduce_motion {
-                s.anim_active = false
-                s.anim_angle_rad = 0.0
-                s.solve_step_queue = 0i64
-                if s.step_idx > 0u64 {
-                    s.step_idx -= 1u64
-                    queue_voice(mut s, VOICE_STOP)
-                    emit_haptic(mut s, .Tick)
-                }
-            } else if !s.anim_active {
-                begin_solve_step_back(mut s)
-            } else if s.solve_turn_outcome == .AdvanceStep {
-                s.solve_step_queue = 0i64
-                s.solve_turn.retarget_zero(.Full)
-                s.solve_turn_outcome = .ReturnToRest
-                queue_voice(mut s, VOICE_STOP)
-                emit_haptic(mut s, .Tick)
-            } else if s.solve_step_queue > -6i64 {
-                s.solve_step_queue -= 1i64
-                queue_voice(mut s, VOICE_STOP)
-                emit_haptic(mut s, .Tick)
-            }
-            sync_keep_screen_on(mut s)
-        }
+        .StepForward => run_solve_step_forward(mut s)
+        .StepBack => run_solve_step_back(mut s)
         .JumpStep(idx) => {
             s.playing = false
             s.anim_active = false
@@ -1404,20 +1668,12 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             emit_haptic(mut s, .Tick)
         }
         .ToggleStageDrawer => {
-            s.stage_drawer_open = !s.stage_drawer_open
-            s.lesson_sheet_open = false
-            s.settings_open = false
-            s.nav_drawer_open = false
-            reset_sheet_motion(mut s)
+            let next = !s.stage_drawer_open
+            close_all_overlays(mut s)
+            s.stage_drawer_open = next
             emit_haptic(mut s, .Tick)
         }
-        .CloseOverlaySheet => {
-            s.stage_drawer_open = false
-            s.lesson_sheet_open = false
-            s.settings_open = false
-            s.nav_drawer_open = false
-            reset_sheet_motion(mut s)
-        }
+        .CloseOverlaySheet => close_all_overlays(mut s)
 
         .OrbitStart(_x, _y) => {
             s.orbit.yaw = s.yaw + s.idle_spin_phase
@@ -1425,12 +1681,20 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.orbit.pitch = s.pitch
             s.orbit.begin_drag()
             s.orbit_drag_max_sq = 0.0
+            s.orbit_pitch_clamped = false
             sync_orbit_fields(mut s)
         }
         .OrbitMove(dx, dy) => {
             let d2 = dx * dx + dy * dy
             if d2 > s.orbit_drag_max_sq { s.orbit_drag_max_sq = d2 }
             s.orbit.drag_move(dx, dy, s.last_dt_s)
+            let lim = bloodcube.render.MAX_PITCH
+            if !s.orbit_pitch_clamped && s.orbit.pitch.abs() >= lim - 0.002 {
+                s.orbit_pitch_clamped = true
+                emit_haptic(mut s, .Threshold)
+            } else if s.orbit_pitch_clamped && s.orbit.pitch.abs() <= lim - 0.08 {
+                s.orbit_pitch_clamped = false
+            }
             sync_orbit_fields(mut s)
         }
         .OrbitEnd => {
@@ -1439,7 +1703,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 if s.orbit_tap_timer_s > 0.0 && orbited {
                     s.orbit_tap_timer_s = 0.0
                     s.orbit.reset(bloodcube.render.motion_mode(s.reduce_motion))
-                    emit_haptic(mut s, .Tick)
+                    emit_haptic(mut s, .Commit)
                 } else {
                     s.orbit_tap_timer_s = 0.32
                     s.orbit.end_drag(bloodcube.render.motion_mode(s.reduce_motion))
@@ -1462,7 +1726,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.orbit.pitch = s.pitch
             s.orbit.reset(bloodcube.render.motion_mode(s.reduce_motion))
             sync_orbit_fields(mut s)
-            emit_haptic(mut s, .Tick)
+            emit_haptic(mut s, .Commit)
         }
 
         .SheetDragStart => {
@@ -1470,56 +1734,229 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sheet_spring_active = false
             s.sheet_drag_vel = 0.0
             s.sheet_drag_elapsed_s = 0.0
+            s.sheet_threshold_hit = false
+            s.drawer_tap_action = .NoOp
+            s.drawer_drag_max_sq = 0.0
         }
-        .SheetDragMove(dy) => {
-            let next_y: f32 = if dy < 0.0 {
-                let rb = dy * 0.14
-                if rb < -24.0 { -24.0 } else { rb }
-            } else {
-                dy
-            }
-            let sample_dt = if s.sheet_drag_elapsed_s >= 0.004 {
-                bloodcube.render.clamp_dt(s.sheet_drag_elapsed_s)
-            } else if s.last_dt_s >= 0.004 {
-                s.last_dt_s
-            } else {
-                0.0083
-            }
-            s.sheet_drag_elapsed_s = 0.0
-            let inst_v = (next_y - s.sheet_drag_y) / sample_dt
-            let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
-            s.sheet_drag_vel = s.sheet_drag_vel * (1.0 - alpha) + inst_v * alpha
-            s.sheet_drag_y = next_y
-        }
-        .SheetDragEnd => {
-            s.sheet_dragging = false
-            if s.sheet_drag_y > 84.0 || (s.sheet_drag_y > 28.0 && s.sheet_drag_vel > 420.0) {
-                s.stage_drawer_open = false
-                s.lesson_sheet_open = false
-                s.settings_open = false
-                s.nav_drawer_open = false
-                reset_sheet_motion(mut s)
-                emit_haptic(mut s, .Tick)
-            } else if s.reduce_motion {
-                s.sheet_drag_y = 0.0
-                s.sheet_drag_vel = 0.0
-                s.sheet_spring_active = false
-            } else {
-                s.sheet_spring = motion.Value { x: s.sheet_drag_y, v: s.sheet_drag_vel, to: 0.0 }
-                s.sheet_spring_active = true
-            }
-        }
+        .SheetDragMove(dy) => apply_sheet_drag_move(mut s, dy)
+        .SheetDragEnd => apply_sheet_drag_end(mut s)
         .SheetDragCancel => {
             s.sheet_dragging = false
+            s.drawer_tap_action = .NoOp
+            s.drawer_drag_max_sq = 0.0
             if s.reduce_motion {
                 s.sheet_drag_y = 0.0
                 s.sheet_drag_vel = 0.0
+                s.sheet_threshold_hit = false
                 s.sheet_spring_active = false
             } else {
                 s.sheet_spring = motion.Value { x: s.sheet_drag_y, v: 0.0, to: 0.0 }
                 s.sheet_spring_active = true
             }
         }
+        .DrawerSwipeStart(act) => {
+            s.sheet_dragging = true
+            s.sheet_spring_active = false
+            s.sheet_drag_vel = 0.0
+            s.sheet_drag_elapsed_s = 0.0
+            s.sheet_threshold_hit = false
+            s.drawer_tap_action = act
+            s.drawer_drag_max_sq = 0.0
+        }
+        .DrawerSwipeMove(dismiss_delta, dx, dy) => {
+            let d2 = dx * dx + dy * dy
+            if d2 > s.drawer_drag_max_sq { s.drawer_drag_max_sq = d2 }
+            if s.drawer_drag_max_sq >= 36.0 {
+                apply_sheet_drag_move(mut s, dismiss_delta)
+            }
+        }
+        .DrawerSwipeEnd => {
+            if s.drawer_drag_max_sq < 64.0 {
+                let act = s.drawer_tap_action
+                s.sheet_dragging = false
+                s.drawer_tap_action = .NoOp
+                s.drawer_drag_max_sq = 0.0
+                s.sheet_drag_y = 0.0
+                s.sheet_drag_vel = 0.0
+                run_drawer_tap_action(mut s, act)
+            } else {
+                s.drawer_tap_action = .NoOp
+                s.drawer_drag_max_sq = 0.0
+                apply_sheet_drag_end(mut s)
+            }
+        }
+        .StageSwipeStart(mode, nav_w, sheet_h) => {
+            if s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open {
+                return
+            }
+            s.stage_swipe_active = true
+            s.stage_swipe_mode = mode
+            s.stage_swipe_nav_w = if nav_w > 100.0 { nav_w } else { 296.0 }
+            s.stage_swipe_sheet_h = if sheet_h > 100.0 { sheet_h } else { 440.0 }
+            s.stage_swipe_threshold_hit = false
+            s.peek_kind = .Idle
+            s.peek_px = 0.0
+            s.peek_vel = 0.0
+            s.peek_elapsed_s = 0.0
+            s.peek_spring = motion.rest(0.0)
+            s.peek_spring_active = false
+        }
+        .StageSwipeMove(dx, dy) => {
+            if !s.stage_swipe_active { return }
+            let sample_dt = if s.peek_elapsed_s >= 0.004 {
+                bloodcube.render.clamp_dt(s.peek_elapsed_s)
+            } else if s.last_dt_s >= 0.004 {
+                s.last_dt_s
+            } else {
+                0.0083
+            }
+            s.peek_elapsed_s = 0.0
+
+            if s.stage_swipe_mode == .ReviewBack {
+                let d2 = dx * dx + dy * dy
+                let raw: f32 = if d2 >= 64.0 && dx > 0.0 && dx >= dy.abs() * 1.15 { dx } else { 0.0 }
+                let inst_v = (raw - s.peek_px) / sample_dt
+                let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
+                s.peek_vel = s.peek_vel * (1.0 - alpha) + inst_v * alpha
+                s.peek_px = raw
+                s.stage_swipe_threshold_hit = update_threshold_haptic(mut s, raw, 56.0, 40.0, s.stage_swipe_threshold_hit)
+                return
+            }
+
+            if s.peek_kind == .Idle {
+                let d2 = dx * dx + dy * dy
+                if d2 < 64.0 { return }
+                let can_nav = s.stage_swipe_mode == .NavOnly || s.stage_swipe_mode == .NavAndUp
+                let can_up = s.stage_swipe_mode == .NavAndUp || s.stage_swipe_mode == .UpOnly
+                if can_nav && dx > 0.0 && dx >= dy.abs() * 1.15 {
+                    s.peek_kind = .NavDrawer
+                } else if can_up && dy < 0.0 && (-dy) >= dx.abs() * 1.15 {
+                    if s.tab == .Solve && active_sol_len(s) > 0u64 {
+                        s.peek_kind = .StagesSheet
+                    } else if s.tab == .Learn {
+                        s.peek_kind = .LessonsSheet
+                    }
+                }
+                if s.peek_kind == .Idle { return }
+            }
+
+            let raw: f32 = if s.peek_kind == .NavDrawer { dx } else { -dy }
+            let target_sz = if s.peek_kind == .NavDrawer { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
+            let next_px: f32 = if raw <= 0.0 {
+                0.0
+            } else if raw > target_sz {
+                let ex = (raw - target_sz) * 0.14
+                target_sz + (if ex > 24.0 { 24.0 } else { ex })
+            } else {
+                raw
+            }
+            let inst_v = (next_px - s.peek_px) / sample_dt
+            let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
+            s.peek_vel = s.peek_vel * (1.0 - alpha) + inst_v * alpha
+            s.peek_px = next_px
+            let hi: f32 = if s.peek_kind == .NavDrawer { 92.0 } else { 76.0 }
+            let lo: f32 = if s.peek_kind == .NavDrawer { 76.0 } else { 60.0 }
+            s.stage_swipe_threshold_hit = update_threshold_haptic(mut s, s.peek_px, hi, lo, s.stage_swipe_threshold_hit)
+        }
+        .StageSwipeEnd => {
+            s.stage_swipe_active = false
+            if s.stage_swipe_mode == .ReviewBack {
+                if s.peek_px >= 56.0 || (s.peek_px >= 20.0 && s.peek_vel >= 380.0) {
+                    s.scan_phase = .Capturing
+                    emit_haptic(mut s, .Commit)
+                    sync_keep_screen_on(mut s)
+                }
+                reset_peek_motion(mut s)
+                return
+            }
+            if s.peek_kind != .Idle {
+                let kind = s.peek_kind
+                let target_sz = if kind == .NavDrawer { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
+                let thresh: f32 = if kind == .NavDrawer { 92.0 } else { 76.0 }
+                let commit = s.peek_px >= thresh || (s.peek_px >= 24.0 && s.peek_vel >= 340.0)
+                if commit {
+                    let rem_drag = target_sz - s.peek_px
+                    let init_vel = -s.peek_vel
+                    close_all_overlays(mut s)
+                    match kind {
+                        .NavDrawer => s.nav_drawer_open = true
+                        .StagesSheet => s.stage_drawer_open = true
+                        .LessonsSheet => s.lesson_sheet_open = true
+                        .Idle => {}
+                    }
+                    s.sheet_from_peek = true
+                    if !s.reduce_motion {
+                        s.sheet_drag_y = rem_drag
+                        s.sheet_spring = motion.Value { x: rem_drag, v: init_vel, to: 0.0 }
+                        s.sheet_spring_active = true
+                    }
+                    emit_haptic(mut s, .Commit)
+                } else if s.reduce_motion || s.peek_px <= 1.0 {
+                    reset_peek_motion(mut s)
+                } else {
+                    s.peek_spring = motion.Value { x: s.peek_px, v: s.peek_vel, to: 0.0 }
+                    s.peek_spring_active = true
+                }
+            } else {
+                reset_peek_motion(mut s)
+            }
+        }
+        .StageSwipeCancel => {
+            s.stage_swipe_active = false
+            if s.peek_kind != .Idle && !s.reduce_motion && s.peek_px > 1.0 {
+                s.peek_spring = motion.Value { x: s.peek_px, v: 0.0, to: 0.0 }
+                s.peek_spring_active = true
+            } else {
+                reset_peek_motion(mut s)
+            }
+        }
+        .MoveSwipeStart => {
+            reset_move_swipe(mut s)
+            s.move_swipe_active = true
+        }
+        .MoveSwipeMove(dx, dy) => {
+            if !s.move_swipe_active { return }
+            let sample_dt = if s.move_swipe_elapsed_s >= 0.004 {
+                bloodcube.render.clamp_dt(s.move_swipe_elapsed_s)
+            } else if s.last_dt_s >= 0.004 {
+                s.last_dt_s
+            } else {
+                0.0083
+            }
+            s.move_swipe_elapsed_s = 0.0
+            let inst_v = (dx - s.move_swipe_dx) / sample_dt
+            let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
+            s.move_swipe_vel = s.move_swipe_vel * (1.0 - alpha) + inst_v * alpha
+            s.move_swipe_dx = dx
+            s.move_swipe_dy = dy
+            let horiz = dx.abs() >= dy.abs() * 1.15
+            let mag = if horiz { dx.abs() } else { 0.0 }
+            s.move_swipe_threshold_hit = update_threshold_haptic(mut s, mag, 32.0, 22.0, s.move_swipe_threshold_hit)
+        }
+        .MoveSwipeEnd => {
+            let dx = s.move_swipe_dx
+            let dy = s.move_swipe_dy
+            let vel = s.move_swipe_vel
+            reset_move_swipe(mut s)
+            if dx.abs() >= dy.abs() * 1.15 {
+                let fwd = dx <= -32.0 || (dx <= -14.0 && vel <= -300.0)
+                let back = dx >= 32.0 || (dx >= 14.0 && vel >= 300.0)
+                if fwd {
+                    if s.tab == .Solve {
+                        run_solve_step_forward(mut s)
+                    } else if s.tab == .Learn && !s.show_sandbox {
+                        run_demo_step_forward(mut s)
+                    }
+                } else if back {
+                    if s.tab == .Solve {
+                        run_solve_step_back(mut s)
+                    } else if s.tab == .Learn && !s.show_sandbox {
+                        run_demo_step_back(mut s)
+                    }
+                }
+            }
+        }
+        .MoveSwipeCancel => reset_move_swipe(mut s)
         .BackPreviewStart => {
             s.back_preview_active = true
             s.back_preview = 0.0
@@ -1578,11 +2015,9 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             }
         }
         .ToggleLessonSheet => {
-            s.lesson_sheet_open = !s.lesson_sheet_open
-            s.stage_drawer_open = false
-            s.settings_open = false
-            s.nav_drawer_open = false
-            reset_sheet_motion(mut s)
+            let next = !s.lesson_sheet_open
+            close_all_overlays(mut s)
+            s.lesson_sheet_open = next
             emit_haptic(mut s, .Tick)
         }
         .WatchLessonDemo => {
@@ -1596,59 +2031,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 sync_keep_screen_on(mut s)
             }
         }
-        .StepLessonDemo => {
-            s.show_sandbox = false
-            s.demo_playing = false
-            if s.reduce_motion {
-                s.demo_anim_active = false
-                s.demo_angle_rad = 0.0
-                s.demo_step_queue = 0i64
-                if s.demo_sol is .Some(sol) && s.demo_step < sol.move_count() {
-                    let mv = sol.steps[s.demo_step].mv
-                    s.demo_step += 1u64
-                    queue_voice(mut s, mv)
-                    emit_haptic(mut s, .Tick)
-                }
-            } else if !s.demo_anim_active {
-                begin_demo_step_forward(mut s)
-            } else if s.demo_turn_outcome == .RetreatStep {
-                s.demo_step_queue = 0i64
-                s.demo_turn.retarget_zero(.Full)
-                s.demo_turn_outcome = .ReturnToRest
-                emit_haptic(mut s, .Tick)
-            } else if s.demo_step_queue < 6i64 {
-                s.demo_step_queue += 1i64
-                emit_haptic(mut s, .Tick)
-            }
-            sync_keep_screen_on(mut s)
-        }
-        .StepLessonDemoBack => {
-            s.show_sandbox = false
-            s.demo_playing = false
-            if s.reduce_motion {
-                s.demo_anim_active = false
-                s.demo_angle_rad = 0.0
-                s.demo_step_queue = 0i64
-                if s.demo_step > 0u64 {
-                    s.demo_step -= 1u64
-                    queue_voice(mut s, VOICE_STOP)
-                    emit_haptic(mut s, .Tick)
-                }
-            } else if !s.demo_anim_active {
-                begin_demo_step_back(mut s)
-            } else if s.demo_turn_outcome == .AdvanceStep {
-                s.demo_step_queue = 0i64
-                s.demo_turn.retarget_zero(.Full)
-                s.demo_turn_outcome = .ReturnToRest
-                queue_voice(mut s, VOICE_STOP)
-                emit_haptic(mut s, .Tick)
-            } else if s.demo_step_queue > -6i64 {
-                s.demo_step_queue -= 1i64
-                queue_voice(mut s, VOICE_STOP)
-                emit_haptic(mut s, .Tick)
-            }
-            sync_keep_screen_on(mut s)
-        }
+        .StepLessonDemo => run_demo_step_forward(mut s)
+        .StepLessonDemoBack => run_demo_step_back(mut s)
         .JumpLessonStep(idx) => {
             s.show_sandbox = false
             s.demo_playing = false

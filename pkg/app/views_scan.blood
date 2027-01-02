@@ -241,7 +241,13 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
         radius: rad
         clip_children: true
     })
+    let vp_sz = v.vp()
+    let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { cam_w })
+    let sheet_h = modal_sheet_size(if touch { .MobilePortrait } else { .Compact }, if vp_sz.w > 100.0 { vp_sz.w } else { cam_w }, if vp_sz.h > 100.0 { vp_sz.h } else { cam_h })
     v.stack("cam_frame", ui.Box { w: .Fixed { pt: cam_w }, h: .Fixed { pt: cam_h }, style: frame_st }) { mut v =>
+        if touch {
+            draw_stage_swipe_bg(mut v, "scan_swipe_bg", .NavOnly, nav_w, sheet_h)
+        }
         if s.cam_streaming && !s.cam_image.is_none() {
             v.image("feed", ui.Size { w: cam_w, h: cam_h }, s.cam_image)
             v.describe_image("Live camera viewfinder")
@@ -565,7 +571,9 @@ priv fn draw_scan_review_fix(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, 
     let pad_y: f32 = if lc is .MobilePortrait { 10.0 } else if lc is .MobileLandscape { 10.0 } else { 24.0 }
     let pad_bot: f32 = if lc is .MobilePortrait { 12.0 + s.edges.bottom } else { pad_y }
     let gap_pt: f32 = if lc is .MobileLandscape { 10.0 } else { 18.0 }
-    v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: gap_pt, pad: ui.Insets { top: pad_y, right: pad_x, bottom: pad_bot, left: pad_x } }) { mut v =>
+    v.stack("fix_stage", ui.Box.fill()) { mut v =>
+        draw_stage_swipe_bg(mut v, "fix_swipe_bg", .ReviewBack, 296.0, 440.0)
+        v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: gap_pt, pad: ui.Insets { top: pad_y, right: pad_x, bottom: pad_bot, left: pad_x } }) { mut v =>
         if !(lc is .MobilePortrait) {
             let hs = st_text(mut v, p.text, 16.0, ui.FACE_SEMIBOLD)
             v.text("fix_h", "Sticker Editor", hs)
@@ -753,6 +761,7 @@ priv fn draw_scan_review_fix(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, 
                 }
             }
         }
+    }
     }
 }
 

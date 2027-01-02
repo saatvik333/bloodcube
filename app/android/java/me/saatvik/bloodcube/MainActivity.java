@@ -362,45 +362,63 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Hardware-tuned predefined haptics (API 29+ VibrationEffect.createPredefined + View feedback).
-     * Deliberately avoids VibrationEffect.Composition primitives, which report empty on devices
-     * like Nothing A001.
+     * Hardware-tuned haptics across API 28-36. Uses Android 14+/11+ View HapticFeedbackConstants
+     * and predefined VibrationEffects so Nothing A001 (empty primitive table) feels crisp and tight.
      */
     private void performHaptic(int kind) {
-        if (kind == NativeBridge.HAPTIC_TICK) {
-            if (bloodView != null) {
-                bloodView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-            }
-            return;
-        }
-        if (kind == NativeBridge.HAPTIC_WARNING) {
-            if (Build.VERSION.SDK_INT >= 30 && bloodView != null) {
-                bloodView.performHapticFeedback(HapticFeedbackConstants.REJECT);
-                return;
-            }
-            vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 25L);
-            return;
-        }
         switch (kind) {
+            case NativeBridge.HAPTIC_TICK:
+                if (bloodView != null) {
+                    int c = (Build.VERSION.SDK_INT >= 34)
+                            ? HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                            : HapticFeedbackConstants.CLOCK_TICK;
+                    bloodView.performHapticFeedback(c);
+                }
+                break;
             case NativeBridge.HAPTIC_STEP:
                 vibratePredefined(VibrationEffect.EFFECT_CLICK, 12L);
                 break;
+            case NativeBridge.HAPTIC_THRESHOLD:
+                if (Build.VERSION.SDK_INT >= 34 && bloodView != null) {
+                    bloodView.performHapticFeedback(HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE);
+                } else {
+                    vibratePredefined(VibrationEffect.EFFECT_TICK, 10L);
+                }
+                break;
+            case NativeBridge.HAPTIC_COMMIT:
+                if (Build.VERSION.SDK_INT >= 30 && bloodView != null) {
+                    bloodView.performHapticFeedback(HapticFeedbackConstants.CONFIRM);
+                } else {
+                    vibratePredefined(VibrationEffect.EFFECT_CLICK, 16L);
+                }
+                break;
             case NativeBridge.HAPTIC_FACE_LOCK:
-                vibratePredefined(VibrationEffect.EFFECT_HEAVY_CLICK, 24L);
+                vibratePredefined(VibrationEffect.EFFECT_HEAVY_CLICK, 22L);
                 break;
             case NativeBridge.HAPTIC_CUBE_VERIFIED:
-                vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 40L);
+                vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 36L);
                 break;
             case NativeBridge.HAPTIC_SOLVE_DONE:
-                vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 40L);
-                mainHandler.postDelayed(
-                        () -> vibratePredefined(VibrationEffect.EFFECT_HEAVY_CLICK, 30L),
-                        90L);
+                mainHandler.removeCallbacks(solveBeat2);
+                mainHandler.removeCallbacks(solveBeat3);
+                vibratePredefined(VibrationEffect.EFFECT_TICK, 10L);
+                mainHandler.postDelayed(solveBeat2, 65L);
+                mainHandler.postDelayed(solveBeat3, 155L);
+                break;
+            case NativeBridge.HAPTIC_WARNING:
+                if (Build.VERSION.SDK_INT >= 30 && bloodView != null) {
+                    bloodView.performHapticFeedback(HapticFeedbackConstants.REJECT);
+                } else {
+                    vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 25L);
+                }
                 break;
             default:
                 break;
         }
     }
+
+    private final Runnable solveBeat2 = () -> vibratePredefined(VibrationEffect.EFFECT_CLICK, 16L);
+    private final Runnable solveBeat3 = () -> vibratePredefined(VibrationEffect.EFFECT_HEAVY_CLICK, 28L);
 
     @SuppressWarnings("deprecation")
     private void vibratePredefined(int effectId, long fallbackMs) {

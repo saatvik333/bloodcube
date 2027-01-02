@@ -39,6 +39,8 @@ final class NativeBridge {
     static final int HAPTIC_CUBE_VERIFIED = 4;
     static final int HAPTIC_SOLVE_DONE    = 5;
     static final int HAPTIC_WARNING       = 6;
+    static final int HAPTIC_THRESHOLD     = 7;
+    static final int HAPTIC_COMMIT        = 8;
 
     // Voice clip codes matching pkg/app VOICE_SOLVED / VOICE_STOP.
     static final int VOICE_SOLVED = 254;

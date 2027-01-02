@@ -52,14 +52,22 @@ pub fn draw_solve_view(
     let btn_h = ctl_size(touch)
     let val = bloodcube.cube.validate_facelets(s.facelets)
     if !val.is_valid() {
-        v.col("solve_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
-            draw_icon(mut v, "e_ic", s.icons, IC_BOX, .Muted, 34.0)
-            let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
-            v.text("e_t", "Scan a cube to begin", ts)
-            v.describe_heading()
-            v.row("e_b", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                secondary_btn(mut v, "e_sc", s.icons, IC_CAMERA, "Scan", btn_h, p, .SetTab(.Scan))
-                accent_btn(mut v, "e_sh", s.icons, IC_SHUFFLE, "Try Scramble", btn_h, p, .LoadSampleScramble)
+        let vp_sz = v.vp()
+        let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { vp_w })
+        let sheet_h = modal_sheet_size(lc, if vp_sz.w > 100.0 { vp_sz.w } else { vp_w }, if vp_sz.h > 100.0 { vp_sz.h } else { body_h })
+        v.stack("solve_empty", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if lc is .MobilePortrait | .MobileLandscape {
+                draw_stage_swipe_bg(mut v, "solve_swipe_bg", .NavOnly, nav_w, sheet_h)
+            }
+            v.col("solve_empty_in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                draw_icon(mut v, "e_ic", s.icons, IC_BOX, .Muted, 34.0)
+                let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                v.text("e_t", "Scan a cube to begin", ts)
+                v.describe_heading()
+                v.row("e_b", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    secondary_btn(mut v, "e_sc", s.icons, IC_CAMERA, "Scan", btn_h, p, .SetTab(.Scan))
+                    accent_btn(mut v, "e_sh", s.icons, IC_SHUFFLE, "Try Scramble", btn_h, p, .LoadSampleScramble)
+                }
             }
         }
         return
@@ -309,7 +317,13 @@ priv fn draw_solve_canvas(
         }
 
         // 2. Full-Height Hero 3D Cube + Non-Shifting Floating Controls
+        let vp_sz = v.vp()
+        let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { stage_w })
+        let sheet_h = modal_sheet_size(lc, if vp_sz.w > 100.0 { vp_sz.w } else { stage_w }, if vp_sz.h > 100.0 { vp_sz.h } else { body_h })
         v.stack("hero_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !(lc is .Desktop) {
+                draw_stage_swipe_bg(mut v, "solve_swipe_bg", if is_port { .NavAndUp } else { .UpOnly }, nav_w, sheet_h)
+            }
             v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                     yaw: s.yaw + s.idle_spin_phase
@@ -344,9 +358,17 @@ priv fn draw_solve_canvas(
         let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
         if is_port {
             v.col("m_dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
-                // Row 1: Neutral move badge + cue on left, wide 112pt speed slider + readout on right
+                // Row 1: Neutral move badge + cue on left (swipe left/right for next/prev), wide 112pt speed slider + readout on right
                 v.row("md_r1", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-                    v.row("mv_rail", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row("mv_rail", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0 }) { mut v =>
+                        v.on_drag { ev =>
+                            match ev.kind {
+                                .Start => .Some(.MoveSwipeStart)
+                                .Move => .Some(.MoveSwipeMove(ev.dx, ev.dy))
+                                .End => .Some(.MoveSwipeEnd)
+                                .Cancel => .Some(.MoveSwipeCancel)
+                            }
+                        }
                         v.describe_live_polite()
                         draw_solve_move_badge(mut v, s, active_sol, total, 48.0, true, p)
                     }
@@ -377,6 +399,14 @@ priv fn draw_solve_canvas(
             let slider_w: f32 = if dock_w >= 680.0 { 96.0 } else { 70.0 }
             v.row("dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0, style: dock_st }) { mut v =>
                 v.row("mv_rail", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Start, gap: 10.0 }) { mut v =>
+                    v.on_drag { ev =>
+                        match ev.kind {
+                            .Start => .Some(.MoveSwipeStart)
+                            .Move => .Some(.MoveSwipeMove(ev.dx, ev.dy))
+                            .End => .Some(.MoveSwipeEnd)
+                            .Cancel => .Some(.MoveSwipeCancel)
+                        }
+                    }
                     v.describe_live_polite()
                     draw_solve_move_badge(mut v, s, active_sol, total, 40.0, false, p)
                 }
@@ -463,9 +493,13 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
         let m = if left_w < body_h - 16.0 { left_w } else { body_h - 16.0 }
         if m > 360.0 { 360.0 } else if m < 180.0 { 180.0 } else { m }
     }
+    let vp_sz = v.vp()
+    let nav_w = modal_nav_width(if vp_sz.w > 100.0 { vp_sz.w } else { vp_w })
+    let sheet_h = modal_sheet_size(.MobileLandscape, if vp_sz.w > 100.0 { vp_sz.w } else { vp_w }, if vp_sz.h > 100.0 { vp_sz.h } else { body_h })
     let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
     v.row("s_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
         v.stack("sl_cube", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_stage_swipe_bg(mut v, "solve_swipe_bg", .NavOnly, nav_w, sheet_h)
             v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                     yaw: s.yaw + s.idle_spin_phase
@@ -510,7 +544,15 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
             let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
             v.col("sl_dock", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
                 v.row("sl_mv", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-                    v.row("mv_l", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row("mv_l", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0 }) { mut v =>
+                        v.on_drag { ev =>
+                            match ev.kind {
+                                .Start => .Some(.MoveSwipeStart)
+                                .Move => .Some(.MoveSwipeMove(ev.dx, ev.dy))
+                                .End => .Some(.MoveSwipeEnd)
+                                .Cancel => .Some(.MoveSwipeCancel)
+                            }
+                        }
                         v.describe_live_polite()
                         draw_solve_move_badge(mut v, s, active_sol, total, 48.0, true, p)
                     }

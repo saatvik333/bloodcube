@@ -36,10 +36,13 @@ priv const CMD_OPEN_LINK: u32 = 33u32
 
 // Predefined Android haptic presets (matching `camera_jni.h` and `MainActivity.performHaptic`).
 priv const HAPTIC_TICK: u32 = 1u32
+priv const HAPTIC_STEP: u32 = 2u32
 priv const HAPTIC_FACE_LOCK: u32 = 3u32
 priv const HAPTIC_CUBE_VERIFIED: u32 = 4u32
 priv const HAPTIC_SOLVE_DONE: u32 = 5u32
 priv const HAPTIC_WARNING: u32 = 6u32
+priv const HAPTIC_THRESHOLD: u32 = 7u32
+priv const HAPTIC_COMMIT: u32 = 8u32
 
 priv const CAM_BUF_BYTES: u64 = 640u64 * 480u64 * 4u64
 priv const SNAP_MAGIC_0: u8 = 66u8 // 'B'
@@ -204,10 +207,13 @@ priv fn parse_ascii_f32(data: [u8]) -> Option<f32> {
 priv fn haptic_code(ev: bloodcube.app.HapticEvent) -> u32 {
     match ev {
         .Tick => HAPTIC_TICK
+        .Step => HAPTIC_STEP
         .FaceLocked => HAPTIC_FACE_LOCK
         .CubeVerified => HAPTIC_CUBE_VERIFIED
         .Solved => HAPTIC_SOLVE_DONE
         .Warning => HAPTIC_WARNING
+        .Threshold => HAPTIC_THRESHOLD
+        .Commit => HAPTIC_COMMIT
     }
 }
 
@@ -449,6 +455,7 @@ priv fn state_fingerprint(s: bloodcube.app.AppState) -> u64 {
     h = (h ^ m_b) * 1099511628211u64
     h = (h ^ s.speed_pct) * 1099511628211u64
     h = (h ^ (if s.voice_enabled { 1u64 } else { 0u64 })) * 1099511628211u64
+    h = (h ^ (if s.haptics_enabled { 1u64 } else { 0u64 })) * 1099511628211u64
     h = (h ^ (if s.show_hints { 1u64 } else { 0u64 })) * 1099511628211u64
     h = (h ^ s.step_idx) * 1099511628211u64
     h = (h ^ s.selected_lesson) * 1099511628211u64
@@ -487,7 +494,10 @@ priv fn restore_snapshot(mut session: HostSession, snapshot: [u8]) {
     if sp >= 15u64 && sp <= 200u64 {
         session.state.speed_pct = sp
     }
-    session.state.voice_enabled = snapshot[8u64] != 0u8
+    let flags_b8 = snapshot[8u64]
+    session.state.voice_enabled = (flags_b8 & 1u8) != 0u8
+    // Bit 1 stores `haptics_disabled` so legacy snapshots (bit 1 == 0) default to enabled.
+    session.state.haptics_enabled = (flags_b8 & 2u8) == 0u8
     session.state.show_hints = snapshot[9u64] != 0u8
     let has_cube = snapshot[10u64] != 0u8
     session.active_facing = if snapshot[11u64] == 1u8 { 1u32 } else { 0u32 }
@@ -529,7 +539,8 @@ priv fn write_snapshot_bytes(session: HostSession, mut out: [u8]) -> u64 {
     out[5u64] = match session.state.theme_mode { .System => 0u8, .Dark => 1u8, .Light => 2u8 }
     out[6u64] = match session.state.method { .Beginner => 0u8, .Cfop => 1u8, .Optimal => 2u8 }
     out[7u64] = session.state.speed_pct.to_u8()
-    out[8u64] = if session.state.voice_enabled { 1u8 } else { 0u8 }
+    out[8u64] = (if session.state.voice_enabled { 1u8 } else { 0u8 })
+        | (if session.state.haptics_enabled { 0u8 } else { 2u8 })
     out[9u64] = if session.state.show_hints { 1u8 } else { 0u8 }
     out[10u64] = if has_cube { 1u8 } else { 0u8 }
     out[11u64] = session.active_facing.to_u8()
@@ -741,7 +752,12 @@ pub fn android_event(
         if session.state.wants_high_refresh() {
             req = req | ui.android.REQ_WANTS_FRAME
         }
-        if session.state.drag_active || session.state.sheet_dragging || session.surface.inner.window.is_dragging() {
+        if session.state.drag_active
+            || session.state.sheet_dragging
+            || session.state.stage_swipe_active
+            || session.state.move_swipe_active
+            || session.surface.inner.window.is_dragging()
+        {
             req = req | ui.android.REQ_CAPTURE
         }
         if session.state.nav_drawer_open || session.state.settings_open || session.state.stage_drawer_open || session.state.lesson_sheet_open {

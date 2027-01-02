@@ -361,6 +361,11 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
     } else if view_name == "nav" {
         st.tab = .Learn
         st.nav_drawer_open = true
+    } else if view_name == "nav-peek" {
+        st.tab = .Solve
+        st.step_idx = 3u64
+        st.peek_kind = .NavDrawer
+        st.peek_px = 176.0
     } else if view_name == "fix" {
         st.tab = .Scan
         st.scan_phase = .ReviewFix

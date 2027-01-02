@@ -12,6 +12,43 @@ pub const SPACE_INSET: f32 = 6.0
 pub struct SheetMotion {
     pub drag_y: f32 = 0.0
     pub back_preview: f32 = 0.0
+    pub interactive_peek: bool = false
+    pub suppress_enter: bool = false
+}
+
+pub fn modal_nav_width(vp_w: f32) -> f32 {
+    if vp_w < 360.0 { vp_w * 0.84 } else { 296.0 }
+}
+
+pub fn modal_sheet_size(lc: LayoutClass, vp_w: f32, vp_h: f32) -> f32 {
+    if lc is .MobileLandscape {
+        if vp_w * 0.42 < 320.0 { 320.0 } else { 340.0 }
+    } else {
+        let h = vp_h * 0.68
+        if h < 340.0 { 340.0 } else if h > 560.0 { 560.0 } else { h }
+    }
+}
+
+/// Clear, decorative background gesture surface capturing interactive open/back swipes without
+/// interfering with direct child controls or 3D cube orbiting.
+pub fn draw_stage_swipe_bg(
+    mut v: ui.View<Msg>,
+    key: str,
+    mode: StageSwipeMode,
+    nav_w: f32,
+    sheet_h: f32,
+) {
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.rect(key, ui.Box { w: .Fill, h: .Fill, style: clear_st })
+    v.on_drag { ev =>
+        match ev.kind {
+            .Start => .Some(.StageSwipeStart(mode, nav_w, sheet_h))
+            .Move => .Some(.StageSwipeMove(ev.dx, ev.dy))
+            .End => .Some(.StageSwipeEnd)
+            .Cancel => .Some(.StageSwipeCancel)
+        }
+    }
+    v.decorative()
 }
 
 priv fn tr_swift() -> ui.Transition {
@@ -629,16 +666,33 @@ pub fn draw_modal_sheet(
     let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, scrim_base_a * scrim_scale)
     let scrim_st = v.style(ui.Style {
         overlay: true
-        blocks_input: true
+        blocks_input: !motion_st.interactive_peek
         bg: .Some(scrim_col)
-        fade_enter: true
-        fade_exit: true
+        fade_enter: !motion_st.suppress_enter
+        fade_exit: !motion_st.interactive_peek
         transition: tr_glide()
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         let bg_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
         v.rect("scrim_tap", ui.Box { w: .Fill, h: .Fill, style: bg_st })
         v.on_click(.CloseOverlaySheet)
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(.DrawerSwipeStart(.CloseOverlay))
+                .Move => {
+                    let delta = if is_left_drawer {
+                        -ev.dx
+                    } else if is_right_drawer {
+                        ev.dx
+                    } else {
+                        ev.dy
+                    }
+                    .Some(.DrawerSwipeMove(delta, ev.dx, ev.dy))
+                }
+                .End => .Some(.DrawerSwipeEnd)
+                .Cancel => .Some(.SheetDragCancel)
+            }
+        }
         v.decorative()
 
         let radii = if is_left_drawer {
@@ -655,15 +709,15 @@ pub fn draw_modal_sheet(
         })
         let panel_st = v.style(ui.Style {
             overlay: true
-            blocks_input: true
+            blocks_input: !motion_st.interactive_peek
             bg: .Some(p.surface)
             border: .Some(p.border_subtle)
             border_w: 1.0
             radii: .Some(radii)
             clip_children: true
-            fade_enter: true
-            fade_exit: true
-            enter_dy: if is_side_drawer { 0.0 } else { 48.0 }
+            fade_enter: !motion_st.suppress_enter
+            fade_exit: !motion_st.interactive_peek
+            enter_dy: if is_side_drawer || motion_st.suppress_enter { 0.0 } else { 48.0 }
             transition: tr_glide()
             pad: ui.Insets {
                 top: if is_side_drawer { edges.top } else { 0.0 }
@@ -684,9 +738,12 @@ pub fn draw_modal_sheet(
             } else {
                 1.0
             }
+            let over_pull = vis_w >= sheet_size
+            let slide_justify: ui.Justify = if over_pull { .Start } else { .End }
+            let panel_w: f32 = if over_pull { vis_w } else { sheet_size }
             v.row("anchor", ui.Box.fill()) { mut v =>
-                v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, style: clip_st }) { mut v =>
-                    v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
+                v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, justify: slide_justify, style: clip_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
                         v.describe_dialog()
                         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
                         v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -721,10 +778,11 @@ pub fn draw_modal_sheet(
             } else {
                 1.0
             }
+            let panel_w: f32 = if vis_w > sheet_size { vis_w } else { sheet_size }
             v.row("anchor", ui.Box.fill()) { mut v =>
                 v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
                 v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, style: clip_st }) { mut v =>
-                    v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
                         v.describe_dialog()
                         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
                         v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -757,10 +815,11 @@ pub fn draw_modal_sheet(
             } else {
                 1.0
             }
+            let panel_h: f32 = if vis_h > sheet_size { vis_h } else { sheet_size }
             v.col("anchor", ui.Box.fill()) { mut v =>
                 v.spacer("gap", .Fixed { pt: 0.0 }, .Fill)
                 v.col("slide_box", ui.Box { w: .Fill, h: .Fixed { pt: vis_h }, style: clip_st }) { mut v =>
-                    v.col("panel", ui.Box { w: .Fill, h: .Fixed { pt: sheet_size }, gap: 0.0, style: panel_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fill, h: .Fixed { pt: panel_h }, gap: 0.0, style: panel_st }) { mut v =>
                         v.describe_dialog()
                         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
                         v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
