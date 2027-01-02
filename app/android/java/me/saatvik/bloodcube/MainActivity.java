@@ -45,6 +45,12 @@ public final class MainActivity extends Activity {
     private CameraController camera;
     private VoiceCoach voice;
     private Vibrator vibrator;
+    private boolean supportsPrimitives;
+    private boolean supportsThud;
+    private long lastHapticNs;
+    private int lastHapticKind;
+    private int lastHapticTier;
+    private long solveDoneUntilNs;
     private boolean askedCameraPermission;
     private boolean attached;
 
@@ -54,6 +60,7 @@ public final class MainActivity extends Activity {
         configureEdgeToEdge();
 
         vibrator = resolveVibrator();
+        probeHapticCapabilities();
         bloodView = new BloodView(this, BloodView.Blending.SRGB);
         bloodView.setId(R.id.blood_view);
 
@@ -112,6 +119,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        cancelPendingHaptics();
         if (attached && bloodView != null) {
             bloodView.postEvent(NativeBridge.EXT_APP_LIFECYCLE, new byte[] { 0 });
         }
@@ -126,6 +134,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelPendingHaptics();
         NativeBridge.detachHost(this);
         if (camera != null) {
             camera.shutdown();
@@ -361,11 +370,84 @@ public final class MainActivity extends Activity {
         return getSystemService(Vibrator.class);
     }
 
+    private void probeHapticCapabilities() {
+        supportsPrimitives = false;
+        supportsThud = false;
+        if (Build.VERSION.SDK_INT >= 31 && vibrator != null && vibrator.hasVibrator()) {
+            try {
+                supportsPrimitives = vibrator.areAllPrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
+                        VibrationEffect.Composition.PRIMITIVE_TICK,
+                        VibrationEffect.Composition.PRIMITIVE_CLICK);
+                supportsThud = vibrator.areAllPrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_THUD);
+            } catch (RuntimeException ignored) {
+                supportsPrimitives = false;
+                supportsThud = false;
+            }
+        }
+    }
+
+    private void cancelPendingHaptics() {
+        mainHandler.removeCallbacks(solveBeat2);
+        mainHandler.removeCallbacks(solveBeat3);
+        solveDoneUntilNs = 0L;
+    }
+
+    private static int hapticTier(int kind) {
+        switch (kind) {
+            case NativeBridge.HAPTIC_TICK:
+            case NativeBridge.HAPTIC_RELEASE:
+                return 0;
+            case NativeBridge.HAPTIC_THRESHOLD:
+            case NativeBridge.HAPTIC_STEP:
+                return 1;
+            case NativeBridge.HAPTIC_COMMIT:
+            case NativeBridge.HAPTIC_FACE_LOCK:
+                return 2;
+            case NativeBridge.HAPTIC_CUBE_VERIFIED:
+            case NativeBridge.HAPTIC_SOLVE_DONE:
+            case NativeBridge.HAPTIC_WARNING:
+                return 3;
+            default:
+                return -1;
+        }
+    }
+
     /**
-     * Hardware-tuned haptics across API 28-36. Uses Android 14+/11+ View HapticFeedbackConstants
-     * and predefined VibrationEffects so Nothing A001 (empty primitive table) feels crisp and tight.
+     * Hardware-calibrated haptics across API 28-36 with priority-tiered anti-collision coalescing.
+     * Uses sculpted VibrationEffect.Composition primitives when supported (Pixel/Samsung/OnePlus),
+     * and non-overlapping predefined ROM effects on prebaked-only devices (e.g. Nothing A001 where
+     * each prebaked slot occupies ~135 ms and supportedPrimitives is empty).
      */
     private void performHaptic(int kind) {
+        int tier = hapticTier(kind);
+        if (tier < 0) return;
+
+        long nowNs = System.nanoTime();
+        long elapsedMs = (lastHapticNs == 0L) ? Long.MAX_VALUE : (nowNs - lastHapticNs) / 1_000_000L;
+
+        // Protect active 3-beat solve celebration from lower-tier trailing ticks.
+        if (nowNs < solveDoneUntilNs && tier < 3) return;
+
+        // Priority-tiered coalescing prevents HAL slot cancellation and chainsaw buzz.
+        if (tier == 0 && elapsedMs < 28L) return;
+        if (tier == 1 && tier <= lastHapticTier && elapsedMs < 24L) return;
+        if (tier < lastHapticTier && elapsedMs < 60L) return;
+        if (tier == 2 && kind == lastHapticKind && elapsedMs < 50L) return;
+
+        mainHandler.removeCallbacks(solveBeat2);
+        mainHandler.removeCallbacks(solveBeat3);
+        solveDoneUntilNs = 0L;
+        lastHapticNs = nowNs;
+        lastHapticKind = kind;
+        lastHapticTier = tier;
+
+        if (supportsPrimitives && Build.VERSION.SDK_INT >= 31) {
+            performPrimitiveHaptic(kind, nowNs);
+            return;
+        }
+
         switch (kind) {
             case NativeBridge.HAPTIC_TICK:
                 if (bloodView != null) {
@@ -375,8 +457,13 @@ public final class MainActivity extends Activity {
                     bloodView.performHapticFeedback(c);
                 }
                 break;
-            case NativeBridge.HAPTIC_STEP:
-                vibratePredefined(VibrationEffect.EFFECT_CLICK, 12L);
+            case NativeBridge.HAPTIC_RELEASE:
+                if (bloodView != null) {
+                    int c = (Build.VERSION.SDK_INT >= 34)
+                            ? HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE
+                            : HapticFeedbackConstants.CLOCK_TICK;
+                    bloodView.performHapticFeedback(c);
+                }
                 break;
             case NativeBridge.HAPTIC_THRESHOLD:
                 if (Build.VERSION.SDK_INT >= 34 && bloodView != null) {
@@ -384,6 +471,9 @@ public final class MainActivity extends Activity {
                 } else {
                     vibratePredefined(VibrationEffect.EFFECT_TICK, 10L);
                 }
+                break;
+            case NativeBridge.HAPTIC_STEP:
+                vibratePredefined(VibrationEffect.EFFECT_CLICK, 12L);
                 break;
             case NativeBridge.HAPTIC_COMMIT:
                 if (Build.VERSION.SDK_INT >= 30 && bloodView != null) {
@@ -399,11 +489,11 @@ public final class MainActivity extends Activity {
                 vibratePredefined(VibrationEffect.EFFECT_DOUBLE_CLICK, 36L);
                 break;
             case NativeBridge.HAPTIC_SOLVE_DONE:
-                mainHandler.removeCallbacks(solveBeat2);
-                mainHandler.removeCallbacks(solveBeat3);
+                // Spaced past Nothing HAL's ~135 ms prebaked slot so beats never cancel mid-impulse.
+                solveDoneUntilNs = nowNs + 340_000_000L;
                 vibratePredefined(VibrationEffect.EFFECT_TICK, 10L);
-                mainHandler.postDelayed(solveBeat2, 65L);
-                mainHandler.postDelayed(solveBeat3, 155L);
+                mainHandler.postDelayed(solveBeat2, 145L);
+                mainHandler.postDelayed(solveBeat3, 300L);
                 break;
             case NativeBridge.HAPTIC_WARNING:
                 if (Build.VERSION.SDK_INT >= 30 && bloodView != null) {
@@ -417,15 +507,67 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void performPrimitiveHaptic(int kind, long nowNs) {
+        if (Build.VERSION.SDK_INT < 31) return;
+        VibrationEffect.Composition comp = VibrationEffect.startComposition();
+        switch (kind) {
+            case NativeBridge.HAPTIC_TICK:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.42f);
+                break;
+            case NativeBridge.HAPTIC_RELEASE:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.30f);
+                break;
+            case NativeBridge.HAPTIC_THRESHOLD:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.65f);
+                break;
+            case NativeBridge.HAPTIC_STEP:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.85f);
+                break;
+            case NativeBridge.HAPTIC_COMMIT:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.80f);
+                break;
+            case NativeBridge.HAPTIC_FACE_LOCK:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 1.00f);
+                break;
+            case NativeBridge.HAPTIC_CUBE_VERIFIED:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.65f);
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 1.00f, 65);
+                break;
+            case NativeBridge.HAPTIC_SOLVE_DONE:
+                solveDoneUntilNs = nowNs + 240_000_000L;
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.50f);
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.75f, 75);
+                comp.addPrimitive(
+                        supportsThud
+                                ? VibrationEffect.Composition.PRIMITIVE_THUD
+                                : VibrationEffect.Composition.PRIMITIVE_CLICK,
+                        supportsThud ? 0.95f : 1.00f,
+                        95);
+                break;
+            case NativeBridge.HAPTIC_WARNING:
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f);
+                comp.addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f, 70);
+                break;
+            default:
+                return;
+        }
+        vibrateEffect(comp.compose());
+    }
+
     private final Runnable solveBeat2 = () -> vibratePredefined(VibrationEffect.EFFECT_CLICK, 16L);
     private final Runnable solveBeat3 = () -> vibratePredefined(VibrationEffect.EFFECT_HEAVY_CLICK, 28L);
 
     @SuppressWarnings("deprecation")
     private void vibratePredefined(int effectId, long fallbackMs) {
-        if (vibrator == null || !vibrator.hasVibrator()) return;
         VibrationEffect effect = (Build.VERSION.SDK_INT >= 29)
                 ? VibrationEffect.createPredefined(effectId)
                 : VibrationEffect.createOneShot(fallbackMs, VibrationEffect.DEFAULT_AMPLITUDE);
+        vibrateEffect(effect);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void vibrateEffect(VibrationEffect effect) {
+        if (vibrator == null || !vibrator.hasVibrator() || effect == null) return;
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 VibrationAttributes attrs = new VibrationAttributes.Builder()
@@ -433,7 +575,11 @@ public final class MainActivity extends Activity {
                         .build();
                 vibrator.vibrate(effect, attrs);
             } else {
-                vibrator.vibrate(effect);
+                int enabled = Settings.System.getInt(
+                        getContentResolver(), Settings.System.HAPTIC_FEEDBACK_ENABLED, 1);
+                if (enabled != 0) {
+                    vibrator.vibrate(effect);
+                }
             }
         } catch (RuntimeException ignored) {
         }

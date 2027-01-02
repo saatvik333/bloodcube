@@ -34,6 +34,7 @@ extern "C" {
 #define BLOODCUBE_HAPTIC_WARNING       6u
 #define BLOODCUBE_HAPTIC_THRESHOLD     7u
 #define BLOODCUBE_HAPTIC_COMMIT        8u
+#define BLOODCUBE_HAPTIC_RELEASE       9u
 
 // Register me.saatvik.bloodcube.NativeBridge JNI natives and capture JavaVM.
 // Called from JNI_OnLoad alongside blood_android_register_view(vm).

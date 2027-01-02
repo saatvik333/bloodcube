@@ -1067,3 +1067,248 @@ test "sidebar close gestures: live scrim abort, zero-discontinuity glide, single
     for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
     assert s.peek_kind == .Idle && !s.peek_spring_active && s.peek_px == 0.0
 }
+
+priv fn make_solid_detected_face(rgb: bloodcube.vision.Rgb8) -> bloodcube.vision.DetectedFace {
+    let lab = bloodcube.vision.rgb_to_lab(rgb)
+    bloodcube.vision.DetectedFace {
+        found: true
+        quality: 0.95
+        tilt_ratio: 1.0
+        motion_px: 0.0
+        glare_detected: false
+        is_coasted: false
+        reading: bloodcube.vision.FaceReading {
+            rgb: [rgb; 9]
+            lab: [lab; 9]
+            colors: [0u8; 9]
+            valid: true
+            conf: [1.0; 9]
+            glare_mask: 0u16
+            min_conf: 1.0
+        }
+    }
+}
+
+test "haptics: choreography, zero collisions, speed detents, release hysteresis, sandbox solve, silent gaps" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    s.tab = .Solve
+    s.speed_pct = 150u64
+    s.speed_haptic_anchor = 150u64
+
+    // 1. Solve auto-play emits ONLY Step per move settle (0 Tick during auto-play) and Solved at finish
+    let total = if s.active_solution() is .Some(sol) { sol.move_count() } else { 0u64 }
+    assert total >= 3u64
+    s.step_idx = total - 2u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .TogglePlay, mut cmds)
+    let _ = s.drain_host_cmds() // ignore TogglePlay tap itself
+    for _ in 0..320u64 { update(mut s, .Tick(0.016), mut cmds) }
+    let ap_cmds = s.drain_host_cmds()
+    assert s.step_idx == total
+    assert count_haptic(ap_cmds, .Tick) == 0u64
+    assert count_haptic(ap_cmds, .Step) == 1u64
+    assert count_haptic(ap_cmds, .Solved) == 1u64
+
+    // 2. Queued Solve taps: press emits Tick, settle ticks emit Step with 0 spurious Tick
+    s.playing = false
+    s.step_idx = 0u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .StepForward, mut cmds)
+    update(mut s, .StepForward, mut cmds)
+    let tap_cmds = s.drain_host_cmds()
+    assert count_haptic(tap_cmds, .Tick) == 2u64
+    for _ in 0..240u64 { update(mut s, .Tick(0.016), mut cmds) }
+    let settle_cmds = s.drain_host_cmds()
+    assert s.step_idx == 2u64
+    assert count_haptic(settle_cmds, .Tick) == 0u64
+    assert count_haptic(settle_cmds, .Step) == 2u64
+
+    // 3. MoveSwipeEnd: drag past 32pt fires Threshold once & 0 Tick on release; short fast flick fires Tick
+    s.step_idx = 2u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .MoveSwipeStart, mut cmds)
+    update(mut s, .MoveSwipeMove(-48.0, 0.0), mut cmds)
+    update(mut s, .MoveSwipeEnd, mut cmds)
+    let sw_drag_cmds = s.drain_host_cmds()
+    assert count_haptic(sw_drag_cmds, .Threshold) == 1u64
+    assert count_haptic(sw_drag_cmds, .Tick) == 0u64
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Step) == 1u64
+
+    // Short fast flick (-20pt at high velocity, below 32pt threshold)
+    update(mut s, .MoveSwipeStart, mut cmds)
+    update(mut s, .Tick(0.016), mut cmds)
+    update(mut s, .MoveSwipeMove(-20.0, 0.0), mut cmds)
+    update(mut s, .MoveSwipeEnd, mut cmds)
+    let sw_flick_cmds = s.drain_host_cmds()
+    assert count_haptic(sw_flick_cmds, .Threshold) == 0u64
+    assert count_haptic(sw_flick_cmds, .Tick) == 1u64
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Step) == 1u64
+
+    // 4. Threshold + Release hysteresis on NavDrawer & BackPreviewProgress
+    update(mut s, .StageSwipeStart(.NavAndUp, 296.0, 560.0), mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .StageSwipeMove(105.0, 0.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .StageSwipeMove(68.0, 0.0), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Release) == 1u64
+    update(mut s, .StageSwipeCancel, mut cmds)
+
+    update(mut s, .BackPreviewStart, mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .BackPreviewProgress(0.55), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .BackPreviewProgress(0.30), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Release) == 1u64
+    update(mut s, .BackPreviewCancel, mut cmds)
+
+    // 5. Speed slider quantized 5% detents, anchor jitter immunity, and 100%/15%/200% Threshold notches
+    s.speed_pct = 50u64
+    s.speed_haptic_anchor = 50u64
+    let _ = s.drain_host_cmds()
+    for p in 51u64..55u64 { update(mut s, .SetSpeedPct(p), mut cmds) }
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 0u64
+    update(mut s, .SetSpeedPct(55u64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+    update(mut s, .SetSpeedPct(54u64), mut cmds)
+    update(mut s, .SetSpeedPct(55u64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 0u64
+
+    s.speed_pct = 96u64
+    s.speed_haptic_anchor = 95u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .SetSpeedPct(100u64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .SetSpeedPct(15u64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .SetSpeedPct(200u64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+    update(mut s, .NudgeSpeed(-5i64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+    s.speed_pct = 95u64
+    s.speed_haptic_anchor = 95u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .NudgeSpeed(5i64), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Threshold) == 1u64
+
+    // 6. 6th-face scan lock emits CubeVerified ONLY (0 FaceLocked collision!)
+    s.tab = .Scan
+    s.scan_phase = .Capturing
+    s.cam_streaming = true
+    s.pool.clear()
+    s.last_stab_seq = 0u64
+    let face_rgbs: [bloodcube.vision.Rgb8; 6] = [
+        bloodcube.vision.Rgb8 { r: 245u8, g: 245u8, b: 245u8 } // White
+        bloodcube.vision.Rgb8 { r: 250u8, g: 220u8, b: 20u8 }  // Yellow
+        bloodcube.vision.Rgb8 { r: 210u8, g: 30u8, b: 30u8 }   // Red
+        bloodcube.vision.Rgb8 { r: 250u8, g: 120u8, b: 20u8 }  // Orange
+        bloodcube.vision.Rgb8 { r: 20u8, g: 180u8, b: 60u8 }   // Green
+        bloodcube.vision.Rgb8 { r: 20u8, g: 70u8, b: 220u8 }   // Blue
+    ]
+    let seq: u64 = 1u64
+    for fi in 0u64..6u64 {
+        let _ = s.drain_host_cmds()
+        s.detected = make_solid_detected_face(face_rgbs[fi])
+        for _ in 0u64..10u64 {
+            s.cam_frame_seq = seq
+            seq += 1u64
+            update(mut s, .Tick(0.016), mut cmds)
+        }
+        let fc = s.drain_host_cmds()
+        if fi < 5u64 {
+            assert count_haptic(fc, .FaceLocked) == 1u64
+            assert count_haptic(fc, .CubeVerified) == 0u64
+        } else {
+            assert count_haptic(fc, .FaceLocked) == 0u64
+            assert count_haptic(fc, .CubeVerified) == 1u64
+        }
+        // Clear cooldown between synthetic face swaps
+        s.detected = bloodcube.vision.DetectedFace {}
+        s.cam_frame_seq = seq
+        seq += 1u64
+        update(mut s, .Tick(0.016), mut cmds)
+    }
+
+    // 7. Sandbox solve celebration (normal & reduce_motion)
+    s.tab = .Learn
+    s.scan_phase = .Capturing
+    s.cam_streaming = false
+    s.sandbox_cube = bloodcube.cube.FaceletCube.solved()
+    s.sandbox_queue.clear()
+    s.sandbox_anim_active = false
+    let _ = s.drain_host_cmds()
+    update(mut s, .SandboxMove(bloodcube.cube.MV_R), mut cmds)
+    for _ in 0..80u64 { update(mut s, .Tick(0.016), mut cmds) }
+    let sb1 = s.drain_host_cmds()
+    assert count_haptic(sb1, .Step) == 1u64
+    assert count_haptic(sb1, .Solved) == 0u64
+    update(mut s, .SandboxMove(bloodcube.cube.MV_RP), mut cmds)
+    for _ in 0..80u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.sandbox_cube.is_solved()
+    assert count_haptic(s.drain_host_cmds(), .Solved) == 1u64
+
+    s.reduce_motion = true
+    let _ = s.drain_host_cmds()
+    update(mut s, .SandboxMove(bloodcube.cube.MV_U), mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Step) == 1u64
+    update(mut s, .SandboxMove(bloodcube.cube.MV_UP), mut cmds)
+    assert s.sandbox_cube.is_solved()
+    assert count_haptic(s.drain_host_cmds(), .Solved) == 1u64
+    s.reduce_motion = false
+
+    // 8. Previously silent interactive controls + mute enforcement
+    close_all_overlays(mut s)
+    let _ = s.drain_host_cmds()
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 0u64
+
+    s.nav_drawer_open = true
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+
+    update(mut s, .OpenReviewFix, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+    update(mut s, .BackToCamera, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+    update(mut s, .RetryCamera, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+
+    s.nav_drawer_open = true
+    update(mut s, .BackPressed, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+
+    s.nav_drawer_open = true
+    update(mut s, .BackPreviewStart, mut cmds)
+    update(mut s, .BackPreviewProgress(0.65), mut cmds)
+    let _ = s.drain_host_cmds()
+    update(mut s, .BackPressed, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
+
+    s.tab = .Scan
+    s.scan_phase = .ReviewFix
+    let _ = s.drain_host_cmds()
+    update(mut s, .BackPressed, mut cmds)
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+
+    s.tab = .Solve
+    let _ = s.drain_host_cmds()
+    update(mut s, .BackPressed, mut cmds)
+    assert s.tab == .Scan
+    assert count_haptic(s.drain_host_cmds(), .Tick) == 1u64
+
+    // Mute toggle silences all new haptic events
+    s.haptics_enabled = false
+    s.nav_drawer_open = true
+    let _ = s.drain_host_cmds()
+    update(mut s, .CloseOverlaySheet, mut cmds)
+    update(mut s, .OpenReviewFix, mut cmds)
+    update(mut s, .BackToCamera, mut cmds)
+    update(mut s, .RetryCamera, mut cmds)
+    update(mut s, .BackPreviewStart, mut cmds)
+    update(mut s, .BackPreviewProgress(0.65), mut cmds)
+    update(mut s, .BackPreviewProgress(0.20), mut cmds)
+    update(mut s, .SetSpeedPct(100u64), mut cmds)
+    assert s.drain_host_cmds().len() <= 1u64 // only RetryCamera HostCmd, zero Haptics
+}

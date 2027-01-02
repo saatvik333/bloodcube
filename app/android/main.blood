@@ -43,6 +43,7 @@ priv const HAPTIC_SOLVE_DONE: u32 = 5u32
 priv const HAPTIC_WARNING: u32 = 6u32
 priv const HAPTIC_THRESHOLD: u32 = 7u32
 priv const HAPTIC_COMMIT: u32 = 8u32
+priv const HAPTIC_RELEASE: u32 = 9u32
 
 priv const CAM_BUF_BYTES: u64 = 640u64 * 480u64 * 4u64
 priv const SNAP_MAGIC_0: u8 = 66u8 // 'B'
@@ -216,6 +217,7 @@ priv fn haptic_code(ev: bloodcube.app.HapticEvent) -> u32 {
         .Warning => HAPTIC_WARNING
         .Threshold => HAPTIC_THRESHOLD
         .Commit => HAPTIC_COMMIT
+        .Release => HAPTIC_RELEASE
     }
 }
 

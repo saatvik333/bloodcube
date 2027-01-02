@@ -69,6 +69,7 @@ pub enum HapticEvent {
     Warning      // Reject double-buzz (parity / invalid cube)
     Threshold    // Subtle detent bump once per drag/orbit threshold crossing
     Commit       // Affirmative snap on swipe commit, orbit reset, scramble, haptics-on preview
+    Release      // Soft detent back-off when sliding back below a gesture threshold
 }
 
 @derive(Copy, Eq, Show)
@@ -303,6 +304,7 @@ pub struct AppState {
     pub step_idx: u64 = 0u64
     pub playing: bool = false
     pub speed_pct: u64 = 50u64
+    pub speed_haptic_anchor: u64 = 50u64
     pub voice_enabled: bool = true
     pub voice_available: bool = true
     pub voice_busy: bool = false
@@ -352,6 +354,7 @@ pub struct AppState {
     pub sheet_spring_active: bool = false
     pub back_preview: f32 = 0.0
     pub back_preview_active: bool = false
+    pub back_preview_threshold_hit: bool = false
 
     // Live Interactive Stage Swipe & Drawer Peek State
     pub stage_swipe_active: bool = false
@@ -658,6 +661,8 @@ priv fn try_verify_pool(mut s: AppState) {
                 s.orbit.snap_to(wrapped, s.pitch)
                 sync_orbit_fields(mut s)
                 emit_haptic(mut s, .CubeVerified)
+            } else {
+                emit_haptic(mut s, .Warning)
             }
         }
         .NeedsMore { suspect_slot } => {
@@ -673,8 +678,11 @@ priv fn process_live_scan_frame(mut s: AppState) {
     s.already_seen = s.pool.lock_state == .AlreadyCaptured
     if locked_now {
         s.flash_s = 0.35
-        emit_haptic(mut s, .FaceLocked)
-        try_verify_pool(mut s)
+        if s.pool.count < 6u64 {
+            emit_haptic(mut s, .FaceLocked)
+        } else {
+            try_verify_pool(mut s)
+        }
     }
 }
 
@@ -746,6 +754,7 @@ priv fn reset_sheet_motion(mut s: AppState) {
     s.sheet_spring_active = false
     s.back_preview = 0.0
     s.back_preview_active = false
+    s.back_preview_threshold_hit = false
 }
 
 priv fn reset_peek_motion(mut s: AppState) {
@@ -773,13 +782,39 @@ priv fn update_threshold_haptic(mut s: AppState, current: f32, hi: f32, lo: f32,
         emit_haptic(mut s, .Threshold)
         true
     } else if hit && current < lo {
+        emit_haptic(mut s, .Release)
         false
     } else {
         hit
     }
 }
 
-priv fn run_solve_step_forward(mut s: AppState) {
+priv fn emit_speed_detent_haptic(mut s: AppState, old_pct: u64, new_pct: u64) {
+    if new_pct == old_pct { return }
+    let diff_step = if new_pct > old_pct { new_pct - old_pct } else { old_pct - new_pct }
+    let hit_anchor = new_pct == 100u64 || new_pct == 15u64 || new_pct == 200u64
+    let crossed_100 = diff_step <= 15u64
+        && ((old_pct < 100u64 && new_pct > 100u64) || (old_pct > 100u64 && new_pct < 100u64))
+    if hit_anchor && new_pct != s.speed_haptic_anchor {
+        s.speed_haptic_anchor = new_pct
+        emit_haptic(mut s, .Threshold)
+    } else if crossed_100 && s.speed_haptic_anchor != 100u64 {
+        s.speed_haptic_anchor = 100u64
+        emit_haptic(mut s, .Threshold)
+    } else {
+        let dist = if new_pct >= s.speed_haptic_anchor {
+            new_pct - s.speed_haptic_anchor
+        } else {
+            s.speed_haptic_anchor - new_pct
+        }
+        if dist >= 5u64 {
+            s.speed_haptic_anchor = new_pct
+            emit_haptic(mut s, .Tick)
+        }
+    }
+}
+
+priv fn run_solve_step_forward(mut s: AppState, from_swipe: bool) {
     s.playing = false
     if s.reduce_motion {
         s.anim_active = false
@@ -799,19 +834,20 @@ priv fn run_solve_step_forward(mut s: AppState) {
         }
     } else if !s.anim_active {
         begin_solve_step_forward(mut s)
+        if !from_swipe && s.anim_active { emit_haptic(mut s, .Tick) }
     } else if s.solve_turn_outcome == .RetreatStep {
         s.solve_step_queue = 0i64
         s.solve_turn.retarget_zero(.Full)
         s.solve_turn_outcome = .ReturnToRest
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     } else if s.solve_step_queue < 6i64 {
         s.solve_step_queue += 1i64
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     }
     sync_keep_screen_on(mut s)
 }
 
-priv fn run_solve_step_back(mut s: AppState) {
+priv fn run_solve_step_back(mut s: AppState, from_swipe: bool) {
     s.playing = false
     if s.reduce_motion {
         s.anim_active = false
@@ -824,21 +860,22 @@ priv fn run_solve_step_back(mut s: AppState) {
         }
     } else if !s.anim_active {
         begin_solve_step_back(mut s)
+        if !from_swipe && s.anim_active { emit_haptic(mut s, .Tick) }
     } else if s.solve_turn_outcome == .AdvanceStep {
         s.solve_step_queue = 0i64
         s.solve_turn.retarget_zero(.Full)
         s.solve_turn_outcome = .ReturnToRest
         queue_voice(mut s, VOICE_STOP)
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     } else if s.solve_step_queue > -6i64 {
         s.solve_step_queue -= 1i64
         queue_voice(mut s, VOICE_STOP)
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     }
     sync_keep_screen_on(mut s)
 }
 
-priv fn run_demo_step_forward(mut s: AppState) {
+priv fn run_demo_step_forward(mut s: AppState, from_swipe: bool) {
     s.show_sandbox = false
     s.demo_playing = false
     if s.reduce_motion {
@@ -853,19 +890,20 @@ priv fn run_demo_step_forward(mut s: AppState) {
         }
     } else if !s.demo_anim_active {
         begin_demo_step_forward(mut s)
+        if !from_swipe && s.demo_anim_active { emit_haptic(mut s, .Tick) }
     } else if s.demo_turn_outcome == .RetreatStep {
         s.demo_step_queue = 0i64
         s.demo_turn.retarget_zero(.Full)
         s.demo_turn_outcome = .ReturnToRest
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     } else if s.demo_step_queue < 6i64 {
         s.demo_step_queue += 1i64
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     }
     sync_keep_screen_on(mut s)
 }
 
-priv fn run_demo_step_back(mut s: AppState) {
+priv fn run_demo_step_back(mut s: AppState, from_swipe: bool) {
     s.show_sandbox = false
     s.demo_playing = false
     if s.reduce_motion {
@@ -879,16 +917,17 @@ priv fn run_demo_step_back(mut s: AppState) {
         }
     } else if !s.demo_anim_active {
         begin_demo_step_back(mut s)
+        if !from_swipe && s.demo_anim_active { emit_haptic(mut s, .Tick) }
     } else if s.demo_turn_outcome == .AdvanceStep {
         s.demo_step_queue = 0i64
         s.demo_turn.retarget_zero(.Full)
         s.demo_turn_outcome = .ReturnToRest
         queue_voice(mut s, VOICE_STOP)
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     } else if s.demo_step_queue > -6i64 {
         s.demo_step_queue -= 1i64
         queue_voice(mut s, VOICE_STOP)
-        emit_haptic(mut s, .Tick)
+        if !from_swipe { emit_haptic(mut s, .Tick) }
     }
     sync_keep_screen_on(mut s)
 }
@@ -1094,7 +1133,6 @@ priv fn begin_solve_step_forward(mut s: AppState) {
         }
         start_solve_turn(mut s, mv, .AdvanceStep)
         queue_voice(mut s, mv)
-        emit_haptic(mut s, .Tick)
     }
 }
 
@@ -1114,7 +1152,6 @@ priv fn begin_solve_step_back(mut s: AppState) {
         start_solve_turn(mut s, bloodcube.cube.move_inverse(mv), .RetreatStep)
         // Silence voice on undo instead of speaking the forward move!
         queue_voice(mut s, VOICE_STOP)
-        emit_haptic(mut s, .Tick)
     }
 }
 
@@ -1144,7 +1181,6 @@ priv fn begin_demo_step_forward(mut s: AppState) {
         }
         start_demo_turn(mut s, mv, .AdvanceStep)
         queue_voice(mut s, mv)
-        emit_haptic(mut s, .Tick)
     }
 }
 
@@ -1165,7 +1201,6 @@ priv fn begin_demo_step_back(mut s: AppState) {
             let mv = sol.steps[prev].mv
             start_demo_turn(mut s, bloodcube.cube.move_inverse(mv), .RetreatStep)
             queue_voice(mut s, VOICE_STOP)
-            emit_haptic(mut s, .Tick)
         }
     }
 }
@@ -1179,8 +1214,13 @@ priv fn pop_next_sandbox_move(mut s: AppState) {
     }
     s.sandbox_queue = move next_q
     if s.reduce_motion {
+        let was_solved = s.sandbox_cube.is_solved()
         s.sandbox_cube = s.sandbox_cube.apply(mv)
-        emit_haptic(mut s, .Step)
+        if !was_solved && s.sandbox_cube.is_solved() {
+            emit_haptic(mut s, .Solved)
+        } else {
+            emit_haptic(mut s, .Step)
+        }
         return
     }
     let dur = bloodcube.render.sandbox_turn_duration_s(mv, s.sandbox_queue.len())
@@ -1416,8 +1456,13 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
             s.sandbox_anim_active = false
             s.sandbox_angle_rad = 0.0
             if s.sandbox_anim_move < 18u8 {
+                let was_solved = s.sandbox_cube.is_solved()
                 s.sandbox_cube = s.sandbox_cube.apply(s.sandbox_anim_move)
-                emit_haptic(mut s, .Step)
+                if !was_solved && s.sandbox_cube.is_solved() {
+                    emit_haptic(mut s, .Solved)
+                } else {
+                    emit_haptic(mut s, .Step)
+                }
             }
             s.sandbox_anim_move = 255u8
             pop_next_sandbox_move(mut s)
@@ -1483,13 +1528,18 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 close_all_overlays(mut s)
                 if bp_on {
                     start_gesture_close_glide(mut s, kind, target_sz, pull, 640.0)
+                    emit_haptic(mut s, .Commit)
+                } else {
+                    emit_haptic(mut s, .Tick)
                 }
             } else if s.tab == .Scan && s.scan_phase == .ReviewFix {
                 s.scan_phase = .Capturing
+                emit_haptic(mut s, .Tick)
             } else if s.tab != .Scan {
                 s.tab = .Scan
                 s.playing = false
                 queue_voice(mut s, VOICE_STOP)
+                emit_haptic(mut s, .Tick)
             } else {
                 push_cmd(mut s, .ExitApp)
             }
@@ -1543,9 +1593,16 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .RetryCamera => {
             s.cam_error = ""
             push_cmd(mut s, .RetryCamera)
+            emit_haptic(mut s, .Tick)
         }
-        .RequestCameraPermission => push_cmd(mut s, .RequestCameraPermission)
-        .OpenAppSettings => push_cmd(mut s, .OpenAppSettings)
+        .RequestCameraPermission => {
+            push_cmd(mut s, .RequestCameraPermission)
+            emit_haptic(mut s, .Tick)
+        }
+        .OpenAppSettings => {
+            push_cmd(mut s, .OpenAppSettings)
+            emit_haptic(mut s, .Tick)
+        }
         .ToggleTorch => {
             if s.can_torch {
                 s.torch_on = !s.torch_on
@@ -1569,10 +1626,12 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.facelets = s.pool.preview_cube()
             }
             s.scan_phase = .ReviewFix
+            emit_haptic(mut s, .Tick)
             sync_keep_screen_on(mut s)
         }
         .BackToCamera => {
             s.scan_phase = .Capturing
+            emit_haptic(mut s, .Tick)
             sync_keep_screen_on(mut s)
         }
         .SelectFixFace(f) => {
@@ -1664,8 +1723,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             emit_haptic(mut s, .Tick)
             sync_keep_screen_on(mut s)
         }
-        .StepForward => run_solve_step_forward(mut s)
-        .StepBack => run_solve_step_back(mut s)
+        .StepForward => run_solve_step_forward(mut s, false)
+        .StepBack => run_solve_step_back(mut s, false)
         .JumpStep(idx) => {
             s.playing = false
             s.anim_active = false
@@ -1691,18 +1750,25 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             sync_keep_screen_on(mut s)
         }
         .SetSpeedPct(pct) => {
+            let prev = s.speed_pct
             let clamped = clamp_speed_pct(pct)
-            if clamped != s.speed_pct {
+            if clamped != prev {
                 s.speed_pct = clamped
-                emit_haptic(mut s, .Tick)
+                emit_speed_detent_haptic(mut s, prev, clamped)
             }
             let max_p = bloodcube.render.pause_duration_s(s.speed_pct)
             if s.anim_pause_s > max_p { s.anim_pause_s = max_p }
         }
         .NudgeSpeed(delta) => {
-            let cur = s.speed_pct.to_i64() + delta
+            let prev = s.speed_pct
+            let cur = prev.to_i64() + delta
             let clamped = if cur < 15i64 { 15u64 } else if cur > 200i64 { 200u64 } else { cur.to_u64() }
-            s.speed_pct = clamped
+            if clamped != prev {
+                s.speed_pct = clamped
+                emit_speed_detent_haptic(mut s, prev, clamped)
+            }
+            let max_p = bloodcube.render.pause_duration_s(s.speed_pct)
+            if s.anim_pause_s > max_p { s.anim_pause_s = max_p }
         }
         .ToggleVoice => {
             if !s.voice_available { return }
@@ -1725,7 +1791,11 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.stage_drawer_open = next
             emit_haptic(mut s, .Tick)
         }
-        .CloseOverlaySheet => close_all_overlays(mut s)
+        .CloseOverlaySheet => {
+            let had_open = s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open
+            close_all_overlays(mut s)
+            if had_open { emit_haptic(mut s, .Tick) }
+        }
 
         .OrbitStart(_x, _y) => {
             s.orbit.yaw = s.yaw + s.idle_spin_phase
@@ -2026,21 +2096,22 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             let dx = s.move_swipe_dx
             let dy = s.move_swipe_dy
             let vel = s.move_swipe_vel
+            let had_thresh = s.move_swipe_threshold_hit
             reset_move_swipe(mut s)
             if dx.abs() >= dy.abs() * 1.15 {
                 let fwd = dx <= -32.0 || (dx <= -14.0 && vel <= -300.0)
                 let back = dx >= 32.0 || (dx >= 14.0 && vel >= 300.0)
                 if fwd {
                     if s.tab == .Solve {
-                        run_solve_step_forward(mut s)
+                        run_solve_step_forward(mut s, had_thresh)
                     } else if s.tab == .Learn && !s.show_sandbox {
-                        run_demo_step_forward(mut s)
+                        run_demo_step_forward(mut s, had_thresh)
                     }
                 } else if back {
                     if s.tab == .Solve {
-                        run_solve_step_back(mut s)
+                        run_solve_step_back(mut s, had_thresh)
                     } else if s.tab == .Learn && !s.show_sandbox {
-                        run_demo_step_back(mut s)
+                        run_demo_step_back(mut s, had_thresh)
                     }
                 }
             }
@@ -2049,6 +2120,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .BackPreviewStart => {
             s.back_preview_active = true
             s.back_preview = 0.0
+            s.back_preview_threshold_hit = false
         }
         .BackPreviewProgress(prog) => {
             s.back_preview_active = true
@@ -2059,12 +2131,18 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             } else {
                 prog
             }
+            if s.can_handle_back() {
+                s.back_preview_threshold_hit = update_threshold_haptic(
+                    mut s, s.back_preview, 0.50, 0.38, s.back_preview_threshold_hit,
+                )
+            }
         }
         .BackPreviewCancel => {
             let target_sz = if s.nav_drawer_open { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
             let pull = s.back_preview * target_sz * 0.42
             s.back_preview_active = false
             s.back_preview = 0.0
+            s.back_preview_threshold_hit = false
             if !s.reduce_motion && pull > 1.0 && (s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open) {
                 s.sheet_drag_y = pull
                 s.sheet_spring = motion.Value { x: pull, v: 0.0, to: 0.0 }
@@ -2127,8 +2205,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 sync_keep_screen_on(mut s)
             }
         }
-        .StepLessonDemo => run_demo_step_forward(mut s)
-        .StepLessonDemoBack => run_demo_step_back(mut s)
+        .StepLessonDemo => run_demo_step_forward(mut s, false)
+        .StepLessonDemoBack => run_demo_step_back(mut s, false)
         .JumpLessonStep(idx) => {
             s.show_sandbox = false
             s.demo_playing = false
@@ -2168,13 +2246,20 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.demo_playing = false
             s.demo_anim_active = false
             if s.reduce_motion {
+                let was_solved = s.sandbox_cube.is_solved()
                 s.sandbox_cube = s.sandbox_cube.apply(mv)
+                if !was_solved && s.sandbox_cube.is_solved() {
+                    emit_haptic(mut s, .Solved)
+                } else {
+                    emit_haptic(mut s, .Step)
+                }
+                queue_voice(mut s, mv)
             } else if s.sandbox_queue.len() < SANDBOX_QUEUE_CAP {
                 s.sandbox_queue.push(mv)
                 pop_next_sandbox_move(mut s)
+                queue_voice(mut s, mv)
+                emit_haptic(mut s, .Tick)
             }
-            queue_voice(mut s, mv)
-            emit_haptic(mut s, .Tick)
         }
     }
 }
