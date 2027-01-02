@@ -264,13 +264,13 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                 let uy = det.uy * sy
                 let step_px = std.f64.sqrt((ux * ux + uy * uy).to_f64()).to_f32()
                 let dot_r = {
-                    let raw = step_px * 0.21
-                    if raw < 5.0 { 5.0 } else if raw > 10.5 { 10.5 } else { raw }
+                    let raw = step_px * 0.22
+                    if raw < 6.0 { 6.0 } else if raw > 12.0 { 12.0 } else { raw }
                 }
                 let cols = det.reading.colors
                 let seen = s.already_seen
                 let flash = s.flash_s > 0.0
-                let prog = s.pool.progress(7u64)
+                let prog = s.pool.progress(5u64)
 
                 v.canvas("ar_track", ui.Size { w: cam_w, h: cam_h }) { mut c, _t =>
                     let frame_col = if flash {
@@ -302,8 +302,8 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                     }
 
                     let arm: f32 = 0.22
-                    let bk_halo = ui.canvas.StrokeStyle { width: 4.5, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
-                    let bk_core = ui.canvas.StrokeStyle { width: if flash { 3.2 } else { 2.6 }, ..ui.canvas.StrokeStyle.plain(frame_col) }
+                    let bk_halo = ui.canvas.StrokeStyle { width: 4.5, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
+                    let bk_core = ui.canvas.StrokeStyle { width: if flash { 3.2 } else { 2.6 }, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(frame_col) }
                     for pass in 0..2u64 {
                         let st = if pass == 0u64 { bk_halo } else { bk_core }
                         c.line(p00, ui.canvas.Pt.new(c00x + ex * arm, c00y + ey * arm), st)
@@ -324,8 +324,8 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                             let (dx, dy) = project_ar_uv(det, uf, vf, sx, sy)
                             let scol = bloodcube.render.sticker_color(cols[idx])
                             let sr: f32 = if idx == 4u64 { dot_r * 1.25 } else { dot_r }
-                            let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) }
-                            let dot_st = ui.canvas.StrokeStyle { width: sr, ..ui.canvas.StrokeStyle.plain(scol) }
+                            let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) }
+                            let dot_st = ui.canvas.StrokeStyle { width: sr, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(scol) }
                             c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), rim_st)
                             c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), dot_st)
                         }
@@ -336,8 +336,8 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                         let by0 = c10y + fy * 0.09
                         let bx1 = bx0 + ex * prog
                         let by1 = by0 + ey * prog
-                        let trk_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
-                        let bar_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(74u8, 222u8, 128u8, 0.96)) }
+                        let trk_st = ui.canvas.StrokeStyle { width: 3.0, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
+                        let bar_st = ui.canvas.StrokeStyle { width: 3.0, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(74u8, 222u8, 128u8, 0.96)) }
                         c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx0 + ex, by0 + ey), trk_st)
                         c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx1, by1), bar_st)
                     }

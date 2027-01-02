@@ -680,3 +680,69 @@ test "FaceEvidencePool.observe_detected rejects coasting, motion blur, and glare
     assert mir_r.lab[2u64].l == clean_reading.lab[0u64].l
     assert mir_r.lab[4u64].l == clean_reading.lab[4u64].l
 }
+
+test "center ring sampling dodges large dark-blue brand logo on dim White face and large-cube jitter locks" {
+    // 1. White face (~48% indoor brightness) with a bold dark-blue brand logo covering center 40%
+    let w: u64 = 320u64; let h: u64 = 320u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [3u8; 9]
+    paint_synthetic_cube_face(mut rgba, w, h, 160.0, 160.0, 180.0, 180.0, 0.0, 0.0, want, false)
+    // Darken white face to indoor exposure (~112, 122, 128)
+    for y in 70..250u64 {
+        for x in 70..250u64 {
+            let p = (y * w + x) * 4u64
+            if rgba[p] > 180u8 && rgba[p + 1u64] > 180u8 && rgba[p + 2u64] > 180u8 {
+                rgba[p] = 112u8; rgba[p + 1u64] = 122u8; rgba[p + 2u64] = 128u8
+            }
+        }
+    }
+    // Paint bold dark-blue MoYu-style logo covering dead-center circle (r <= 11px out of 60px cell)
+    for y in 149..172u64 {
+        for x in 149..172u64 {
+            let dx = x.to_f32() - 160.0
+            let dy = y.to_f32() - 160.0
+            if dx * dx + dy * dy <= 121.0 {
+                let p = (y * w + x) * 4u64
+                rgba[p] = 24u8; rgba[p + 1u64] = 46u8; rgba[p + 2u64] = 92u8
+            }
+        }
+    }
+    let hm = Homography.from_quad(70.0, 70.0, 250.0, 70.0, 250.0, 250.0, 70.0, 250.0)
+    let q = sample_homography_reticle(rgba, w, h, hm, default_anchors(), [false; 6], WhiteBalance {})
+    assert q.reading.valid
+    assert q.is_cube_face
+    assert q.reading.colors[4u64] == 3u8
+    let c_lab = q.reading.lab[4u64]
+    let c_chroma = sqrt_f32(c_lab.a * c_lab.a + c_lab.b * c_lab.b)
+    assert c_lab.l >= 45.0 && c_chroma < 12.0 && q.reading.conf[4u64] >= 0.70
+
+    // 2. Large phone cube (step_l = 75px) with realistic 3.5px raw corner jitter normalizes < 2.0 and locks in <= 6 frames!
+    let prev_hm = Homography.from_quad(100.0, 100.0, 325.0, 100.0, 325.0, 325.0, 100.0, 325.0)
+    let prev_g = build_quad_geometry(prev_hm, 9u64, DetectedFace {})
+    let prev_det = DetectedFace {
+        found: true
+        c00x: prev_g.c00x, c00y: prev_g.c00y
+        c01x: prev_g.c01x, c01y: prev_g.c01y
+        c11x: prev_g.c11x, c11y: prev_g.c11y
+        c10x: prev_g.c10x, c10y: prev_g.c10y
+        ux: prev_g.ux, uy: prev_g.uy, vx: prev_g.vx, vy: prev_g.vy
+    }
+    let jit_hm = Homography.from_quad(103.5, 100.0, 328.5, 100.0, 328.5, 325.0, 103.5, 325.0)
+    let jit_g = build_quad_geometry(jit_hm, 9u64, prev_det)
+    assert jit_g.motion_px < 2.0
+
+    let refs = default_anchors()
+    let pool = FaceEvidencePool {}
+    let rd = FaceReading {
+        lab: [refs[0u64], refs[4u64], refs[2u64], refs[1u64], refs[2u64], refs[5u64], refs[3u64], refs[0u64], refs[4u64]]
+        conf: [0.92; 9]
+        valid: true
+        min_conf: 0.92
+    }
+    let det_jit = DetectedFace { found: true, quality: 0.85, reading: rd, motion_px: jit_g.motion_px, tilt_ratio: 0.94 }
+    let locked = false
+    for _ in 0..6u64 {
+        if pool.observe_detected(det_jit, false, 5u64) { locked = true; break }
+    }
+    assert locked && pool.count == 1u64
+}

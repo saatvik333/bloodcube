@@ -103,10 +103,10 @@ priv fn iabs(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
 @overflow(wrap)
 priv fn is_plastic_color(r: u8, g: u8, b: u8) -> bool {
     let mx = if r >= g && r >= b { r } else if g >= b { g } else { b }
-    if mx < 46u8 { return false }
+    if mx < 40u8 { return false }
     let mn = if r <= g && r <= b { r } else if g <= b { g } else { b }
     let diff = mx - mn
-    if diff >= 22u8 && (diff.to_u32() * 100u32 >= mx.to_u32() * 25u32) {
+    if diff >= 20u8 && (diff.to_u32() * 100u32 >= mx.to_u32() * 25u32) {
         return true
     }
     if mx >= 92u8 && (diff.to_u32() * 100u32 <= mx.to_u32() * 38u32) {
@@ -586,7 +586,7 @@ priv fn build_quad_geometry(
         let d01 = sqrt_f32((c01x - prev.c01x) * (c01x - prev.c01x) + (c01y - prev.c01y) * (c01y - prev.c01y))
         let d11 = sqrt_f32((c11x - prev.c11x) * (c11x - prev.c11x) + (c11y - prev.c11y) * (c11y - prev.c11y))
         let d10 = sqrt_f32((c10x - prev.c10x) * (c10x - prev.c10x) + (c10y - prev.c10y) * (c10y - prev.c10y))
-        motion_px = (d00 + d01 + d11 + d10) * 0.25
+        let raw_motion = (d00 + d01 + d11 + d10) * 0.25
 
         let cur_mx = (c00x + c01x + c11x + c10x) * 0.25
         let cur_my = (c00y + c01y + c11y + c10y) * 0.25
@@ -597,10 +597,10 @@ priv fn build_quad_geometry(
 
         if d_pos < step_l * 0.85 {
             // Velocity-adaptive One-Euro deadband: pin-still when steady (<1.25px), snappy when moving!
-            let alpha: f32 = if motion_px < 1.25 {
+            let alpha: f32 = if raw_motion < 1.25 {
                 0.14
-            } else if motion_px < 8.0 {
-                0.18 + ((motion_px - 1.25) / 6.75) * 0.54
+            } else if raw_motion < 8.0 {
+                0.18 + ((raw_motion - 1.25) / 6.75) * 0.54
             } else {
                 0.86
             }
@@ -610,6 +610,14 @@ priv fn build_quad_geometry(
             c11x = c11x * alpha + prev.c11x * beta; c11y = c11y * alpha + prev.c11y * beta
             c10x = c10x * alpha + prev.c10x * beta; c10y = c10y * alpha + prev.c10y * beta
         }
+
+        let s00 = sqrt_f32((c00x - prev.c00x) * (c00x - prev.c00x) + (c00y - prev.c00y) * (c00y - prev.c00y))
+        let s01 = sqrt_f32((c01x - prev.c01x) * (c01x - prev.c01x) + (c01y - prev.c01y) * (c01y - prev.c01y))
+        let s11 = sqrt_f32((c11x - prev.c11x) * (c11x - prev.c11x) + (c11y - prev.c11y) * (c11y - prev.c11y))
+        let s10 = sqrt_f32((c10x - prev.c10x) * (c10x - prev.c10x) + (c10y - prev.c10y) * (c10y - prev.c10y))
+        let smooth_motion = (s00 + s01 + s11 + s10) * 0.25
+        let norm_denom = if step_l > 30.0 { step_l } else { 30.0 }
+        motion_px = smooth_motion * (45.0 / norm_denom)
     }
 
     let smooth_hm = Homography.from_quad(c00x, c00y, c01x, c01y, c11x, c11y, c10x, c10y)

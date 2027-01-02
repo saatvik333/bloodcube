@@ -906,7 +906,7 @@ priv fn relabel_canonical_colors(mut p: FaceEvidencePool) {
 /// Find existing slot matching `center_lab` using smooth illumination-invariant chromaticity distance!
 pub fn FaceEvidencePool.matching_slot(p: FaceEvidencePool, center_lab: Lab) -> u64 {
     let best_i: u64 = 255u64
-    let best_d: f32 = 22.0
+    let best_d: f32 = 15.5
     for i in 0..p.count {
         let d = center_match_dist(p.centers[i], center_lab)
         if d < best_d {
@@ -1109,7 +1109,11 @@ pub fn FaceEvidencePool.observe_detected(
     if det.is_coasted {
         return false
     }
-    if det.motion_px > 2.8 {
+    if det.motion_px > 4.5 {
+        if det.motion_px <= 9.0 && p.acc_count > 0u64 && p.miss_grace < 2u64 {
+            p.miss_grace += 1u64
+            return false
+        }
         p.reset_streak()
         p.lock_state = .TooFast
         return false
@@ -1134,7 +1138,7 @@ pub fn FaceEvidencePool.observe_detected(
 
     // Post-lock cooldown hysteresis prevents double-flashing while user still holds the same face!
     if p.cooldown_frames > 0u64 {
-        if p.has_last_committed && center_match_dist(p.last_committed_center, reading.lab[4u64]) < 18.5 {
+        if p.has_last_committed && center_match_dist(p.last_committed_center, reading.lab[4u64]) < 14.5 {
             p.cooldown_frames -= 1u64
             p.lock_state = .Locked
             return false
@@ -1156,9 +1160,9 @@ pub fn FaceEvidencePool.observe_detected(
         return false
     }
 
-    // Frozen-anchor drift check (blocks slow-rotation drift that fools EMA!)
+    // Frozen-anchor drift check (blocks slow-rotation drift that fools EMA, while tolerating AE lightness shifts!)
     let steady = for i in 0..9u64 {
-        if lab_dist(reading.lab[i], p.acc_ref[i]) > 14.0 {
+        if cube_color_dist(reading.lab[i], p.acc_ref[i]) > 14.0 {
             break false
         }
     } else {

@@ -667,7 +667,7 @@ priv fn try_verify_pool(mut s: AppState) {
 
 /// Observe live frame via `pkg/vision` Wave 2 temporal pool (`FaceEvidencePool.observe_detected`).
 priv fn process_live_scan_frame(mut s: AppState) {
-    let locked_now = s.pool.observe_detected(s.detected, s.mirror_cam, 7u64)
+    let locked_now = s.pool.observe_detected(s.detected, s.mirror_cam, 5u64)
     s.already_seen = s.pool.lock_state == .AlreadyCaptured
     if locked_now {
         s.flash_s = 0.35

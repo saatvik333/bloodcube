@@ -576,7 +576,7 @@ pub fn center_match_dist(p: Lab, q: Lab) -> f32 {
 
     let dhue_chrom = if cp > 1e-4 && cq > 1e-4 {
         let cos_h = clamp_f32((p.a * q.a + p.b * q.b) / (cp * cq), -1.0, 1.0)
-        w_hue * sqrt_c(2.0 * (1.0 - cos_h)) * 80.0
+        w_hue * sqrt_c(2.0 * (1.0 - cos_h)) * 84.0
     } else {
         0.0
     }
@@ -618,9 +618,9 @@ pub fn classify_live(rgb: Rgb8, lab: Lab, anchors: [Lab; 6], calibrated: [bool; 
         }
         if !any_cal {
             if (chroma < 25.0 && hsv.v > 0.34) || (sat_norm < 0.35 && lab.l > 68.0 && hsv.v > 0.55) { return 3u8 }
-            if hsv.h >= 42.0 && hsv.h < 82.0 { return 0u8 }   // Yellow
-            if hsv.h >= 12.0 && hsv.h < 42.0 { return 1u8 }   // Orange
-            if hsv.h >= 82.0 && hsv.h < 175.0 { return 2u8 }  // Green
+            if hsv.h >= 42.0 && hsv.h < 96.0 { return 0u8 }   // Yellow
+            if hsv.h >= 10.0 && hsv.h < 42.0 { return 1u8 }   // Orange
+            if hsv.h >= 96.0 && hsv.h < 175.0 { return 2u8 }  // Green
             if hsv.h >= 175.0 && hsv.h < 275.0 { return 5u8 } // Blue
             return 4u8 // Red
         }
@@ -663,8 +663,18 @@ priv fn rgb_lightness_l(c: Rgb8) -> f32 {
     (116.0 * lab_f_f64(y) - 16.0).to_f32()
 }
 
+// 16-point sampling ring at r=0.084 around the center tile dodges printed brand logos (r<=0.062)
+// while staying strictly inside circular center caps & stickered borders (r<=0.115).
+const CENTER_RING_XY: [(f32, f32); 16] = [
+    ( 0.0840,  0.0000), ( 0.0776,  0.0321), ( 0.0594,  0.0594), ( 0.0321,  0.0776),
+    ( 0.0000,  0.0840), (-0.0321,  0.0776), (-0.0594,  0.0594), (-0.0776,  0.0321),
+    (-0.0840,  0.0000), (-0.0776, -0.0321), (-0.0594, -0.0594), (-0.0321, -0.0776),
+    ( 0.0000, -0.0840), ( 0.0321, -0.0776), ( 0.0594, -0.0594), ( 0.0776, -0.0321),
+]
+
 /// Sample a 3x3 Rubik's cube face through an exact 8-DOF planar homography `hm` on full-res RGBA8:
-/// - Samples the inner ~33% core per sticker (`5x5` grid) via `hm.project(u, v)`.
+/// - Samples the inner ~34% core per sticker (`5x5` grid) via `hm.project(u, v)`, and uses a 16-pt
+///   annular ring (`CENTER_RING_XY`) on the center tile to dodge printed speedcube brand logos.
 /// - Explicitly rejects blown-out specular highlight pixels on chromatic tiles before taking an
 ///   IQR-trimmed brightness mean, producing per-sticker confidence (`conf[0..9]`, `glare_mask`, `min_conf`).
 /// - Applies optional Bradford white balance (`wb`) when converting sampled RGB to CIELAB.
@@ -700,27 +710,37 @@ pub fn sample_homography_reticle(
             let uc = (col.to_f32() + 0.5) / 3.0
             let vc = (row.to_f32() + 0.5) / 3.0
             let is_center = row == 1u64 && col == 1u64
-            // Inner ~34% core avoids rounded stickerless bevels; center tile spans ~38% so IQR
-            // cleanly trims small printed speedcube brand logos at dead center!
-            let half_p: f32 = if is_center { 0.064 } else { 0.056 }
+            let half_p: f32 = 0.056
 
-            let n: u64 = 0u64
-            for sy in 0..5u64 {
-                let dv = (sy.to_f32() / 4.0 - 0.5) * 2.0 * half_p
-                for sx in 0..5u64 {
-                    let du = (sx.to_f32() / 4.0 - 0.5) * 2.0 * half_p
-                    let (px, py) = hm.project(uc + du, vc + dv)
+            let n_samps: u64 = 0u64
+            if is_center {
+                for off in CENTER_RING_XY {
+                    let (px, py) = hm.project(uc + off.0, vc + off.1)
                     let c = sample_pixel_rgb(rgba, w, h, px, py)
-                    r_arr[n] = c.r
-                    g_arr[n] = c.g
-                    b_arr[n] = c.b
-                    lum_arr[n] = c.r.to_u32() * 77u32 + c.g.to_u32() * 150u32 + c.b.to_u32() * 29u32
-                    n += 1u64
+                    r_arr[n_samps] = c.r
+                    g_arr[n_samps] = c.g
+                    b_arr[n_samps] = c.b
+                    lum_arr[n_samps] = c.r.to_u32() * 77u32 + c.g.to_u32() * 150u32 + c.b.to_u32() * 29u32
+                    n_samps += 1u64
+                }
+            } else {
+                for sy in 0..5u64 {
+                    let dv = (sy.to_f32() / 4.0 - 0.5) * 2.0 * half_p
+                    for sx in 0..5u64 {
+                        let du = (sx.to_f32() / 4.0 - 0.5) * 2.0 * half_p
+                        let (px, py) = hm.project(uc + du, vc + dv)
+                        let c = sample_pixel_rgb(rgba, w, h, px, py)
+                        r_arr[n_samps] = c.r
+                        g_arr[n_samps] = c.g
+                        b_arr[n_samps] = c.b
+                        lum_arr[n_samps] = c.r.to_u32() * 77u32 + c.g.to_u32() * 150u32 + c.b.to_u32() * 29u32
+                        n_samps += 1u64
+                    }
                 }
             }
 
-            // Sort 25 luminance samples in-place (insertion sort, zero allocs)
-            for i in 1..25u64 {
+            // Sort `n_samps` luminance samples in-place (insertion sort, zero allocs)
+            for i in 1..n_samps {
                 let kl = lum_arr[i]; let kr = r_arr[i]; let kg = g_arr[i]; let kb = b_arr[i]
                 let j = i
                 while j > 0u64 && lum_arr[j - 1u64] > kl {
@@ -734,21 +754,25 @@ pub fn sample_homography_reticle(
             }
 
             // Detect lower-half chromaticity to separate true White stickers from specular LED glare
+            let lo_probe_start: u64 = if is_center { 2u64 } else { 3u64 }
+            let lo_probe_end: u64 = if is_center { 9u64 } else { 13u64 }
+            let probe_cnt: u64 = lo_probe_end - lo_probe_start
             let low_diff_sum: u32 = 0u32
             let dark_count: u64 = 0u64
-            for i in 3..13u64 {
+            for i in lo_probe_start..lo_probe_end {
                 let rr = r_arr[i]; let gg = g_arr[i]; let bb = b_arr[i]
                 let mx = if rr >= gg && rr >= bb { rr } else if gg >= bb { gg } else { bb }
                 let mn = if rr <= gg && rr <= bb { rr } else if gg <= bb { gg } else { bb }
                 low_diff_sum += (mx - mn).to_u32()
                 if mx < 40u8 { dark_count += 1u64 }
             }
-            let is_chromatic_base = (low_diff_sum / 10u32) >= 32u32
+            let is_chromatic_base = (low_diff_sum / probe_cnt.to_u32()) >= 32u32
 
             // Count & clip blown-out specular highlights on chromatic stickers (or saturated clip on white)
             let glare_count: u64 = 0u64
-            let upper_valid: u64 = 25u64
-            let k_idx: u64 = 25u64
+            let upper_valid: u64 = n_samps
+            let min_keep: u64 = if is_center { 4u64 } else { 6u64 }
+            let k_idx: u64 = n_samps
             while k_idx > 0u64 {
                 k_idx -= 1u64
                 let rr = r_arr[k_idx]; let gg = g_arr[k_idx]; let bb = b_arr[k_idx]
@@ -762,20 +786,16 @@ pub fn sample_homography_reticle(
                 }
                 if is_glare {
                     glare_count += 1u64
-                    if upper_valid > 6u64 { upper_valid = k_idx }
+                    if upper_valid > min_keep { upper_valid = k_idx }
                 } else {
                     break
                 }
             }
 
-            // IQR brightness trim over valid non-glare range [lo..hi) (middle ~50%)
-            let span = if upper_valid > 5u64 { upper_valid } else { 25u64 }
-            let lo = span / 4u64
-            let hi = span - (span / 4u64)
-            // On center tile, trim one extra dark sample if logo darkened bottom quartile
-            if is_center && dark_count >= 2u64 && lo + 2u64 < hi {
-                lo += 1u64
-            }
+            // IQR brightness trim over valid non-glare range [lo..hi)
+            let span = if upper_valid > 4u64 { upper_valid } else { n_samps }
+            let lo: u64 = if is_center { (span * 45u64) / 100u64 } else { span / 4u64 }
+            let hi: u64 = if is_center { (span * 88u64) / 100u64 } else { span - (span / 4u64) }
             let cnt = if hi > lo { hi - lo } else { 1u64 }
 
             let sum_r: u64 = 0u64; let sum_g: u64 = 0u64; let sum_b: u64 = 0u64
@@ -799,8 +819,8 @@ pub fn sample_homography_reticle(
             total_spread += spread
             if spread < 20.0 { uniform_cells += 1u64 }
 
-            let glare_frac = glare_count.to_f32() / 25.0
-            let dark_frac = dark_count.to_f32() / 10.0
+            let glare_frac = glare_count.to_f32() / n_samps.to_f32()
+            let dark_frac = dark_count.to_f32() / probe_cnt.to_f32()
             let spread_pen = clamp_f32(spread / 34.0, 0.0, 0.70)
             let glare_pen = if is_chromatic_base { clamp_f32(glare_frac * 1.45, 0.0, 0.80) } else { clamp_f32(glare_frac * 0.50, 0.0, 0.35) }
             let dark_pen = clamp_f32(dark_frac * 0.55, 0.0, 0.45)
@@ -815,7 +835,10 @@ pub fn sample_homography_reticle(
             let rgb = Rgb8 { r: mr, g: mg, b: mb }
             let lab = rgb_to_lab_wb(rgb, wb)
             let hsv = rgb_to_hsv(rgb)
-            if lab.l > 16.0 && (hsv.s > 0.22 || (hsv.v > 0.34 && hsv.s < 0.38)) {
+            if (lab.l > 9.0 && hsv.s > 0.28)
+                || (lab.l > 16.0 && hsv.s > 0.20)
+                || (lab.l > 22.0 && hsv.v > 0.30 && hsv.s < 0.38)
+            {
                 bright_cells += 1u64
             }
 

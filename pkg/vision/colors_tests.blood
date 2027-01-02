@@ -677,3 +677,66 @@ test "property: reconstructor zero-falsification across shuffled orders, rotatio
     }
     rt.assert_all()
 }
+
+test "real MoYu indoor dim cube: 6 distinct slots (no Red/Orange collision) and exact verified solve" {
+    // Exact RGBs measured from real Nothing A001 dim-room captures of a MoYu stickerless cube
+    // (fluorescent Yellow vs bright Green, close indoor Red vs Orange, dark Blue, White cap ring).
+    let o1 = Rgb8 { r: 151u8, g: 56u8, b: 36u8 }
+    let o2 = Rgb8 { r: 157u8, g: 62u8, b: 37u8 }
+    let oc = Rgb8 { r: 162u8, g: 66u8, b: 40u8 }
+    let o3 = Rgb8 { r: 145u8, g: 43u8, b: 28u8 }
+    let o4 = Rgb8 { r: 175u8, g: 64u8, b: 37u8 }
+    let o5 = Rgb8 { r: 153u8, g: 50u8, b: 30u8 }
+
+    let r1 = Rgb8 { r: 134u8, g: 30u8, b: 32u8 }
+    let r2 = Rgb8 { r: 137u8, g: 30u8, b: 33u8 }
+    let rc = Rgb8 { r: 135u8, g: 31u8, b: 32u8 }
+    let r3 = Rgb8 { r: 104u8, g: 21u8, b: 22u8 }
+    let r4 = Rgb8 { r: 95u8, g: 20u8, b: 22u8 }
+
+    let y1 = Rgb8 { r: 121u8, g: 164u8, b: 51u8 }
+    let y2 = Rgb8 { r: 121u8, g: 170u8, b: 53u8 }
+    let yc = Rgb8 { r: 116u8, g: 148u8, b: 39u8 }
+    let y3 = Rgb8 { r: 159u8, g: 195u8, b: 61u8 }
+
+    let b1 = Rgb8 { r: 15u8, g: 22u8, b: 68u8 }
+    let b2 = Rgb8 { r: 24u8, g: 33u8, b: 101u8 }
+    let bc = Rgb8 { r: 31u8, g: 46u8, b: 127u8 }
+    let b3 = Rgb8 { r: 35u8, g: 52u8, b: 140u8 }
+
+    let g1 = Rgb8 { r: 22u8, g: 71u8, b: 26u8 }
+    let gc = Rgb8 { r: 21u8, g: 73u8, b: 25u8 }
+    let g2 = Rgb8 { r: 20u8, g: 65u8, b: 25u8 }
+    let g3 = Rgb8 { r: 47u8, g: 163u8, b: 55u8 }
+
+    let w1 = Rgb8 { r: 105u8, g: 117u8, b: 123u8 }
+    let wc = Rgb8 { r: 108u8, g: 122u8, b: 128u8 }
+    let w2 = Rgb8 { r: 99u8, g: 110u8, b: 114u8 }
+
+    let face_o: [Rgb8; 9] = [o1, o2, y1, o1, oc, y2, o1, o2, y1]
+    let face_r: [Rgb8; 9] = [r1, r2, r1, r2, rc, r1, r2, g1, b2]
+    let face_y: [Rgb8; 9] = [b1, y1, y2, b1, yc, y1, o3, o5, y2]
+    let face_b: [Rgb8; 9] = [bc, b3, bc, b3, bc, b3, o4, y3, g3]
+    let face_g: [Rgb8; 9] = [g1, r3, r4, g2, gc, g1, g2, g1, g2]
+    let face_w: [Rgb8; 9] = [w1, w1, w2, w2, wc, w1, w2, w1, w2]
+
+    let pool = FaceEvidencePool {}
+    let faces: [[Rgb8; 9]; 6] = [face_o, face_r, face_y, face_b, face_g, face_w]
+    for f in faces {
+        let labs: [Lab; 9] = [Lab {}; 9]
+        for i in 0..9u64 { labs[i] = rgb_to_lab(f[i]) }
+        assert pool.commit_face(labs, 0.85, false)
+    }
+    assert pool.count == 6u64
+
+    let diag = pool.verify()
+    assert diag.result is .Verified { cube } && bloodcube.cube.validate_facelets(cube).is_valid()
+    if diag.result is .Verified { cube } {
+        if bloodcube.cube.validate_facelets(cube) is .Valid { cube: cc } {
+            let sol = bloodcube.cube.solve_cfop(cc)
+            assert sol.verifies_solved()
+        } else {
+            assert false
+        }
+    }
+}
