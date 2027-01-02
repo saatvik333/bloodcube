@@ -6,7 +6,7 @@ namespace bloodcube.app
 // - Sandbox: crisp `dock_chip` (`p.raised`, radius 10pt) keys in a non-overflowing 2x6 keypad with
 //   FIFO animated turn queue!
 
-/// Contextual MobilePortrait top bar for Learn: tappable Lesson pill + Hint/Reset / Sandbox / Theme.
+/// Contextual MobilePortrait top bar for Learn (Gemini menu + tappable Lesson pill + Info/Reset & Sandbox).
 priv fn draw_learn_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) {
     let title = if s.show_sandbox {
         "Sandbox"
@@ -26,6 +26,7 @@ priv fn draw_learn_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
         pad: ui.Insets.xy(10.0, 0.0)
         transition: tr_swift()
     })
+    icon_toggle_btn(mut v, "m_menu", s.icons, IC_MENU, s.nav_drawer_open, 48.0, "Open navigation menu", p, .ToggleNavDrawer)
     v.row("l_pill", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0, style: pill_st }) { mut v =>
         v.on_click(.ToggleLessonSheet)
         v.cursor(.Pointer)
@@ -48,7 +49,6 @@ priv fn draw_learn_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
             icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle recognition hint", p, .ToggleHints)
         }
         icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, 48.0, "Toggle sandbox keypad", p, .ToggleSandboxPad)
-        icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
     }
 }
 
@@ -269,7 +269,7 @@ priv fn draw_learn_canvas(
     let is_port = lc is .MobilePortrait
     let pad_x: f32 = if is_port { 16.0 } else { 24.0 }
     let pad_y: f32 = if is_port { 4.0 } else { 16.0 }
-    let pad_bot: f32 = if is_port { 6.0 } else { 16.0 }
+    let pad_bot: f32 = if is_port { 8.0 + s.edges.bottom } else { 16.0 }
     let usable_w = if stage_w > pad_x * 2.0 + 180.0 { stage_w - pad_x * 2.0 } else { 320.0 }
     let dock_w = {
         if is_port { usable_w }
@@ -291,10 +291,10 @@ priv fn draw_learn_canvas(
     }
     let hdr_est_h: f32 = if is_port { 0.0 } else { btn_sz + 12.0 }
     let cube_sz = {
-        let mh = body_h - (hdr_est_h + dock_est_h + pad_y + pad_bot + 16.0)
+        let mh = body_h - (hdr_est_h + dock_est_h + pad_y + pad_bot + 36.0)
         let mw = if is_port { usable_w - 8.0 } else { usable_w - 16.0 }
         let c = if mh < mw { mh } else { mw }
-        let max_c: f32 = if is_port { 380.0 } else { 640.0 }
+        let max_c: f32 = if is_port { 356.0 } else { 560.0 }
         if c > max_c { max_c } else if c < 180.0 { 180.0 } else { c }
     }
 
@@ -344,8 +344,8 @@ priv fn draw_learn_canvas(
                 }
             }
 
-            // 2. Hero 3D Cube + Non-Shifting Floating Hint Pill Overlay
-            v.stack("learn_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz } }) { mut v =>
+            // 2. Full-Height Hero 3D Cube + Non-Shifting Floating Controls
+            v.stack("learn_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                         yaw: s.yaw
@@ -358,30 +358,11 @@ priv fn draw_learn_canvas(
                         dark_theme: eff_dark
                     }))
                 }
-                if is_port && is_orbited(s) {
-                    v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
-                        let rst_st = v.style(ui.Style {
-                            bg: .Some(p.surface)
-                            hover_bg: .Some(p.raised)
-                            pressed_bg: .Some(p.pressed)
-                            border: .Some(p.border_subtle)
-                            border_w: 1.0
-                            radius: 10.0
-                            fade_enter: true
-                            fade_exit: true
-                            enter_dy: -6.0
-                            transition: tr_swift()
-                        })
-                        v.row("v_rst", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
-                            v.on_click(.OrbitReset)
-                            v.cursor(.Pointer)
-                            v.describe_label("Reset 3D camera")
-                            draw_icon(mut v, "ic", s.icons, IC_ROTATE_CCW, .Text, 19.0)
-                        }
-                    }
+                if is_orbited(s) {
+                    draw_orbit_recenter_overlay(mut v, s, touch, p)
                 }
                 if s.show_hints && !s.show_sandbox {
-                    v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                    v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 10.0, left: 0.0 } }) { mut v =>
                         let h_max = if usable_w > 560.0 { 560.0 } else { usable_w }
                         draw_hint_pill(mut v, "tip", "${l.recognition}  ·  ${l.fingertrick}", h_max, p)
                     }
@@ -438,8 +419,11 @@ priv fn draw_learn_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
                     anim_active: active_anim, arrow_opacity: arrow_op, arrow_pulse: arrow_pl, dark_theme: eff_dark,
                 }))
             }
+            if is_orbited(s) {
+                draw_orbit_recenter_overlay(mut v, s, true, p)
+            }
             if s.show_hints && !s.show_sandbox {
-                v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+                v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 6.0, left: 0.0 } }) { mut v =>
                     draw_hint_pill(mut v, "tip", "${l.recognition}  ·  ${l.fingertrick}", left_w, p)
                 }
             }

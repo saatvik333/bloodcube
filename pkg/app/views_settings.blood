@@ -1,0 +1,407 @@
+namespace bloodcube.app
+
+// GEMINI-STYLE NAVIGATION DRAWER & SETTINGS SHEET (Pure `caps: []`, Desktop + Mobile)
+// - Flat BBlack / BWhite surfaces, uniform 1px neutral borders, concentric 16pt/6pt/10pt corners.
+// - Zero drop shadows, zero scrollbars (overflow-only top fade), zero colored borders on dark cards.
+// - Theme button stays a single icon-only square click-to-cycle control (Monitor -> Moon -> Sun).
+
+priv fn section_label(mut v: ui.View<Msg>, key: str, text: str, p: Palette) {
+    let st = st_text(mut v, p.subtle, 11.5, ui.FACE_MEDIUM)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 2.0, right: 4.0, bottom: 0.0, left: 6.0 } }) { mut v =>
+        v.text("lbl", text, st)
+        v.describe_heading()
+    }
+}
+
+priv fn theme_mode_name(mode: ThemeMode) -> str {
+    match mode {
+        .System => "System"
+        .Dark => "Dark"
+        .Light => "Light"
+    }
+}
+
+priv fn draw_bblack_switch(mut v: ui.View<Msg>, key: str, on: bool, p: Palette) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(if on { p.accent } else { p.border })
+        corners: .Capsule
+        transition: tr_swift()
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 24.0 }, style: track_st }) { mut v =>
+        v.decorative()
+        let tx = v.spring("sw", if on { 23.0 } else { 3.0 }, motion.SWIFT)
+        let pad_st = v.style(ui.Style {
+            pad: ui.Insets { left: tx, top: 3.0, right: 0.0, bottom: 3.0 }
+        })
+        v.row("pos", ui.Box { w: .Fill, h: .Fill, align: .Center, style: pad_st }) { mut v =>
+            let thumb_col = if on { p.accent_ink } else if p.dark { p.text } else { p.canvas }
+            let th_st = v.style(ui.Style { bg: .Some(thumb_col), corners: .Circle })
+            v.rect("th", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: th_st })
+        }
+    }
+}
+
+priv fn draw_nav_dest_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    label: str,
+    badge: str,
+    active: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let outer_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: if active { .None } else { .Some(p.raised) }
+        pressed_bg: .Some(p.pressed)
+        radius: 12.0
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, style: outer_st }) { mut v =>
+        v.on_click(move msg)
+        v.cursor(.Pointer)
+        v.describe_label(label)
+        v.describe_radio(active)
+        if active {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                inherit_hover: true
+                radius: 12.0
+                transition: tr_swift()
+            })
+            v.rect("pill", ui.Box { w: .Fill, h: .Fill, style: pill_st })
+            v.shared("nav_drawer_pill")
+            v.decorative()
+        }
+        v.row("fg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.row("l", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                draw_icon(mut v, "ic", atlas, icon, if active { .Text } else { .Muted }, 18.0)
+                let ts = st_text(mut v, if active { p.text } else { p.muted }, 14.0, ui.FACE_MEDIUM)
+                v.text("lbl", label, ts)
+            }
+            if !badge.is_empty() {
+                let bs = st_mono(mut v, p.subtle, 12.0)
+                v.text("b", badge, bs)
+            }
+        }
+    }
+}
+
+priv fn draw_nav_shortcut_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    label: str,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised.with_alpha(0.0))
+        hover_bg: .Some(p.raised)
+        pressed_bg: .Some(p.pressed)
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        transition: tr_swift()
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.cursor(.Pointer)
+        v.describe_label(label)
+        draw_icon(mut v, "ic", atlas, icon, .Muted, 18.0)
+        let ts = st_text(mut v, p.muted, 14.0, ui.FACE_MEDIUM)
+        v.text("lbl", label, ts)
+    }
+}
+
+/// Gemini-style slide-in left navigation drawer content.
+pub fn draw_nav_drawer_body(mut v: ui.View<Msg>, s: AppState, _touch: bool, p: Palette) {
+    let scan_badge = if s.pool.count > 0u64 { "${s.pool.count}/6" } else { "" }
+    let solve_badge = if s.active_solution() is .Some(sol) { "${sol.move_count()}" } else { "" }
+    let has_sol = s.active_solution() is .Some(_)
+
+    v.col("nav_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("nav_dest", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            draw_nav_dest_row(mut v, "nd_scan", s.icons, IC_CAMERA, "Scan", scan_badge, s.tab == .Scan, p, .SetTab(.Scan))
+            draw_nav_dest_row(mut v, "nd_solve", s.icons, IC_BOX, "Solve", solve_badge, s.tab == .Solve, p, .SetTab(.Solve))
+            draw_nav_dest_row(mut v, "nd_learn", s.icons, IC_LEARN, "Learn", "${s.lessons.len()}", s.tab == .Learn, p, .SetTab(.Learn))
+        }
+        h_divider(mut v, "nd_div1", p)
+        v.col("nav_quick", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            section_label(mut v, "nq_h", "Quick Access", p)
+            if has_sol {
+                draw_nav_shortcut_row(mut v, "nq_stg", s.icons, IC_LAYERS, "Stages", p, .NavToStages)
+            }
+            draw_nav_shortcut_row(mut v, "nq_les", s.icons, IC_LIST, "Lessons", p, .NavToLessons)
+            draw_nav_shortcut_row(mut v, "nq_sb", s.icons, IC_BOX, "Sandbox", p, .NavToSandbox)
+            draw_nav_shortcut_row(mut v, "nq_scr", s.icons, IC_SHUFFLE, "Sample Scramble", p, .LoadSampleScramble)
+        }
+        v.spacer("nav_sp", .Fixed { pt: 0.0 }, .Fill)
+        h_divider(mut v, "nd_div2", p)
+        v.row("nav_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            let set_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                radius: 10.0
+                pad: ui.Insets.xy(14.0, 0.0)
+                transition: tr_swift()
+            })
+            v.row("nf_set", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 10.0, style: set_st }) { mut v =>
+                v.on_click(.ToggleSettings)
+                v.cursor(.Pointer)
+                v.describe_label("Open settings")
+                draw_icon(mut v, "ic", s.icons, IC_SETTINGS, .Text, 18.0)
+                let ts = st_text(mut v, p.text, 14.0, ui.FACE_MEDIUM)
+                v.text("lbl", "Settings", ts)
+            }
+            let thm_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                radius: 10.0
+                transition: tr_swift()
+            })
+            v.row("nf_thm", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: thm_st }) { mut v =>
+                v.on_click(.CycleTheme)
+                v.cursor(.Pointer)
+                v.describe_label(theme_a11y_label(s.theme_mode))
+                draw_icon(mut v, "ic", s.icons, theme_icon(s.theme_mode), .Text, 18.0)
+            }
+        }
+    }
+}
+
+priv fn draw_settings_toggle_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    title: str,
+    subtitle: str,
+    on: bool,
+    enabled: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised)
+        hover_bg: if enabled { .Some(p.pressed) } else { .None }
+        pressed_bg: if enabled { .Some(p.pressed) } else { .None }
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 10.0)
+        opacity: if enabled { 1.0 } else { 0.45 }
+        transition: tr_swift()
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 52.0, align: .Center, justify: .SpaceBetween, gap: 12.0, style: st }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+            v.cursor(.Pointer)
+        }
+        v.describe_label(title)
+        v.describe_switch(on)
+        v.row("l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            draw_icon(mut v, "ic", atlas, icon, if on && enabled { .Text } else { .Muted }, 18.0)
+            v.col("tx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let ts = st_text(mut v, p.text, 13.5, ui.FACE_MEDIUM)
+                v.text("t", title, ts)
+                let ss = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
+                v.text_box("s", subtitle, .Fill, .Hug, ss)
+            }
+        }
+        draw_bblack_switch(mut v, "sw", on && enabled, p)
+    }
+}
+
+priv fn draw_settings_link_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    title: str,
+    subtitle: str,
+    trail_icon: u64,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised)
+        hover_bg: .Some(p.pressed)
+        pressed_bg: .Some(p.pressed)
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 10.0)
+        transition: tr_swift()
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: 52.0, align: .Center, justify: .SpaceBetween, gap: 12.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.cursor(.Pointer)
+        v.describe_label("${title}, ${subtitle}")
+        v.row("l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            draw_icon(mut v, "ic", atlas, icon, .Text, 18.0)
+            v.col("tx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let ts = st_text(mut v, p.text, 13.5, ui.FACE_MEDIUM)
+                v.text("t", title, ts)
+                let ss = st_mono(mut v, p.subtle, 11.5)
+                v.text_box("s", subtitle, .Fill, .Hug, ss)
+            }
+        }
+        draw_icon(mut v, "tr", atlas, trail_icon, .Muted, 15.0)
+    }
+}
+
+/// Scrollable flat BBlack/BWhite Settings content shared across phone bottom sheet & desktop drawer.
+pub fn draw_settings_body(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palette) {
+    let btn_sz = ctl_size(touch)
+    let scr_st = v.style(ui.Style {
+        scroll_fade_top: 20u8
+        overscroll: .Stretch
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let seg_card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_subtle)
+        border_w: 1.0
+        radius: 16.0
+        pad: ui.Insets.all(6.0)
+    })
+
+    v.scroll("set_list", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scr_st }) { mut v =>
+        // 1. Appearance
+        v.col("sec_app", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            section_label(mut v, "h_app", "Appearance", p)
+            let thm_card = v.style(ui.Style {
+                bg: .Some(p.raised)
+                radius: 16.0
+                pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 14.0 }
+            })
+            v.row("row_theme", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: thm_card }) { mut v =>
+                v.col("tx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    let ts = st_text(mut v, p.text, 13.5, ui.FACE_MEDIUM)
+                    v.text("t", "Theme", ts)
+                    let ss = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
+                    v.text("s", theme_mode_name(s.theme_mode), ss)
+                }
+                let cyc_st = v.style(ui.Style {
+                    bg: .Some(p.surface)
+                    hover_bg: .Some(p.pressed)
+                    pressed_bg: .Some(p.pressed)
+                    radius: 10.0
+                    transition: tr_swift()
+                })
+                v.row("thm_btn", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: cyc_st }) { mut v =>
+                    v.on_click(.CycleTheme)
+                    v.cursor(.Pointer)
+                    v.describe_label(theme_a11y_label(s.theme_mode))
+                    draw_icon(mut v, "ic", s.icons, theme_icon(s.theme_mode), .Text, if btn_sz >= 46.0 { 19.0 } else { 17.0 })
+                }
+            }
+            draw_settings_toggle_row(
+                mut v, "row_rm", s.icons, IC_FOCUS,
+                "Reduce Motion", "Disable spring bounce & idle spin",
+                s.reduce_motion, true, p, .ToggleReduceMotion,
+            )
+        }
+
+        // 2. Coaching & Controls
+        v.col("sec_coach", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            section_label(mut v, "h_coach", "Coaching", p)
+
+            let lbl_st = st_text(mut v, p.subtle, 12.0, ui.FACE_MEDIUM)
+            v.row("mh_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 2.0, right: 6.0, bottom: 0.0, left: 6.0 } }) { mut v =>
+                v.text("mh", "Solver Method", lbl_st)
+            }
+            v.row("set_m_seg", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz + 12.0 }, align: .Center, gap: 4.0, style: seg_card_st }) { mut v =>
+                seg_tab_btn(mut v, "sm0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, btn_sz, 10.0, "set_method_pill", p, .SetMethod(.Beginner))
+                seg_tab_btn(mut v, "sm1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, btn_sz, 10.0, "set_method_pill", p, .SetMethod(.Cfop))
+                seg_tab_btn(mut v, "sm2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, btn_sz, 10.0, "set_method_pill", p, .SetMethod(.Optimal))
+            }
+
+            v.row("sp_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { top: 4.0, right: 6.0, bottom: 0.0, left: 6.0 } }) { mut v =>
+                let sp_t = st_text(mut v, p.subtle, 12.0, ui.FACE_MEDIUM)
+                v.text("sh", "Playback Speed", sp_t)
+                let sp_v = st_mono(mut v, p.text, 12.0)
+                v.text("sv", format_speed_pct(s.speed_pct), sp_v)
+            }
+            v.row("set_sp_seg", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz + 12.0 }, align: .Center, gap: 4.0, style: seg_card_st }) { mut v =>
+                seg_tab_btn(mut v, "sp50", s.icons, .None, "0.5x", s.speed_pct == 50u64, -1.0, btn_sz, 10.0, "set_speed_pill", p, .SetSpeedPct(50u64))
+                seg_tab_btn(mut v, "sp100", s.icons, .None, "1.0x", s.speed_pct == 100u64, -1.0, btn_sz, 10.0, "set_speed_pill", p, .SetSpeedPct(100u64))
+                seg_tab_btn(mut v, "sp150", s.icons, .None, "1.5x", s.speed_pct == 150u64, -1.0, btn_sz, 10.0, "set_speed_pill", p, .SetSpeedPct(150u64))
+                seg_tab_btn(mut v, "sp200", s.icons, .None, "2.0x", s.speed_pct == 200u64, -1.0, btn_sz, 10.0, "set_speed_pill", p, .SetSpeedPct(200u64))
+            }
+
+            draw_settings_toggle_row(
+                mut v, "row_vox", s.icons, if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
+                "Voice Coach",
+                if s.voice_available { "Speak each move aloud during playback" } else { "Voice clips unavailable on this device" },
+                s.voice_enabled, s.voice_available, p, .ToggleVoice,
+            )
+            draw_settings_toggle_row(
+                mut v, "row_hints", s.icons, IC_INFO,
+                "Step Hints", "Show algorithm names & fingertricks",
+                s.show_hints, true, p, .ToggleHints,
+            )
+            draw_settings_toggle_row(
+                mut v, "row_mir", s.icons, IC_FLIP_H,
+                "Mirror Camera", "Flip live scan viewfinder horizontally",
+                s.mirror_cam, true, p, .ToggleMirror,
+            )
+
+            let scr_row = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                radius: 12.0
+                pad: ui.Insets.xy(14.0, 10.0)
+                transition: tr_swift()
+            })
+            v.row("row_scr", ui.Box { w: .Fill, h: .Hug, min_h: 52.0, align: .Center, justify: .SpaceBetween, gap: 12.0, style: scr_row }) { mut v =>
+                v.on_click(.LoadSampleScramble)
+                v.cursor(.Pointer)
+                v.describe_label("Load sample scramble")
+                v.row("l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    draw_icon(mut v, "ic", s.icons, IC_SHUFFLE, .Text, 18.0)
+                    v.col("tx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        let ts = st_text(mut v, p.text, 13.5, ui.FACE_MEDIUM)
+                        v.text("t", "Load Sample Scramble", ts)
+                        let ss = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
+                        v.text_box("s", "Jump to Solve with a fresh 18-move scramble", .Fill, .Hug, ss)
+                    }
+                }
+                draw_icon(mut v, "tr", s.icons, IC_ARROW_RIGHT, .Muted, 15.0)
+            }
+        }
+
+        // 3. About & Links
+        v.col("sec_about", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            section_label(mut v, "h_about", "About", p)
+            let about_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                radius: 12.0
+                pad: ui.Insets.xy(14.0, 12.0)
+            })
+            v.col("about_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: about_st }) { mut v =>
+                v.row("ab_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let ts = st_text(mut v, p.text, 14.0, ui.FACE_SEMIBOLD)
+                    v.text("nm", "BloodCube", ts)
+                    let vs = st_mono(mut v, p.subtle, 12.0)
+                    v.text("ver", "v0.1.0", vs)
+                }
+                let ds = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
+                v.text_box("desc", "Native Rubik's cube scanner, solver & 3D coach", .Fill, .Hug, ds)
+            }
+            draw_settings_link_row(
+                mut v, "row_gh", s.icons, IC_GITHUB,
+                "GitHub", "github.com/saatvik333/bloodcube",
+                IC_EXTERNAL_LINK, p, .OpenExternalLink(.GitHubRepo),
+            )
+            draw_settings_link_row(
+                mut v, "row_dev", s.icons, IC_GLOBE,
+                "Developer · Saatvik Sharma", "saatvik.me",
+                IC_EXTERNAL_LINK, p, .OpenExternalLink(.DeveloperSite),
+            )
+        }
+    }
+}

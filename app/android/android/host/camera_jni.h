@@ -23,6 +23,7 @@ extern "C" {
 #define BLOODCUBE_CMD_SYSTEM_BARS      30u
 #define BLOODCUBE_CMD_KEEP_SCREEN_ON   31u
 #define BLOODCUBE_CMD_EXIT_APP         32u
+#define BLOODCUBE_CMD_OPEN_LINK        33u
 
 // Haptic event codes (matching pkg/app HapticEvent).
 #define BLOODCUBE_HAPTIC_TICK          1u

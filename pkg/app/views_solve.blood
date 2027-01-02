@@ -30,7 +30,7 @@ priv fn clean_move_cue(m: u8) -> str {
     }
 }
 
-priv fn format_speed_pct(pct: u64) -> str {
+pub fn format_speed_pct(pct: u64) -> str {
     let whole = pct / 100u64
     let frac = pct % 100u64
     if frac < 10u64 {
@@ -120,18 +120,18 @@ priv fn is_orbited(s: AppState) -> bool {
     (s.yaw - DEFAULT_YAW).abs() > 0.04 || (s.pitch - DEFAULT_PITCH).abs() > 0.04
 }
 
-/// Contextual MobilePortrait top bar for Solve: tappable Stage button + Hint / Shuffle / Theme.
+/// Contextual MobilePortrait top bar for Solve (Gemini menu + tappable Stage button + Hint toggle).
 priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) {
     let val = bloodcube.cube.validate_facelets(s.facelets)
     if !val.is_valid() {
-        v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start }) { mut v =>
+        v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 6.0 }) { mut v =>
+            icon_toggle_btn(mut v, "m_menu", s.icons, IC_MENU, s.nav_drawer_open, 48.0, "Open navigation menu", p, .ToggleNavDrawer)
             let ts = st_text(mut v, p.text, 16.5, ui.FACE_SEMIBOLD)
             v.text("m_ttl", "Solve", ts)
             v.describe_heading()
         }
         v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
             icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
-            icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
         }
         return
     }
@@ -159,6 +159,7 @@ priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
         pad: ui.Insets.xy(8.0, 4.0)
         transition: tr_swift()
     })
+    icon_toggle_btn(mut v, "m_menu", s.icons, IC_MENU, s.nav_drawer_open, 48.0, "Open navigation menu", p, .ToggleNavDrawer)
     v.row("m_stg_btn", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0, style: stg_st }) { mut v =>
         v.on_click(.ToggleStageDrawer)
         v.cursor(.Pointer)
@@ -188,8 +189,6 @@ priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
     }
     v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
         icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle step hint", p, .ToggleHints)
-        icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
-        icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
     }
 }
 
@@ -250,16 +249,16 @@ priv fn draw_solve_canvas(
     let is_port = lc is .MobilePortrait
     let pad_x: f32 = if is_port { 16.0 } else { 24.0 }
     let pad_y: f32 = if is_port { 4.0 } else { 16.0 }
-    let pad_bot: f32 = if is_port { 6.0 } else { 16.0 }
+    let pad_bot: f32 = if is_port { 8.0 + s.edges.bottom } else { 16.0 }
     let usable_w = if stage_w > pad_x * 2.0 + 200.0 { stage_w - pad_x * 2.0 } else { 320.0 }
     // Use stacked 2-row sub-header on Compact whenever usable_w < 860pt so method pills NEVER collide with stage title!
     let split_subhdr = !is_port && usable_w < 860.0
-    let chrome_h: f32 = if is_port { 196.0 } else if split_subhdr { 196.0 } else { 156.0 }
+    let chrome_h: f32 = if is_port { 196.0 + s.edges.bottom } else if split_subhdr { 196.0 } else { 156.0 }
     let cube_sz = {
-        let mh = body_h - chrome_h
+        let mh = body_h - chrome_h - (if is_port { 24.0 } else { 36.0 })
         let mw = if is_port { usable_w - 8.0 } else { usable_w - 16.0 }
         let c = if mh < mw { mh } else { mw }
-        let max_c: f32 = if is_port { 380.0 } else { 680.0 }
+        let max_c: f32 = if is_port { 356.0 } else { 580.0 }
         if c > max_c { max_c } else if c < 200.0 { 200.0 } else { c }
     }
 
@@ -284,7 +283,6 @@ priv fn draw_solve_canvas(
                 v.row("s_meta_r", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .SpaceBetween }) { mut v =>
                     draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 156.0, p)
                     v.row("s_ic", ui.Box { w: .Hug, h: .Fixed { pt: btn_sz }, align: .Center, gap: 4.0 }) { mut v =>
-                        icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset 3D camera", p, .OrbitReset)
                         icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle step hint", p, .ToggleHints)
                         icon_toggle_btn(mut v, "v_drw", s.icons, IC_LAYERS, s.stage_drawer_open, btn_sz, "Toggle stages list", p, .ToggleStageDrawer)
                     }
@@ -303,7 +301,6 @@ priv fn draw_solve_canvas(
                         seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 8.0, "method_pill", p, .SetMethod(.Optimal))
                     }
                     v.row("s_ic", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                        icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, 40.0, "Reset 3D camera", p, .OrbitReset)
                         icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 40.0, "Toggle step hint", p, .ToggleHints)
                         icon_toggle_btn(mut v, "v_drw", s.icons, IC_LAYERS, s.stage_drawer_open, 40.0, "Toggle stages panel", p, .ToggleStageDrawer)
                     }
@@ -311,8 +308,8 @@ priv fn draw_solve_canvas(
             }
         }
 
-        // 2. Hero Floating 3D Cube + Non-Shifting Floating Hint Pill Overlay
-        v.stack("hero_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz } }) { mut v =>
+        // 2. Full-Height Hero 3D Cube + Non-Shifting Floating Controls
+        v.stack("hero_stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
                     yaw: s.yaw + s.idle_spin_phase
@@ -325,31 +322,12 @@ priv fn draw_solve_canvas(
                     dark_theme: eff_dark
                 }))
             }
-            if is_port && is_orbited(s) {
-                v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
-                    let rst_st = v.style(ui.Style {
-                        bg: .Some(p.surface)
-                        hover_bg: .Some(p.raised)
-                        pressed_bg: .Some(p.pressed)
-                        border: .Some(p.border_subtle)
-                        border_w: 1.0
-                        radius: 10.0
-                        fade_enter: true
-                        fade_exit: true
-                        enter_dy: -6.0
-                        transition: tr_swift()
-                    })
-                    v.row("v_rst", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
-                        v.on_click(.OrbitReset)
-                        v.cursor(.Pointer)
-                        v.describe_label("Reset 3D camera")
-                        draw_icon(mut v, "ic", s.icons, IC_ROTATE_CCW, .Text, 19.0)
-                    }
-                }
+            if is_orbited(s) {
+                draw_orbit_recenter_overlay(mut v, s, touch, p)
             }
             if s.show_hints && active_sol is .Some(sol) && disp_idx < sol.steps.len() {
                 let stp = sol.steps[disp_idx]
-                v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 10.0, left: 0.0 } }) { mut v =>
                     let h_max = if usable_w > 560.0 { 560.0 } else { usable_w }
                     draw_hint_pill(mut v, "hint", "${stp.algo_name} — ${stp.tip}", h_max, p)
                 }
@@ -500,9 +478,12 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
                     dark_theme: eff_dark
                 }))
             }
+            if is_orbited(s) {
+                draw_orbit_recenter_overlay(mut v, s, true, p)
+            }
             if s.show_hints && active_sol is .Some(sol) && disp_idx < sol.steps.len() {
                 let stp = sol.steps[disp_idx]
-                v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+                v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { top: 0.0, right: 0.0, bottom: 6.0, left: 0.0 } }) { mut v =>
                     draw_hint_pill(mut v, "hint", "${stp.algo_name} — ${stp.tip}", left_w, p)
                 }
             }
@@ -520,7 +501,6 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
                 v.row("sl_stg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
                     draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 148.0, p)
                     v.row("sl_ic", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                        icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, 48.0, "Reset 3D camera", p, .OrbitReset)
                         icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle step hint", p, .ToggleHints)
                         icon_toggle_btn(mut v, "v_drw", s.icons, IC_LAYERS, s.stage_drawer_open, 48.0, "Toggle stages drawer", p, .ToggleStageDrawer)
                     }

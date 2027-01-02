@@ -388,8 +388,51 @@ pub enum ChipWidth {
 
 @derive(Copy, Eq)
 pub enum SheetAnchor {
+    Left
     Bottom
     Right
+}
+
+pub fn theme_icon(mode: ThemeMode) -> u64 {
+    match mode {
+        .System => IC_MONITOR
+        .Dark => IC_MOON
+        .Light => IC_SUN
+    }
+}
+
+pub fn theme_a11y_label(mode: ThemeMode) -> str {
+    match mode {
+        .System => "Theme: System (click for Dark)"
+        .Dark => "Theme: Dark (click for Light)"
+        .Light => "Theme: Light (click for System)"
+    }
+}
+
+/// Contextual camera-recenter overlay button shown strictly when the 3D cube is orbited.
+/// Uses `IC_FOCUS` so it is visually distinct from sequence restart (`IC_ROTATE_CCW`).
+pub fn draw_orbit_recenter_overlay(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palette) {
+    let sz = ctl_size(touch)
+    v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets { top: 8.0, right: 0.0, bottom: 0.0, left: 0.0 } }) { mut v =>
+        let rst_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            hover_bg: .Some(p.raised)
+            pressed_bg: .Some(p.pressed)
+            border: .Some(p.border_subtle)
+            border_w: 1.0
+            radius: 10.0
+            fade_enter: true
+            fade_exit: true
+            enter_dy: -6.0
+            transition: tr_swift()
+        })
+        v.row("v_rst", ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
+            v.on_click(.OrbitReset)
+            v.cursor(.Pointer)
+            v.describe_label("Recenter 3D view")
+            draw_icon(mut v, "ic", s.icons, IC_FOCUS, .Text, if sz >= 46.0 { 19.0 } else { 17.0 })
+        }
+    }
 }
 
 /// Dock-level elevated mono chip (`bg: p.raised`, `radius: 10pt` concentric with `16pt / 6pt` docks).
@@ -573,15 +616,14 @@ pub fn draw_modal_sheet(
     p: Palette,
     body: |mut ui.View<Msg>| -> (),
 ) {
+    let is_left_drawer = anchor is .Left
     let is_right_drawer = anchor is .Right
+    let is_side_drawer = is_left_drawer || is_right_drawer
     let bp = ui.clamp01(motion_st.back_preview)
-    let pull_y: f32 = if is_right_drawer {
-        0.0
-    } else {
-        (if motion_st.drag_y > 0.0 { motion_st.drag_y } else { 0.0 }) + bp * sheet_size * 0.42
-    }
-    let pull_x: f32 = if is_right_drawer { bp * sheet_size * 0.42 } else { 0.0 }
-    let eff_pull: f32 = if is_right_drawer { pull_x } else { pull_y }
+    let drag_pos: f32 = if motion_st.drag_y > 0.0 { motion_st.drag_y } else { 0.0 }
+    let pull_y: f32 = if is_side_drawer { 0.0 } else { drag_pos + bp * sheet_size * 0.42 }
+    let pull_x: f32 = if is_side_drawer { drag_pos + bp * sheet_size * 0.42 } else { 0.0 }
+    let eff_pull: f32 = if is_side_drawer { pull_x } else { pull_y }
     let scrim_scale = if sheet_size > 1.0 { ui.clamp01(1.0 - eff_pull / (sheet_size * 0.92)) } else { 1.0 }
     let scrim_base_a: f32 = if p.dark { 0.62 } else { 0.36 }
     let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, scrim_base_a * scrim_scale)
@@ -599,7 +641,9 @@ pub fn draw_modal_sheet(
         v.on_click(.CloseOverlaySheet)
         v.decorative()
 
-        let radii = if is_right_drawer {
+        let radii = if is_left_drawer {
+            ui.CornerRadii.new(0.0, 20.0, 20.0, 0.0)
+        } else if is_right_drawer {
             ui.CornerRadii.new(16.0, 0.0, 0.0, 16.0)
         } else {
             ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)
@@ -619,11 +663,11 @@ pub fn draw_modal_sheet(
             clip_children: true
             fade_enter: true
             fade_exit: true
-            enter_dy: if is_right_drawer { 0.0 } else { 48.0 }
+            enter_dy: if is_side_drawer { 0.0 } else { 48.0 }
             transition: tr_glide()
             pad: ui.Insets {
-                top: if is_right_drawer { edges.top } else { 0.0 }
-                right: edges.right
+                top: if is_side_drawer { edges.top } else { 0.0 }
+                right: if is_left_drawer { 0.0 } else { edges.right }
                 bottom: edges.bottom
                 left: if is_right_drawer { 0.0 } else { edges.left }
             }
@@ -631,20 +675,74 @@ pub fn draw_modal_sheet(
         let close_sz = hdr_ctl_size(touch)
         let hdr_h = close_sz + SPACE_INSET * 2.0
 
-        if is_right_drawer {
-            let vis_w: f32 = if sheet_size - pull_x > 1.0 { sheet_size - pull_x } else { 1.0 }
+        if is_left_drawer {
+            let vis_w: f32 = if motion_st.drag_y < 0.0 {
+                let extra = if -motion_st.drag_y > 24.0 { 24.0 } else { -motion_st.drag_y }
+                sheet_size + extra
+            } else if sheet_size - pull_x > 1.0 {
+                sheet_size - pull_x
+            } else {
+                1.0
+            }
+            v.row("anchor", ui.Box.fill()) { mut v =>
+                v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, style: clip_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
+                        v.describe_dialog()
+                        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+                        v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.on_drag { ev =>
+                                match ev.kind {
+                                    .Start => .Some(.SheetDragStart)
+                                    .Move => .Some(.SheetDragMove(-ev.dx))
+                                    .End => .Some(.SheetDragEnd)
+                                    .Cancel => .Some(.SheetDragCancel)
+                                }
+                            }
+                            let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                                let ts = st_text(mut v, p.text, 16.0, ui.FACE_SEMIBOLD)
+                                v.text("sh_t", title, ts)
+                                v.describe_heading()
+                                icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                            }
+                        }
+                        h_divider(mut v, "sh_div", p)
+                        body(mut v)
+                    }
+                }
+                v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+            }
+        } else if is_right_drawer {
+            let vis_w: f32 = if motion_st.drag_y < 0.0 {
+                let extra = if -motion_st.drag_y > 24.0 { 24.0 } else { -motion_st.drag_y }
+                sheet_size + extra
+            } else if sheet_size - pull_x > 1.0 {
+                sheet_size - pull_x
+            } else {
+                1.0
+            }
             v.row("anchor", ui.Box.fill()) { mut v =>
                 v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
                 v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, style: clip_st }) { mut v =>
                     v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
                         v.describe_dialog()
                         v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
-                        let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
-                        v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-                            let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
-                            v.text("sh_t", title, ts)
-                            v.describe_heading()
-                            icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                        v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.on_drag { ev =>
+                                match ev.kind {
+                                    .Start => .Some(.SheetDragStart)
+                                    .Move => .Some(.SheetDragMove(ev.dx))
+                                    .End => .Some(.SheetDragEnd)
+                                    .Cancel => .Some(.SheetDragCancel)
+                                }
+                            }
+                            let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                                let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                                v.text("sh_t", title, ts)
+                                v.describe_heading()
+                                icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                            }
                         }
                         h_divider(mut v, "sh_div", p)
                         body(mut v)

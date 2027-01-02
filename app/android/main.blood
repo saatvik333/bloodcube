@@ -32,6 +32,7 @@ priv const CMD_HAPTIC: u32 = 20u32
 priv const CMD_SYSTEM_BARS: u32 = 30u32
 priv const CMD_KEEP_SCREEN_ON: u32 = 31u32
 priv const CMD_EXIT_APP: u32 = 32u32
+priv const CMD_OPEN_LINK: u32 = 33u32
 
 // Predefined Android haptic presets (matching `camera_jni.h` and `MainActivity.performHaptic`).
 priv const HAPTIC_TICK: u32 = 1u32
@@ -308,6 +309,10 @@ priv fn drain_host_commands(mut session: HostSession, handle: u64) needs { ui.Wi
                 session.bars_synced = true
                 session.last_bars_dark = dark
                 ViewBridge.host_cmd(CMD_SYSTEM_BARS, if dark { 1u32 } else { 0u32 }, 0u32)
+            }
+            .OpenLink { link } => {
+                let code: u32 = if link is .DeveloperSite { 1u32 } else { 0u32 }
+                ViewBridge.host_cmd(CMD_OPEN_LINK, code, 0u32)
             }
             .ExitApp => {
                 ViewBridge.host_cmd(CMD_EXIT_APP, 0u32, 0u32)
@@ -739,7 +744,7 @@ pub fn android_event(
         if session.state.drag_active || session.state.sheet_dragging || session.surface.inner.window.is_dragging() {
             req = req | ui.android.REQ_CAPTURE
         }
-        if session.state.stage_drawer_open || session.state.lesson_sheet_open {
+        if session.state.nav_drawer_open || session.state.settings_open || session.state.stage_drawer_open || session.state.lesson_sheet_open {
             req = req | ui.android.REQ_BACK_PREVIEW
         } else if session.state.can_handle_back() {
             req = req | ui.android.REQ_BACK

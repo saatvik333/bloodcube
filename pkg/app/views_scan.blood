@@ -125,18 +125,19 @@ priv fn project_ar_uv(det: bloodcube.vision.DetectedFace, u: f32, v: f32, sx: f3
     }
 }
 
-/// Contextual MobilePortrait top bar for Scan (live mini-cube + counter, or Back on ReviewFix).
+/// Contextual MobilePortrait top bar for Scan (Gemini menu + mini-cube + counter, or Back on ReviewFix).
 priv fn draw_scan_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) {
     match s.scan_phase {
         .Capturing => {
-            v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 10.0 }) { mut v =>
+            v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 6.0 }) { mut v =>
+                icon_toggle_btn(mut v, "m_menu", s.icons, IC_MENU, s.nav_drawer_open, 48.0, "Open navigation menu", p, .ToggleNavDrawer)
                 let mini_tris = bloodcube.render.build_cube_tris(
                     s.pool.preview_cube(),
-                    40.0,
-                    40.0,
+                    34.0,
+                    34.0,
                     cube3d_params(CubeFrameArgs { yaw: DEFAULT_YAW + s.idle_spin_phase, pitch: DEFAULT_PITCH, dark_theme: s.is_dark() }),
                 )
-                v.stack("live_mini_hdr", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 } }) { mut v =>
+                v.stack("live_mini_hdr", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 } }) { mut v =>
                     v.decorative()
                     v.tris(mini_tris)
                 }
@@ -148,7 +149,6 @@ priv fn draw_scan_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) 
             }
             v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
                 icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
-                icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
             }
         }
         .ReviewFix => {
@@ -158,18 +158,12 @@ priv fn draw_scan_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) 
                 v.text("m_ttl", "Edit Stickers", ts)
                 v.describe_heading()
             }
-            v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
-            }
         }
         .Revealing => {
             v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0 }) { mut v =>
                 let ts = st_text(mut v, p.text, 16.5, ui.FACE_SEMIBOLD)
                 v.text("m_ttl", "Verified", ts)
                 v.describe_heading()
-            }
-            v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
             }
         }
     }
@@ -496,13 +490,14 @@ priv fn draw_scan_capturing(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, v
 
     let pad_x: f32 = if is_port { 16.0 } else { 24.0 }
     let pad_y: f32 = if is_port { 8.0 } else { 16.0 }
-    let chrome_h: f32 = if is_port { 142.0 } else if touch { 136.0 } else { 140.0 }
+    let pad_bot: f32 = if is_port { 8.0 + s.edges.bottom } else { 16.0 }
+    let chrome_h: f32 = if is_port { 142.0 + s.edges.bottom } else if touch { 136.0 } else { 140.0 }
     let avail_w = if vp_w > pad_x * 2.0 + 160.0 { vp_w - pad_x * 2.0 } else { 300.0 }
     let avail_h = if body_h > chrome_h + 160.0 { body_h - chrome_h } else { 200.0 }
     let (cam_w, cam_h) = fit_aspect(avail_w, avail_h, aspect, 1080.0)
     let vf_rad: f32 = if is_port { 20.0 } else { 16.0 }
 
-    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(pad_x, pad_y) })
+    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets { top: pad_y, right: pad_x, bottom: pad_bot, left: pad_x } })
     v.col("scan_main", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: if is_port { 10.0 } else { 0.0 }, style: pad_st }) { mut v =>
         draw_scan_progress_strip(mut v, s, lc, p)
         draw_scan_camera_frame(mut v, s, cam_w, cam_h, vf_rad, touch, p)
@@ -568,8 +563,9 @@ priv fn draw_scan_review_fix(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, 
 
     let pad_x: f32 = if lc is .MobilePortrait { 16.0 } else if lc is .MobileLandscape { 10.0 } else { 24.0 }
     let pad_y: f32 = if lc is .MobilePortrait { 10.0 } else if lc is .MobileLandscape { 10.0 } else { 24.0 }
+    let pad_bot: f32 = if lc is .MobilePortrait { 12.0 + s.edges.bottom } else { pad_y }
     let gap_pt: f32 = if lc is .MobileLandscape { 10.0 } else { 18.0 }
-    v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: gap_pt, pad: ui.Insets.xy(pad_x, pad_y) }) { mut v =>
+    v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: gap_pt, pad: ui.Insets { top: pad_y, right: pad_x, bottom: pad_bot, left: pad_x } }) { mut v =>
         if !(lc is .MobilePortrait) {
             let hs = st_text(mut v, p.text, 16.0, ui.FACE_SEMIBOLD)
             v.text("fix_h", "Sticker Editor", hs)

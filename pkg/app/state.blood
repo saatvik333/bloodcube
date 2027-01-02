@@ -68,6 +68,12 @@ pub enum HapticEvent {
     Warning
 }
 
+@derive(Copy, Eq, Show)
+pub enum ExternalLink {
+    GitHubRepo
+    DeveloperSite
+}
+
 /// Host-agnostic command queue drained by `app/desktop` and `app/android` after every update.
 @derive(Copy, Eq, Show)
 pub enum HostCmd {
@@ -81,6 +87,7 @@ pub enum HostCmd {
     Speak { code: u8 }
     Haptic { event: HapticEvent }
     SetTheme { dark: bool }
+    OpenLink { link: ExternalLink }
     ExitApp
 }
 
@@ -116,6 +123,7 @@ pub enum Msg {
     SetEdges(EdgeInsets)
     SetSystemDark(bool)
     SetReduceMotion(bool)
+    ToggleReduceMotion
     SetTouchHost(bool)
     SetCamPermission(CamPermission)
     SetCanTorch(bool)
@@ -126,6 +134,12 @@ pub enum Msg {
 
     SetTab(Tab)
     CycleTheme
+    ToggleNavDrawer
+    NavToStages
+    NavToLessons
+    NavToSandbox
+    ToggleSettings
+    OpenExternalLink(ExternalLink)
 
     // Scan
     CycleCamera
@@ -195,6 +209,8 @@ pub struct AppState {
     pub system_dark: bool = true
     pub dark: bool = true
     pub reduce_motion: bool = false
+    pub system_reduce_motion: bool = false
+    pub user_reduce_motion: Option<bool> = .None
     pub touch_host: bool = false
     pub edges: EdgeInsets = EdgeInsets {}
     pub icons: IconAtlas = IconAtlas {}
@@ -249,6 +265,8 @@ pub struct AppState {
     pub show_hints: bool = false
     pub stage_drawer_open: bool = false
     pub lesson_sheet_open: bool = false
+    pub settings_open: bool = false
+    pub nav_drawer_open: bool = false
 
     // 3D Spring Slice Animation (Solve — delegated to `pkg/render/motion_physics`)
     pub solve_turn: bloodcube.render.SliceTurn = bloodcube.render.SliceTurn {}
@@ -389,7 +407,7 @@ pub fn AppState.wants_high_refresh(s: AppState) -> bool {
 }
 
 pub fn AppState.can_handle_back(s: AppState) -> bool {
-    if s.stage_drawer_open || s.lesson_sheet_open { return true }
+    if s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open { return true }
     if s.tab == .Scan && s.scan_phase == .ReviewFix { return true }
     if s.tab != .Scan { return true }
     false
@@ -612,6 +630,29 @@ priv fn active_stage_start(s: AppState, st_idx: u64) -> u64 {
         if st_idx < sol.stages.len() { sol.stages[st_idx].start_step } else { 0u64 }
     } else {
         0u64
+    }
+}
+
+priv fn apply_reduce_motion(mut s: AppState) {
+    let next = match s.user_reduce_motion {
+        .Some(v) => v
+        .None => s.system_reduce_motion
+    }
+    s.reduce_motion = next
+    if next {
+        s.idle_spin_phase = 0.0
+        s.arrow_pulse = 0.0
+        s.arrow_motion.phase_s = 0.0
+        s.sheet_spring_active = false
+        s.sheet_drag_y = 0.0
+        s.sheet_drag_vel = 0.0
+        if s.orbit.resetting {
+            s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
+        } else {
+            s.orbit.yaw_vel = 0.0
+            s.orbit.pitch_vel = 0.0
+        }
+        sync_orbit_fields(mut s)
     }
 }
 
@@ -971,19 +1012,13 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             sync_effective_theme(mut s)
         }
         .SetReduceMotion(rm) => {
-            s.reduce_motion = rm
-            if rm {
-                s.idle_spin_phase = 0.0
-                s.arrow_pulse = 0.0
-                s.arrow_motion.phase_s = 0.0
-                if s.orbit.resetting {
-                    s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
-                } else {
-                    s.orbit.yaw_vel = 0.0
-                    s.orbit.pitch_vel = 0.0
-                }
-                sync_orbit_fields(mut s)
-            }
+            s.system_reduce_motion = rm
+            apply_reduce_motion(mut s)
+        }
+        .ToggleReduceMotion => {
+            s.user_reduce_motion = .Some(!s.reduce_motion)
+            apply_reduce_motion(mut s)
+            emit_haptic(mut s, .Tick)
         }
         .SetTouchHost(th) => s.touch_host = th
         .SetCamPermission(perm) => s.cam_permission = perm
@@ -998,7 +1033,9 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         }
         .SetVoiceBusy(busy) => s.voice_busy = busy
         .BackPressed => {
-            if s.stage_drawer_open || s.lesson_sheet_open {
+            if s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open {
+                s.nav_drawer_open = false
+                s.settings_open = false
                 s.stage_drawer_open = false
                 s.lesson_sheet_open = false
                 reset_sheet_motion(mut s)
@@ -1017,6 +1054,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .SetTab(t) => {
             if s.tab != t { emit_haptic(mut s, .Tick) }
             s.tab = t
+            s.nav_drawer_open = false
+            s.settings_open = false
             s.stage_drawer_open = false
             s.lesson_sheet_open = false
             reset_sheet_motion(mut s)
@@ -1037,6 +1076,62 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 .Light => .System
             }
             sync_effective_theme(mut s)
+            emit_haptic(mut s, .Tick)
+        }
+        .ToggleNavDrawer => {
+            s.nav_drawer_open = !s.nav_drawer_open
+            s.settings_open = false
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = false
+            reset_sheet_motion(mut s)
+            emit_haptic(mut s, .Tick)
+        }
+        .NavToStages => {
+            s.tab = .Solve
+            if s.sol_lbl is .None { recompute_solutions(mut s) }
+            s.nav_drawer_open = false
+            s.settings_open = false
+            s.lesson_sheet_open = false
+            s.stage_drawer_open = true
+            reset_sheet_motion(mut s)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .NavToLessons => {
+            s.tab = .Learn
+            s.show_sandbox = false
+            s.nav_drawer_open = false
+            s.settings_open = false
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = true
+            reset_sheet_motion(mut s)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .NavToSandbox => {
+            s.tab = .Learn
+            s.show_sandbox = true
+            s.demo_playing = false
+            s.demo_anim_active = false
+            s.demo_angle_rad = 0.0
+            s.nav_drawer_open = false
+            s.settings_open = false
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = false
+            reset_sheet_motion(mut s)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
+        }
+        .ToggleSettings => {
+            s.settings_open = !s.settings_open
+            s.nav_drawer_open = false
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = false
+            reset_sheet_motion(mut s)
+            emit_haptic(mut s, .Tick)
+        }
+        .OpenExternalLink(link) => {
+            push_cmd(mut s, .OpenLink { link })
             emit_haptic(mut s, .Tick)
         }
 
@@ -1139,6 +1234,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             sync_orbit_fields(mut s)
             s.tab = .Solve
             s.scan_phase = .Capturing
+            s.nav_drawer_open = false
+            s.settings_open = false
             s.stage_drawer_open = false
             s.lesson_sheet_open = false
             reset_sheet_motion(mut s)
@@ -1309,12 +1406,16 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .ToggleStageDrawer => {
             s.stage_drawer_open = !s.stage_drawer_open
             s.lesson_sheet_open = false
+            s.settings_open = false
+            s.nav_drawer_open = false
             reset_sheet_motion(mut s)
             emit_haptic(mut s, .Tick)
         }
         .CloseOverlaySheet => {
             s.stage_drawer_open = false
             s.lesson_sheet_open = false
+            s.settings_open = false
+            s.nav_drawer_open = false
             reset_sheet_motion(mut s)
         }
 
@@ -1395,6 +1496,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             if s.sheet_drag_y > 84.0 || (s.sheet_drag_y > 28.0 && s.sheet_drag_vel > 420.0) {
                 s.stage_drawer_open = false
                 s.lesson_sheet_open = false
+                s.settings_open = false
+                s.nav_drawer_open = false
                 reset_sheet_motion(mut s)
                 emit_haptic(mut s, .Tick)
             } else if s.reduce_motion {
@@ -1460,6 +1563,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.selected_lesson = idx
                 s.show_sandbox = false
                 s.lesson_sheet_open = false
+                s.settings_open = false
+                s.nav_drawer_open = false
                 reset_sheet_motion(mut s)
                 s.demo_step_queue = 0i64
                 s.demo_sol = .Some(s.lessons[idx].to_demo_solution())
@@ -1475,6 +1580,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .ToggleLessonSheet => {
             s.lesson_sheet_open = !s.lesson_sheet_open
             s.stage_drawer_open = false
+            s.settings_open = false
+            s.nav_drawer_open = false
             reset_sheet_motion(mut s)
             emit_haptic(mut s, .Tick)
         }

@@ -212,6 +212,10 @@ public final class MainActivity extends Activity {
             case NativeBridge.CMD_EXIT_APP:
                 mainHandler.post(this::finish);
                 break;
+            case NativeBridge.CMD_OPEN_LINK:
+                mainHandler.post(() -> openExternalUrl(
+                        arg0 == 1 ? "https://saatvik.me" : "https://github.com/saatvik333/bloodcube"));
+                break;
             default:
                 break;
         }
@@ -246,6 +250,15 @@ public final class MainActivity extends Activity {
             state = 0; // Denied
         }
         bloodView.postEvent(NativeBridge.EXT_CAM_PERMISSION, new byte[] { state });
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private void openAppSettings() {

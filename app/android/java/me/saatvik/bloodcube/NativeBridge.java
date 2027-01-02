@@ -30,6 +30,7 @@ final class NativeBridge {
     static final int CMD_SYSTEM_BARS      = 30; // arg0=effective_dark(0|1)
     static final int CMD_KEEP_SCREEN_ON   = 31; // arg0=0|1
     static final int CMD_EXIT_APP         = 32;
+    static final int CMD_OPEN_LINK        = 33; // arg0=0(GitHub)|1(DeveloperSite)
 
     // Haptic feedback presets (matching pkg/app HapticEvent).
     static final int HAPTIC_TICK          = 1;

@@ -21,7 +21,7 @@ priv fn make_test_state(dark: bool, touch: bool, edges: EdgeInsets) -> AppState 
     st.can_torch = touch
     st.icons.loaded = true
     st.icons.dark = dark
-    st.icons.ids = [ui.ImageId { raw: 1u32 }; 145]
+    st.icons.ids = [ui.ImageId { raw: 1u32 }; 175]
     let scr = bloodcube.cube.generate_scramble(2026u64, 18u64)
     st.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
     recompute_solutions(mut st)
@@ -177,6 +177,14 @@ test "ui.inspect: 5 viewports x Dark/Light x all views pass layout, concentric, 
             st.lesson_sheet_open = true
             total_errs += check_frame(st, vw, vh, min_hit)
             st.lesson_sheet_open = false
+
+            // 6. Gemini Nav Drawer & Settings Sheet (all 5 viewports x Dark/Light!)
+            st.nav_drawer_open = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.nav_drawer_open = false
+            st.settings_open = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.settings_open = false
         }
     }
     assert total_errs == 0u64
@@ -287,7 +295,7 @@ test "ui.inspect: 3D cube dead-centered in stage across all layouts and mobile L
     mp.tab = .Solve
     let sc_msolve = step_scene(mp, 412.0, 915.0)
     let solve_rail_ids: [ui.Id; 3] = [
-        ui.key("app_root").child("port_shell").child("bnav_wrap").child("bnav")
+        ui.key("app_root").child("port_shell").child("m_topbar").child("m_menu")
         ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("m_dock")
         ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("m_dock").child("md_r1").child("spd_r").child("spd_sl")
     ]
@@ -295,7 +303,7 @@ test "ui.inspect: 3D cube dead-centered in stage across all layouts and mobile L
     assert sr_snaps.len() == 3u64
     assert (sr_snaps[0u64].rect.x - 16.0).abs() <= 0.5
     assert (sr_snaps[1u64].rect.x - 16.0).abs() <= 0.5
-    assert ((sr_snaps[0u64].rect.x + sr_snaps[0u64].rect.w) - (sr_snaps[1u64].rect.x + sr_snaps[1u64].rect.w)).abs() <= 0.5
+    assert ((sr_snaps[1u64].rect.x + sr_snaps[1u64].rect.w) - (412.0 - 16.0)).abs() <= 0.5
     assert sr_snaps[2u64].rect.w >= 100.0
 
     mp.tab = .Learn
@@ -636,4 +644,70 @@ test "smoothness: sheet drag-to-dismiss, spring-back, and predictive back previe
     s.sheet_drag_y = 32.0
     s.back_preview = 0.25
     assert check_frame(s, 412.0, 915.0, 48.0) == 0u64
+}
+
+test "placement: full-height Learn stage centers 3D cube with zero hint overlap" {
+    let mp = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    mp.tab = .Learn
+    mp.show_sandbox = false
+    mp.show_hints = true
+    mp.selected_lesson = 1u64
+    mp.demo_sol = .Some(mp.lessons[1u64].to_demo_solution())
+    let sc = step_scene(mp, 412.0, 915.0)
+    let stage_id = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("learn_stage")
+    let cube_id = stage_id.child("cube_center").child("learn_3d")
+    let hint_id = stage_id.child("ltip_ov").child("tip")
+    let snaps = ui.snapshot_rects(sc, [stage_id, cube_id, hint_id])
+    assert snaps.len() == 3u64
+    let st_r = snaps[0u64].rect
+    let cb_r = snaps[1u64].rect
+    let ht_r = snaps[2u64].rect
+    assert st_r.h >= 540.0
+    assert ((cb_r.y + cb_r.h * 0.5) - (st_r.y + st_r.h * 0.5)).abs() <= 1.5
+    assert ht_r.y >= cb_r.y + cb_r.h - 1.0
+}
+
+test "gemini nav drawer, settings overlay, reduce-motion override & external links" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+
+    // Gemini nav drawer mutual exclusion and quick actions
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    assert s.nav_drawer_open && !s.settings_open && s.can_handle_back()
+    update(mut s, .NavToStages, mut cmds)
+    assert !s.nav_drawer_open && s.tab == .Solve && s.stage_drawer_open
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    assert s.nav_drawer_open && !s.stage_drawer_open
+    update(mut s, .NavToLessons, mut cmds)
+    assert !s.nav_drawer_open && s.tab == .Learn && s.lesson_sheet_open && !s.show_sandbox
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    update(mut s, .NavToSandbox, mut cmds)
+    assert !s.nav_drawer_open && s.tab == .Learn && s.show_sandbox
+
+    // Settings toggle & BackPressed unwind
+    update(mut s, .ToggleSettings, mut cmds)
+    assert s.settings_open && !s.nav_drawer_open && s.can_handle_back()
+    update(mut s, .BackPressed, mut cmds)
+    assert !s.settings_open && s.tab == .Learn
+    update(mut s, .BackPressed, mut cmds)
+    assert s.tab == .Scan && !s.can_handle_back()
+
+    // User Reduce Motion toggle overrides system setting
+    update(mut s, .SetReduceMotion(false), mut cmds)
+    assert !s.reduce_motion
+    update(mut s, .ToggleReduceMotion, mut cmds)
+    assert s.reduce_motion
+    update(mut s, .SetReduceMotion(false), mut cmds)
+    assert s.reduce_motion
+    update(mut s, .ToggleReduceMotion, mut cmds)
+    assert !s.reduce_motion
+
+    // External links emit matching HostCmd.OpenLink
+    let _ = s.drain_host_cmds()
+    update(mut s, .OpenExternalLink(.GitHubRepo), mut cmds)
+    update(mut s, .OpenExternalLink(.DeveloperSite), mut cmds)
+    let hc = s.drain_host_cmds()
+    let saw_gh = for c in hc { if c is .OpenLink { link: .GitHubRepo } { break true } } else { false }
+    let saw_dev = for c in hc { if c is .OpenLink { link: .DeveloperSite } { break true } } else { false }
+    assert saw_gh && saw_dev
 }

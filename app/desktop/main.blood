@@ -192,6 +192,73 @@ priv fn open_camera_index(move prev_cam: camera.CameraStream, mut s: app.AppStat
     move opened
 }
 
+priv fn external_link_url(link: app.ExternalLink) -> str {
+    match link {
+        .GitHubRepo => "https://github.com/saatvik333/bloodcube"
+        .DeveloperSite => "https://saatvik.me"
+    }
+}
+
+priv fn reap_url_child(move prev: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    match move prev {
+        .Some(child) => {
+            let done = try {
+                child.try_wait()? is .Some(_)
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            if done {
+                child.abort()
+                .None
+            } else {
+                .Some(move child)
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn drop_url_child(move prev: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move prev {
+        .Some(child) => child.abort()
+        .None => {}
+    }
+}
+
+priv fn open_external_link(move prev: Option<std.sys.IoChild>, link: app.ExternalLink) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    drop_url_child(move prev)
+    let url = external_link_url(link)
+    let os_id = std.os.target_os()
+    let cmd = if os_id == 1u8 {
+        let c = std.sys.command("open")
+        std.sys.arg(mut c, url)
+        move c
+    } else if os_id == 2u8 {
+        let c = std.sys.command("cmd")
+        std.sys.arg(mut c, "/c")
+        std.sys.arg(mut c, "start")
+        std.sys.arg(mut c, "")
+        std.sys.arg(mut c, url)
+        move c
+    } else {
+        let c = std.sys.command("xdg-open")
+        std.sys.arg(mut c, url)
+        move c
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
 /// Run zero-alloc native-resolution perspective AR cube face detection on the live camera frame.
 priv fn update_live_detection(mut det: vision.CubeDetector, mut st: app.AppState, rgba: [u8], w: u64, h: u64) {
     let (refs, cal) = st.pool.live_anchors()
@@ -277,10 +344,23 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
     if view_name == "solve" {
         st.tab = .Solve
         st.step_idx = 3u64
+    } else if view_name == "solve-hint" {
+        st.tab = .Solve
+        st.step_idx = 3u64
+        st.show_hints = true
+        st.yaw = bloodcube.render.HOME_YAW + 0.35
+        st.orbit.snap_to(st.yaw, st.pitch)
     } else if view_name == "drawer" {
         st.tab = .Solve
         st.step_idx = 3u64
         st.stage_drawer_open = true
+    } else if view_name == "settings" {
+        st.tab = .Solve
+        st.step_idx = 3u64
+        st.settings_open = true
+    } else if view_name == "nav" {
+        st.tab = .Learn
+        st.nav_drawer_open = true
     } else if view_name == "fix" {
         st.tab = .Scan
         st.scan_phase = .ReviewFix
@@ -289,9 +369,22 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
         st.tab = .Learn
         st.selected_lesson = 1u64
         st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+    } else if view_name == "learn-hint" {
+        st.tab = .Learn
+        st.selected_lesson = 1u64
+        st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+        st.demo_step = 1u64
+        st.show_hints = true
+        st.yaw = bloodcube.render.HOME_YAW + 0.35
+        st.orbit.snap_to(st.yaw, st.pitch)
     } else if view_name == "sandbox" {
         st.tab = .Learn
         st.show_sandbox = true
+    } else if view_name == "sandbox-orbited" {
+        st.tab = .Learn
+        st.show_sandbox = true
+        st.yaw = bloodcube.render.HOME_YAW + 0.45
+        st.orbit.snap_to(st.yaw, st.pitch)
     } else if view_name == "lessons" {
         st.tab = .Learn
         st.selected_lesson = 1u64
@@ -359,9 +452,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
         let cam = camera.CameraStream.empty()
         let detector = vision.CubeDetector {}
         let voice = audio.VoicePlayer.init()
+        let url_child: Option<std.sys.IoChild> = .None
         app.update(mut st, .SetVoiceAvailable(voice.available()), mut init_cmds)
         defer cam.destroy()
         defer voice.destroy()
+        defer drop_url_child(move url_child)
 
         if st.cameras.len() > 0u64 {
             cam = open_camera_index(move cam, mut st, 0u64)
@@ -408,6 +503,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
                     .SetTheme { dark: _ } => {
                         runner.invalidate(.Main)
                     }
+                    .OpenLink { link } => {
+                        url_child = open_external_link(move url_child, link)
+                    }
                     .SetTorch { .. }
                     | .Haptic { .. }
                     | .RequestCameraPermission
@@ -416,6 +514,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
                     | .ExitApp => {}
                 }
             }
+            url_child = reap_url_child(move url_child)
 
             let busy_now = voice.poll_playing()
             if busy_now != st.voice_busy {
