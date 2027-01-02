@@ -3,6 +3,20 @@
 All notable changes to BloodCube are documented in this file.
 Format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/).
 
+## [0.2.0] - 2027-01-02
+
+### Added
+- Migrated workspace to Blood `0.0.30` with strict least-privilege capability isolation (`caps: []` across all `pkg/*` and `app/android`).
+- Native `arm64-v8a` Android Vulkan APK (`me.saatvik.bloodcube`, API 28-36, 16 KiB `PT_LOAD` aligned, Gradle-free build) sharing `pkg/app`, `pkg/cube`, `pkg/vision`, `pkg/learn`, and `pkg/render` with desktop, plus Camera2 `YUV_420_888`, offline WAV voice, edge-to-edge safe areas, and adaptive 120 Hz refresh.
+- Slide-in navigation drawer, live swipe gestures (open/close drawer, sheet pull, horizontal move cues, ReviewFix swipe-back), predictive back support, and a Settings sheet with GitHub and developer links.
+- `HapticEvent.Release` bi-directional threshold detents, `VibrationEffect.Composition` primitive support (with calibrated prebaked ROM fallback), and priority-tiered anti-collision coalescing.
+
+### Changed
+- Rebuilt the AR cube scanner for merged stickerless blocks, UV glare filtering, auto-exposure drift immunity, confidence-weighted EM prototype refinement, and background clutter rejection (`3.55 ms` median detection on 640x480 frames).
+- Upgraded 3D cube motion with 120 Hz orbit inertia, interruptible queued slice turns, smooth velocity-preserving drawer close glides, and zero-jitter idle wakeup.
+- Fixed haptic collisions: eliminated auto-play double-buzzes and 6th-face scan cancellation, quantized speed slider haptics to 5% detents with `100%`/endpoint notches, and added Sandbox solve celebration.
+- Redesigned phone layouts with contextual top bar, flat voice toggle, taller viewfinder, and symmetric 48 dp docks.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

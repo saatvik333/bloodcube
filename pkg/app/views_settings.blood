@@ -453,7 +453,7 @@ pub fn draw_settings_body(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Pale
                     let ts = st_text(mut v, p.text, 14.0, ui.FACE_SEMIBOLD)
                     v.text("nm", "BloodCube", ts)
                     let vs = st_mono(mut v, p.subtle, 12.0)
-                    v.text("ver", "v0.1.0", vs)
+                    v.text("ver", "v0.2.0", vs)
                 }
                 let ds = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
                 v.text_box("desc", "Native Rubik's cube scanner, solver & 3D coach", .Fill, .Hug, ds)

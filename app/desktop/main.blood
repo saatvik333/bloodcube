@@ -2,7 +2,7 @@ namespace bloodcube
 
 // BloodCube desktop entry point.
 
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.2.0"
 
 const THEME_PROBE_TIMEOUT_NS: u64 = 200_000_000u64
 

@@ -22,7 +22,7 @@ ANDROID_JAR="${ANDROID_PLATFORM_JAR:-$ANDROID_HOME/platforms/android-36/android.
 FONT_DIR="${BLOODCUBE_FONT_DIR:-/usr/share/fonts/TTF}"
 KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
-VERSION_CODE="${ANDROID_VERSION_CODE:-1}"
+VERSION_CODE="${ANDROID_VERSION_CODE:-2}"
 
 VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' app/android/package.blood | head -n 1)"
 if [ -z "$VERSION" ]; then

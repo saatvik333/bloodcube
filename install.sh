@@ -2,7 +2,7 @@
 # BloodCube installer (Linux x86_64)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --version v0.2.0
 #   curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --uninstall
 
 set -eu
@@ -17,7 +17,7 @@ main() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --version)
-                [ "$#" -ge 2 ] || die "--version requires a tag (e.g. v0.1.0)"
+                [ "$#" -ge 2 ] || die "--version requires a tag (e.g. v0.2.0)"
                 VERSION="$2"
                 shift 2
                 ;;
@@ -83,7 +83,7 @@ EOF
         VERSION="${LATEST_URL##*/}"
         case "$VERSION" in
             v*) ;;
-            *) die "failed to resolve latest release tag from GitHub (pass --version v0.1.0)" ;;
+            *) die "failed to resolve latest release tag from GitHub (pass --version v0.2.0)" ;;
         esac
     fi
 

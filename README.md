@@ -5,7 +5,7 @@
 Native Rubik's cube camera scanner, three-method solver, and 3D voice coach written in [Blood](https://blood-lang.org).
 
 <p>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-0.1.0-1F1F1F?style=flat-square" alt="Version 0.1.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-0.2.0-1F1F1F?style=flat-square" alt="Version 0.2.0" /></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/Blood-0.0.30-DC1F3A?style=flat-square" alt="Built with Blood 0.0.30" /></a>
   <a href="#platform-support"><img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Android%20arm64-15803D?style=flat-square" alt="Linux and Android arm64" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-525252?style=flat-square" alt="MIT License" /></a>
@@ -32,18 +32,31 @@ curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.s
 Pin a specific release or remove the installation:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --version v0.2.0
 curl -fsSL https://raw.githubusercontent.com/saatvik333/bloodcube/main/install.sh | sh -s -- --uninstall
 ```
 
 Manual verification:
 
 ```sh
-curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.1.0/bloodcube-0.1.0-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.1.0/SHA256SUMS
+curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.2.0/bloodcube-0.2.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.2.0/SHA256SUMS
 sha256sum -c SHA256SUMS
-gh attestation verify bloodcube-0.1.0-linux-x86_64.tar.gz --repo saatvik333/bloodcube
+gh attestation verify bloodcube-0.2.0-linux-x86_64.tar.gz --repo saatvik333/bloodcube
 ```
+
+### Android (`arm64-v8a` APK, Vulkan)
+
+Download the 16 KiB page-aligned APK directly from [GitHub Releases](https://github.com/saatvik333/bloodcube/releases/tag/v0.2.0) (API 28–36, requires Vulkan 1.1):
+
+```sh
+curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.2.0/bloodcube-0.2.0-arm64-v8a.apk
+curl -fsSLO https://github.com/saatvik333/bloodcube/releases/download/v0.2.0/bloodcube-0.2.0-arm64-v8a.apk.sha256
+sha256sum -c bloodcube-0.2.0-arm64-v8a.apk.sha256
+adb install -r bloodcube-0.2.0-arm64-v8a.apk
+```
+
+Or copy `bloodcube-0.2.0-arm64-v8a.apk` onto your phone and install it directly.
 
 ### Arch Linux (AUR)
 
@@ -80,7 +93,7 @@ Requires `ANDROID_HOME` (SDK platform `android-36`, build-tools `36.0.0`, NDK `2
 
 ```sh
 ./scripts/build-android.sh
-adb install -r dist/bloodcube-0.1.0-arm64-v8a.apk
+adb install -r dist/bloodcube-0.2.0-arm64-v8a.apk
 ```
 
 ## Capabilities
@@ -144,12 +157,12 @@ Measured on Linux x86_64 (Intel Core Ultra 7 155H) with `blood 0.0.30` (`--sampl
 
 | Workload | Measured (`0.0.30`) | Command |
 | --- | --- | --- |
-| Full `640x480` AR detection (8-DOF homography, PCA, glare trim) | 2.65 ms median (2.76 ms p95, 5.1 MiB RSS, 0 steady-state allocs) | `blood bench --samples 7 pkg/vision/` |
-| 6-face shuffled/rotated reconstruction (CIEDE2000 + Bradford WB + SPFA) | 0.133 ms median (0.160 ms p95, 2.5 MiB RSS) | `blood bench --samples 7 pkg/vision/` |
+| Full `640x480` AR detection (8-DOF homography, PCA, glare trim, clutter rejection) | 3.55 ms median (3.56 ms p95, 0 steady-state allocs) | `blood bench --samples 7 pkg/vision/` |
+| 6-face shuffled/rotated reconstruction (CIEDE2000 + Bradford WB + SPFA) | 0.183 ms median | `blood bench --samples 7 pkg/vision/` |
 | 3D beveled cubie mesh build (resting / animated slice, 480x480) | 0.257 ms / 0.260 ms median (2.8 MiB RSS, 0 steady-state allocs) | `blood bench --samples 7 pkg/render/` |
-| Verification suite (cube, vision, learn, render, 160-frame `ui.inspect`, host) | 68 / 68 passed, 0 lint warnings, 0 dead definitions | `blood check --all-errors && blood lint && blood lint --dead && blood test --release` |
+| Verification suite (cube, vision, learn, render, `ui.inspect`, gestures, haptics) | 87 / 87 passed, 0 dead definitions | `blood check --all-errors && blood lint && blood lint --dead && blood test --release` |
 | Native executable (`bloodcube`, Linux x86_64, `BLOOD_CPU=generic`) | 2.7 MiB | `BLOOD_CPU=generic blood build bloodcube.main --release -o bloodcube` |
-| Native Android APK (`dist/bloodcube-0.1.0-arm64-v8a.apk`, 16 KiB aligned) | 9.0 MiB (includes 5 TTF fonts + 19 uncompressed WAV clips) | `./scripts/build-android.sh` |
+| Native Android APK (`dist/bloodcube-0.2.0-arm64-v8a.apk`, 16 KiB aligned) | 9.0 MiB (includes 5 TTF fonts + 19 uncompressed WAV clips) | `./scripts/build-android.sh` |
 
 ## Keyboard shortcuts
 
