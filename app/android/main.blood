@@ -148,7 +148,9 @@ priv fn register_bundled_fonts(handle: u64) needs { ui.WindowHost } {
 
 priv fn clamp_dt_s(prev_ns: u64, now_ns: u64) -> f32 {
     if prev_ns == 0u64 || now_ns <= prev_ns { return 0.0 }
-    let dt = ((now_ns - prev_ns).to_f64() / 1_000_000_000.0).to_f32()
+    let elapsed_ns = now_ns - prev_ns
+    if elapsed_ns > 100_000_000u64 { return 0.008333 }
+    let dt = (elapsed_ns.to_f64() / 1_000_000_000.0).to_f32()
     if !std.f32.is_finite(dt) || dt < 0.0 {
         0.0
     } else if dt > 0.05 {

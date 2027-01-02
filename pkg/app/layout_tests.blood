@@ -965,3 +965,105 @@ test "haptics: magnetic step settle, auto-demo silence, orbit pitch boundary, an
     assert s.haptics_enabled
     assert count_haptic(s.drain_host_cmds(), .Commit) == 1u64
 }
+
+test "sidebar close gestures: live scrim abort, zero-discontinuity glide, single tap, predictive back" {
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    s.tab = .Solve
+    s.nav_drawer_open = true
+    let sc = ui.Scene.open<Msg>(2048u64, 412.0, 915.0)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+
+    // 1. Short drag left (< 84pt) on scrim_tap MUST abort & spring back (not hijack via on_click!)
+    let scrim_id = ui.key("app_root").child("nav_drawer").child("scrim_tap")
+    let panel_id = ui.key("app_root").child("nav_drawer").child("anchor").child("slide_box").child("panel")
+    let thm_id = panel_id.child("nav_swipe_wrap").child("nav_body").child("nav_foot").child("nf_thm")
+    let snaps = ui.snapshot_rects(sc, [scrim_id, panel_id, thm_id])
+    assert snaps.len() == 3u64
+    let pr = snaps[1u64].rect
+    let tr = snaps[2u64].rect
+
+    // 1. Slow drag left (< 84pt) on scrim_tap MUST abort & spring back cleanly
+    let cmds = ui.Cmds.new<Msg>()
+    sc.input_with(mut s, ui.Input.Down { x: 380.0, y: 400.0 }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: 360.0, y: 400.0 }, test_draw_main, test_on_main)
+    update(mut s, .Tick(0.08), mut cmds)
+    sc.input_with(mut s, ui.Input.Move { x: 340.0, y: 400.0 }, test_draw_main, test_on_main)
+    update(mut s, .Tick(0.08), mut cmds)
+    assert s.drawer_swipe_locked && (s.sheet_drag_y - 34.0).abs() < 0.5
+    sc.input_with(mut s, ui.Input.Up { x: 340.0, y: 400.0 }, test_draw_main, test_on_main)
+    assert s.nav_drawer_open
+    assert s.sheet_spring_active
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.nav_drawer_open && !s.sheet_spring_active && s.sheet_drag_y == 0.0
+
+    // 1b. Fast flick left (< 84pt) on scrim_tap MUST dismiss via velocity into smooth peek_spring glide
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+    sc.input_with(mut s, ui.Input.Down { x: 380.0, y: 400.0 }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: 368.0, y: 400.0 }, test_draw_main, test_on_main)
+    update(mut s, .Tick(0.016), mut cmds)
+    sc.input_with(mut s, ui.Input.Move { x: 330.0, y: 400.0 }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Up { x: 330.0, y: 400.0 }, test_draw_main, test_on_main)
+    assert !s.nav_drawer_open && s.peek_kind == .NavDrawer && s.peek_spring_active
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.peek_kind == .Idle && !s.peek_spring_active && s.peek_px == 0.0
+    update(mut s, .ToggleNavDrawer, mut cmds)
+
+    // 2. Drag left across nav_drawer (>= 84pt) -> seamless handoff into peek_spring glide with 0px jump!
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+    let sx = pr.x + pr.w * 0.65
+    let sy = pr.y + pr.h * 0.5
+    sc.input_with(mut s, ui.Input.Down { x: sx, y: sy }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: sx - 50.0, y: sy }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: sx - 116.0, y: sy }, test_draw_main, test_on_main)
+    let drag_at_lift = s.sheet_drag_y
+    assert (drag_at_lift - 110.0).abs() < 0.5
+    sc.input_with(mut s, ui.Input.Up { x: sx - 116.0, y: sy }, test_draw_main, test_on_main)
+    assert !s.nav_drawer_open
+    assert s.peek_kind == .NavDrawer && s.peek_spring_active
+    assert (s.peek_px - (296.0 - drag_at_lift)).abs() < 0.5
+    let prev_px = s.peek_px
+    for _ in 0..6u64 {
+        update(mut s, .Tick(0.016), mut cmds)
+        assert s.peek_px <= prev_px + 0.01
+        prev_px = s.peek_px
+    }
+    for _ in 0..40u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.peek_kind == .Idle && !s.peek_spring_active && s.peek_px == 0.0
+
+    // 3. Small tap (< 8pt) on nf_thm inside open nav_drawer cycles theme EXACTLY ONCE (not twice!)
+    update(mut s, .ToggleNavDrawer, mut cmds)
+    sc.invalidate()
+    let _ = sc.step_with(s, mut sh, txt, test_draw_main)
+    let mode_before = s.theme_mode
+    let tx = tr.x + tr.w * 0.5
+    let ty = tr.y + tr.h * 0.5
+    sc.input_with(mut s, ui.Input.Down { x: tx, y: ty }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Move { x: tx - 2.0, y: ty }, test_draw_main, test_on_main)
+    sc.input_with(mut s, ui.Input.Up { x: tx - 2.0, y: ty }, test_draw_main, test_on_main)
+    let expected_next: ThemeMode = match mode_before {
+        .System => .Dark
+        .Dark => .Light
+        .Light => .System
+    }
+    assert s.theme_mode == expected_next
+
+    // 4. Predictive back commit glides smoothly; cancel springs back to 0.0
+    update(mut s, .BackPreviewStart, mut cmds)
+    update(mut s, .BackPreviewProgress(0.6), mut cmds)
+    update(mut s, .BackPreviewCancel, mut cmds)
+    assert s.nav_drawer_open && !s.back_preview_active && s.back_preview == 0.0
+    assert s.sheet_spring_active && s.sheet_drag_y > 1.0
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.sheet_spring_active && s.sheet_drag_y == 0.0
+
+    update(mut s, .BackPreviewStart, mut cmds)
+    update(mut s, .BackPreviewProgress(0.6), mut cmds)
+    update(mut s, .BackPressed, mut cmds)
+    assert !s.nav_drawer_open && s.peek_kind == .NavDrawer && s.peek_spring_active
+    for _ in 0..50u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.peek_kind == .Idle && !s.peek_spring_active && s.peek_px == 0.0
+}

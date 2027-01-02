@@ -346,6 +346,8 @@ pub struct AppState {
     pub sheet_threshold_hit: bool = false
     pub drawer_tap_action: DrawerTapAction = .NoOp
     pub drawer_drag_max_sq: f32 = 0.0
+    pub drawer_swipe_locked: bool = false
+    pub drawer_swipe_origin: f32 = 0.0
     pub sheet_spring: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
     pub sheet_spring_active: bool = false
     pub back_preview: f32 = 0.0
@@ -738,6 +740,8 @@ priv fn reset_sheet_motion(mut s: AppState) {
     s.sheet_threshold_hit = false
     s.drawer_tap_action = .NoOp
     s.drawer_drag_max_sq = 0.0
+    s.drawer_swipe_locked = false
+    s.drawer_swipe_origin = 0.0
     s.sheet_spring = motion.rest(0.0)
     s.sheet_spring_active = false
     s.back_preview = 0.0
@@ -955,12 +959,44 @@ priv fn apply_sheet_drag_move(mut s: AppState, dy: f32) {
     s.sheet_threshold_hit = update_threshold_haptic(mut s, s.sheet_drag_y, 84.0, 68.0, s.sheet_threshold_hit)
 }
 
+priv fn start_gesture_close_glide(
+    mut s: AppState,
+    kind: PeekKind,
+    target_sz: f32,
+    dismissed_px: f32,
+    dismiss_vel: f32,
+) {
+    if s.reduce_motion || kind == .Idle { return }
+    let rem = target_sz - dismissed_px
+    if rem <= 1.0 { return }
+    let raw_v = if dismiss_vel > 320.0 { -dismiss_vel } else { -480.0 }
+    let init_v = if raw_v < -2800.0 { -2800.0 } else { raw_v }
+    s.peek_kind = kind
+    s.peek_px = rem
+    s.peek_vel = init_v
+    s.peek_spring = motion.Value { x: rem, v: init_v, to: 0.0 }
+    s.peek_spring_active = true
+}
+
 priv fn apply_sheet_drag_end(mut s: AppState) {
     s.sheet_dragging = false
     if s.sheet_drag_y > 84.0 || (s.sheet_drag_y > 28.0 && s.sheet_drag_vel > 420.0) {
+        let kind: PeekKind = if s.nav_drawer_open {
+            .NavDrawer
+        } else if s.stage_drawer_open {
+            .StagesSheet
+        } else if s.lesson_sheet_open {
+            .LessonsSheet
+        } else {
+            .Idle
+        }
+        let target_sz = if kind == .NavDrawer { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
+        let drag_now = s.sheet_drag_y
+        let vel_now = s.sheet_drag_vel
         close_all_overlays(mut s)
+        start_gesture_close_glide(mut s, kind, target_sz, drag_now, vel_now)
         emit_haptic(mut s, .Commit)
-    } else if s.reduce_motion {
+    } else if s.reduce_motion || (s.sheet_drag_y.abs() <= 0.5 && s.sheet_drag_vel.abs() <= 10.0) {
         s.sheet_drag_y = 0.0
         s.sheet_drag_vel = 0.0
         s.sheet_threshold_hit = false
@@ -1214,9 +1250,9 @@ priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
         if s.reduce_motion {
             reset_peek_motion(mut s)
         } else {
-            let sp = motion.Spring { duration: 0.22, bounce: 0.0 }
+            let sp = motion.Spring { duration: 0.20, bounce: 0.0 }
             let moving = motion.advance(mut s.peek_spring, sp, dt_s, 0.5)
-            s.peek_px = s.peek_spring.x
+            s.peek_px = if s.peek_spring.x > 0.0 { s.peek_spring.x } else { 0.0 }
             if !moving || s.peek_spring.x <= 0.5 {
                 reset_peek_motion(mut s)
             }
@@ -1431,7 +1467,23 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .SetVoiceBusy(busy) => s.voice_busy = busy
         .BackPressed => {
             if s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open {
+                let bp = s.back_preview
+                let bp_on = s.back_preview_active && bp > 0.01
+                let kind: PeekKind = if s.nav_drawer_open {
+                    .NavDrawer
+                } else if s.stage_drawer_open {
+                    .StagesSheet
+                } else if s.lesson_sheet_open {
+                    .LessonsSheet
+                } else {
+                    .Idle
+                }
+                let target_sz = if kind == .NavDrawer { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
+                let pull = bp * target_sz * 0.42
                 close_all_overlays(mut s)
+                if bp_on {
+                    start_gesture_close_glide(mut s, kind, target_sz, pull, 640.0)
+                }
             } else if s.tab == .Scan && s.scan_phase == .ReviewFix {
                 s.scan_phase = .Capturing
             } else if s.tab != .Scan {
@@ -1737,6 +1789,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sheet_threshold_hit = false
             s.drawer_tap_action = .NoOp
             s.drawer_drag_max_sq = 0.0
+            s.drawer_swipe_locked = false
+            s.drawer_swipe_origin = 0.0
         }
         .SheetDragMove(dy) => apply_sheet_drag_move(mut s, dy)
         .SheetDragEnd => apply_sheet_drag_end(mut s)
@@ -1744,6 +1798,8 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sheet_dragging = false
             s.drawer_tap_action = .NoOp
             s.drawer_drag_max_sq = 0.0
+            s.drawer_swipe_locked = false
+            s.drawer_swipe_origin = 0.0
             if s.reduce_motion {
                 s.sheet_drag_y = 0.0
                 s.sheet_drag_vel = 0.0
@@ -1762,26 +1818,59 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sheet_threshold_hit = false
             s.drawer_tap_action = act
             s.drawer_drag_max_sq = 0.0
+            s.drawer_swipe_locked = false
+            s.drawer_swipe_origin = 0.0
         }
         .DrawerSwipeMove(dismiss_delta, dx, dy) => {
             let d2 = dx * dx + dy * dy
             if d2 > s.drawer_drag_max_sq { s.drawer_drag_max_sq = d2 }
-            if s.drawer_drag_max_sq >= 36.0 {
-                apply_sheet_drag_move(mut s, dismiss_delta)
+            let just_locked = false
+            if !s.drawer_swipe_locked {
+                let cross = if (dismiss_delta.abs() - dx.abs()).abs() < 0.01 { dy.abs() } else { dx.abs() }
+                if dismiss_delta.abs() >= 6.0 && dismiss_delta.abs() >= cross * 0.85 {
+                    s.drawer_swipe_locked = true
+                    just_locked = true
+                    s.drawer_swipe_origin = if dismiss_delta > 6.0 {
+                        6.0
+                    } else if dismiss_delta < -6.0 {
+                        -6.0
+                    } else {
+                        dismiss_delta
+                    }
+                }
+            }
+            if just_locked {
+                let rel = dismiss_delta - s.drawer_swipe_origin
+                let next_y: f32 = if rel < 0.0 {
+                    let rb = rel * 0.14
+                    if rb < -24.0 { -24.0 } else { rb }
+                } else {
+                    rel
+                }
+                s.sheet_drag_y = next_y
+                s.sheet_drag_vel = 0.0
+                s.sheet_drag_elapsed_s = 0.0
+                s.sheet_threshold_hit = update_threshold_haptic(mut s, s.sheet_drag_y, 84.0, 68.0, s.sheet_threshold_hit)
+            } else if s.drawer_swipe_locked {
+                apply_sheet_drag_move(mut s, dismiss_delta - s.drawer_swipe_origin)
             }
         }
         .DrawerSwipeEnd => {
-            if s.drawer_drag_max_sq < 64.0 {
+            if !s.drawer_swipe_locked && s.drawer_drag_max_sq < 64.0 {
                 let act = s.drawer_tap_action
                 s.sheet_dragging = false
                 s.drawer_tap_action = .NoOp
                 s.drawer_drag_max_sq = 0.0
+                s.drawer_swipe_locked = false
+                s.drawer_swipe_origin = 0.0
                 s.sheet_drag_y = 0.0
                 s.sheet_drag_vel = 0.0
                 run_drawer_tap_action(mut s, act)
             } else {
                 s.drawer_tap_action = .NoOp
                 s.drawer_drag_max_sq = 0.0
+                s.drawer_swipe_locked = false
+                s.drawer_swipe_origin = 0.0
                 apply_sheet_drag_end(mut s)
             }
         }
@@ -1972,8 +2061,15 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             }
         }
         .BackPreviewCancel => {
+            let target_sz = if s.nav_drawer_open { s.stage_swipe_nav_w } else { s.stage_swipe_sheet_h }
+            let pull = s.back_preview * target_sz * 0.42
             s.back_preview_active = false
             s.back_preview = 0.0
+            if !s.reduce_motion && pull > 1.0 && (s.nav_drawer_open || s.settings_open || s.stage_drawer_open || s.lesson_sheet_open) {
+                s.sheet_drag_y = pull
+                s.sheet_spring = motion.Value { x: pull, v: 0.0, to: 0.0 }
+                s.sheet_spring_active = true
+            }
         }
 
         .SelectTier(tier) => {

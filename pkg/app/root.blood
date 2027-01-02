@@ -188,17 +188,19 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
         // Modal Overlays (Gemini Nav Drawer, Settings Sheet, Stages & Lessons Sheets + Live Swipe Peeks)
         let nav_w: f32 = modal_nav_width(vp_w)
         let sheet_sz: f32 = modal_sheet_size(lc, vp_w, vp_h)
+        let sheet_active = s.sheet_dragging || s.sheet_spring_active || s.back_preview_active
         let sheet_m = SheetMotion {
             drag_y: s.sheet_drag_y
             back_preview: s.back_preview
             interactive_peek: false
             suppress_enter: s.sheet_from_peek
+            active_motion: sheet_active
         }
         if s.nav_drawer_open || (!s.settings_open && !s.stage_drawer_open && !s.lesson_sheet_open && s.peek_kind == .NavDrawer) {
             let nav_m = if s.nav_drawer_open {
                 sheet_m
             } else {
-                SheetMotion { drag_y: nav_w - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true }
+                SheetMotion { drag_y: nav_w - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true, active_motion: true }
             }
             draw_modal_sheet(mut v, "nav_drawer", "BloodCube", s.icons, .Left, nav_w, s.edges, touch, nav_m, p) { mut v =>
                 draw_nav_drawer_body(mut v, s, touch, p)
@@ -221,7 +223,7 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
                 let st_m = if s.stage_drawer_open {
                     sheet_m
                 } else {
-                    SheetMotion { drag_y: sheet_sz - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true }
+                    SheetMotion { drag_y: sheet_sz - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true, active_motion: true }
                 }
                 draw_modal_sheet(mut v, "stages_sheet", "Stages", s.icons, anchor, sheet_sz, s.edges, touch, st_m, p) { mut v =>
                     draw_stages_list(mut v, s, touch, p)
@@ -230,7 +232,7 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
                 let ls_m = if s.lesson_sheet_open {
                     sheet_m
                 } else {
-                    SheetMotion { drag_y: sheet_sz - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true }
+                    SheetMotion { drag_y: sheet_sz - s.peek_px, back_preview: 0.0, interactive_peek: true, suppress_enter: true, active_motion: true }
                 }
                 draw_modal_sheet(mut v, "lessons_sheet", "Lessons", s.icons, anchor, sheet_sz, s.edges, touch, ls_m, p) { mut v =>
                     draw_learn_list_body(mut v, s, touch, p)

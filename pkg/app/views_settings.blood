@@ -57,6 +57,7 @@ priv fn draw_nav_dest_row(
     badge: str,
     active: bool,
     tap_action: DrawerTapAction,
+    row_tr: ui.Transition,
     p: Palette,
     move msg: Msg,
 ) {
@@ -86,7 +87,7 @@ priv fn draw_nav_dest_row(
                 pressed_bg: .Some(p.pressed)
                 inherit_hover: true
                 radius: 12.0
-                transition: tr_swift()
+                transition: row_tr
             })
             v.rect("pill", ui.Box { w: .Fill, h: .Fill, style: pill_st })
             v.shared("nav_drawer_pill")
@@ -113,6 +114,7 @@ priv fn draw_nav_shortcut_row(
     icon: u64,
     label: str,
     tap_action: DrawerTapAction,
+    row_tr: ui.Transition,
     p: Palette,
     move msg: Msg,
 ) {
@@ -122,7 +124,7 @@ priv fn draw_nav_shortcut_row(
         pressed_bg: .Some(p.pressed)
         radius: 12.0
         pad: ui.Insets.xy(14.0, 0.0)
-        transition: tr_swift()
+        transition: row_tr
     })
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 12.0, style: st }) { mut v =>
         v.on_click(move msg)
@@ -147,6 +149,8 @@ pub fn draw_nav_drawer_body(mut v: ui.View<Msg>, s: AppState, _touch: bool, p: P
     let scan_badge = if s.pool.count > 0u64 { "${s.pool.count}/6" } else { "" }
     let solve_badge = if s.active_solution() is .Some(sol) { "${sol.move_count()}" } else { "" }
     let has_sol = s.active_solution() is .Some(_)
+    let snap_motion = s.sheet_dragging || s.sheet_spring_active || s.back_preview_active || s.peek_kind == .NavDrawer
+    let row_tr = if snap_motion { ui.Transition.Snap } else { tr_swift() }
 
     v.stack("nav_swipe_wrap", ui.Box.fill()) { mut v =>
         let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
@@ -163,19 +167,19 @@ pub fn draw_nav_drawer_body(mut v: ui.View<Msg>, s: AppState, _touch: bool, p: P
 
         v.col("nav_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             v.col("nav_dest", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
-                draw_nav_dest_row(mut v, "nd_scan", s.icons, IC_CAMERA, "Scan", scan_badge, s.tab == .Scan, .SetTab(.Scan), p, .SetTab(.Scan))
-                draw_nav_dest_row(mut v, "nd_solve", s.icons, IC_BOX, "Solve", solve_badge, s.tab == .Solve, .SetTab(.Solve), p, .SetTab(.Solve))
-                draw_nav_dest_row(mut v, "nd_learn", s.icons, IC_LEARN, "Learn", "${s.lessons.len()}", s.tab == .Learn, .SetTab(.Learn), p, .SetTab(.Learn))
+                draw_nav_dest_row(mut v, "nd_scan", s.icons, IC_CAMERA, "Scan", scan_badge, s.tab == .Scan, .SetTab(.Scan), row_tr, p, .SetTab(.Scan))
+                draw_nav_dest_row(mut v, "nd_solve", s.icons, IC_BOX, "Solve", solve_badge, s.tab == .Solve, .SetTab(.Solve), row_tr, p, .SetTab(.Solve))
+                draw_nav_dest_row(mut v, "nd_learn", s.icons, IC_LEARN, "Learn", "${s.lessons.len()}", s.tab == .Learn, .SetTab(.Learn), row_tr, p, .SetTab(.Learn))
             }
             h_divider(mut v, "nd_div1", p)
             v.col("nav_quick", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
                 section_label(mut v, "nq_h", "Quick Access", p)
                 if has_sol {
-                    draw_nav_shortcut_row(mut v, "nq_stg", s.icons, IC_LAYERS, "Stages", .NavToStages, p, .NavToStages)
+                    draw_nav_shortcut_row(mut v, "nq_stg", s.icons, IC_LAYERS, "Stages", .NavToStages, row_tr, p, .NavToStages)
                 }
-                draw_nav_shortcut_row(mut v, "nq_les", s.icons, IC_LIST, "Lessons", .NavToLessons, p, .NavToLessons)
-                draw_nav_shortcut_row(mut v, "nq_sb", s.icons, IC_BOX, "Sandbox", .NavToSandbox, p, .NavToSandbox)
-                draw_nav_shortcut_row(mut v, "nq_scr", s.icons, IC_SHUFFLE, "Sample Scramble", .LoadSampleScramble, p, .LoadSampleScramble)
+                draw_nav_shortcut_row(mut v, "nq_les", s.icons, IC_LIST, "Lessons", .NavToLessons, row_tr, p, .NavToLessons)
+                draw_nav_shortcut_row(mut v, "nq_sb", s.icons, IC_BOX, "Sandbox", .NavToSandbox, row_tr, p, .NavToSandbox)
+                draw_nav_shortcut_row(mut v, "nq_scr", s.icons, IC_SHUFFLE, "Sample Scramble", .LoadSampleScramble, row_tr, p, .LoadSampleScramble)
             }
             v.spacer("nav_sp", .Fixed { pt: 0.0 }, .Fill)
             h_divider(mut v, "nd_div2", p)
@@ -186,7 +190,7 @@ pub fn draw_nav_drawer_body(mut v: ui.View<Msg>, s: AppState, _touch: bool, p: P
                     pressed_bg: .Some(p.pressed)
                     radius: 10.0
                     pad: ui.Insets.xy(14.0, 0.0)
-                    transition: tr_swift()
+                    transition: row_tr
                 })
                 v.row("nf_set", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 10.0, style: set_st }) { mut v =>
                     v.on_click(.ToggleSettings)
@@ -209,7 +213,7 @@ pub fn draw_nav_drawer_body(mut v: ui.View<Msg>, s: AppState, _touch: bool, p: P
                     hover_bg: .Some(p.pressed)
                     pressed_bg: .Some(p.pressed)
                     radius: 10.0
-                    transition: tr_swift()
+                    transition: row_tr
                 })
                 v.row("nf_thm", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: thm_st }) { mut v =>
                     v.on_click(.CycleTheme)

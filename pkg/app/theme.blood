@@ -14,6 +14,7 @@ pub struct SheetMotion {
     pub back_preview: f32 = 0.0
     pub interactive_peek: bool = false
     pub suppress_enter: bool = false
+    pub active_motion: bool = false
 }
 
 pub fn modal_nav_width(vp_w: f32) -> f32 {
@@ -664,13 +665,15 @@ pub fn draw_modal_sheet(
     let scrim_scale = if sheet_size > 1.0 { ui.clamp01(1.0 - eff_pull / (sheet_size * 0.92)) } else { 1.0 }
     let scrim_base_a: f32 = if p.dark { 0.62 } else { 0.36 }
     let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, scrim_base_a * scrim_scale)
+    let tr = if motion_st.active_motion { ui.Transition.Snap } else { tr_glide() }
     let scrim_st = v.style(ui.Style {
         overlay: true
         blocks_input: !motion_st.interactive_peek
         bg: .Some(scrim_col)
-        fade_enter: !motion_st.suppress_enter
-        fade_exit: !motion_st.interactive_peek
-        transition: tr_glide()
+        fade_enter: !motion_st.suppress_enter && !motion_st.active_motion
+        fade_exit: !motion_st.interactive_peek && !motion_st.active_motion
+        snap_children: motion_st.active_motion
+        transition: tr
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         let bg_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
@@ -706,6 +709,8 @@ pub fn draw_modal_sheet(
             bg: .None
             radius: 0.0
             clip_children: true
+            snap_children: motion_st.active_motion
+            transition: if motion_st.active_motion { ui.Transition.Snap } else { .Inherit }
         })
         let panel_st = v.style(ui.Style {
             overlay: true
@@ -715,10 +720,11 @@ pub fn draw_modal_sheet(
             border_w: 1.0
             radii: .Some(radii)
             clip_children: true
-            fade_enter: !motion_st.suppress_enter
-            fade_exit: !motion_st.interactive_peek
-            enter_dy: if is_side_drawer || motion_st.suppress_enter { 0.0 } else { 48.0 }
-            transition: tr_glide()
+            fade_enter: !motion_st.suppress_enter && !motion_st.active_motion
+            fade_exit: !motion_st.interactive_peek && !motion_st.active_motion
+            snap_children: motion_st.active_motion
+            enter_dy: if is_side_drawer || motion_st.suppress_enter || motion_st.active_motion { 0.0 } else { 48.0 }
+            transition: tr
             pad: ui.Insets {
                 top: if is_side_drawer { edges.top } else { 0.0 }
                 right: if is_left_drawer { 0.0 } else { edges.right }
@@ -733,12 +739,12 @@ pub fn draw_modal_sheet(
             let vis_w: f32 = if motion_st.drag_y < 0.0 {
                 let extra = if -motion_st.drag_y > 24.0 { 24.0 } else { -motion_st.drag_y }
                 sheet_size + extra
-            } else if sheet_size - pull_x > 1.0 {
+            } else if sheet_size - pull_x > 0.5 {
                 sheet_size - pull_x
             } else {
-                1.0
+                0.5
             }
-            let over_pull = vis_w >= sheet_size
+            let over_pull = vis_w > sheet_size + 0.5
             let slide_justify: ui.Justify = if over_pull { .Start } else { .End }
             let panel_w: f32 = if over_pull { vis_w } else { sheet_size }
             v.row("anchor", ui.Box.fill()) { mut v =>
@@ -773,10 +779,10 @@ pub fn draw_modal_sheet(
             let vis_w: f32 = if motion_st.drag_y < 0.0 {
                 let extra = if -motion_st.drag_y > 24.0 { 24.0 } else { -motion_st.drag_y }
                 sheet_size + extra
-            } else if sheet_size - pull_x > 1.0 {
+            } else if sheet_size - pull_x > 0.5 {
                 sheet_size - pull_x
             } else {
-                1.0
+                0.5
             }
             let panel_w: f32 = if vis_w > sheet_size { vis_w } else { sheet_size }
             v.row("anchor", ui.Box.fill()) { mut v =>
@@ -810,10 +816,10 @@ pub fn draw_modal_sheet(
         } else {
             let vis_h: f32 = if motion_st.drag_y < 0.0 {
                 sheet_size + (-motion_st.drag_y)
-            } else if sheet_size - pull_y > 1.0 {
+            } else if sheet_size - pull_y > 0.5 {
                 sheet_size - pull_y
             } else {
-                1.0
+                0.5
             }
             let panel_h: f32 = if vis_h > sheet_size { vis_h } else { sheet_size }
             v.col("anchor", ui.Box.fill()) { mut v =>
