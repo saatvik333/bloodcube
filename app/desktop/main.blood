@@ -246,16 +246,29 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
     let _ = sh.font(ui.FACE_MONO, mono, 0u8)
     let _ = sh.font(ui.FACE_TABULAR_MONO, mono, 1u8)
 
-    let mock_cams: Vec<app.CameraInfo> = [
-        app.CameraInfo { id: "/dev/video0", label: "USB Webcam", facing: .External },
-        app.CameraInfo { id: "/dev/video2", label: "Integrated Camera", facing: .External },
-    ]
+    let mock_cams: Vec<app.CameraInfo> = if is_mobile {
+        [
+            app.CameraInfo { id: "0", label: "Rear Camera", facing: .Back },
+            app.CameraInfo { id: "1", label: "Front Camera", facing: .Front },
+        ]
+    } else {
+        [
+            app.CameraInfo { id: "/dev/video0", label: "USB Webcam", facing: .External },
+            app.CameraInfo { id: "/dev/video2", label: "Integrated Camera", facing: .External },
+        ]
+    }
     let st = app.AppState.init(move mock_cams, is_mobile)
     st.theme_mode = if light { .Light } else { .Dark }
     st.system_dark = !light
     st.dark = !light
     st.edges = edges
     st.cam_permission = .Granted
+    if is_mobile {
+        st.can_torch = true
+        st.mirror_cam = false
+        st.cam_w = 480u64
+        st.cam_h = 640u64
+    }
     app.sync_icon_atlas(mut st.icons, mut sh, st.is_dark())
 
     let scr = cube.generate_scramble(2026u64, 18u64)
@@ -276,6 +289,14 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
         st.tab = .Learn
         st.selected_lesson = 1u64
         st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+    } else if view_name == "sandbox" {
+        st.tab = .Learn
+        st.show_sandbox = true
+    } else if view_name == "lessons" {
+        st.tab = .Learn
+        st.selected_lesson = 1u64
+        st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+        st.lesson_sheet_open = true
     } else {
         st.tab = .Scan
         let refs = vision.default_anchors()

@@ -256,9 +256,9 @@ test "ui.inspect: 3D cube dead-centered in stage across all layouts and mobile L
     let mp_learn_stage = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("learn_stage")
     assert_centered_in_stage(step_scene(mp, 412.0, 915.0), mp_learn_stage, mp_learn_stage.child("cube_center").child("learn_3d"))
 
-    let lh_root = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("lh")
-    let h_id = lh_root.child("lh_l").child("h")
-    let li_id = lh_root.child("li")
+    let lh_root = ui.key("app_root").child("port_shell").child("m_topbar")
+    let h_id = lh_root.child("l_pill").child("lp_l").child("h")
+    let li_id = lh_root.child("m_tr")
     let test_lessons: [u64; 3] = [1u64, 3u64, mp.lessons.len() - 1u64]
     for idx in test_lessons {
         mp.selected_lesson = idx
@@ -270,6 +270,53 @@ test "ui.inspect: 3D cube dead-centered in stage across all layouts and mobile L
         let h_right = snaps[0u64].rect.x + snaps[0u64].rect.w
         let li_left = snaps[1u64].rect.x
         assert li_left - h_right >= 7.5
+    }
+
+    // 3b. Phone layout regression gates (tall portrait viewfinder, wide slider, 48dp short-alg chips, aligned 16pt rails)
+    let mp_scan = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    mp_scan.tab = .Scan
+    mp_scan.scan_phase = .Capturing
+    mp_scan.cam_streaming = false
+    let sc_scan = step_scene(mp_scan, 412.0, 915.0)
+    let vf_snaps = ui.snapshot_rects(sc_scan, [
+        ui.key("app_root").child("port_shell").child("m_body").child("scan_main").child("cam_frame")
+    ])
+    assert vf_snaps.len() == 1u64
+    assert vf_snaps[0u64].rect.h >= 360.0
+
+    mp.tab = .Solve
+    let sc_msolve = step_scene(mp, 412.0, 915.0)
+    let solve_rail_ids: [ui.Id; 3] = [
+        ui.key("app_root").child("port_shell").child("bnav_wrap").child("bnav")
+        ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("m_dock")
+        ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("m_dock").child("md_r1").child("spd_r").child("spd_sl")
+    ]
+    let sr_snaps = ui.snapshot_rects(sc_msolve, solve_rail_ids)
+    assert sr_snaps.len() == 3u64
+    assert (sr_snaps[0u64].rect.x - 16.0).abs() <= 0.5
+    assert (sr_snaps[1u64].rect.x - 16.0).abs() <= 0.5
+    assert ((sr_snaps[0u64].rect.x + sr_snaps[0u64].rect.w) - (sr_snaps[1u64].rect.x + sr_snaps[1u64].rect.w)).abs() <= 0.5
+    assert sr_snaps[2u64].rect.w >= 100.0
+
+    mp.tab = .Learn
+    mp.show_sandbox = false
+    mp.selected_lesson = 1u64
+    mp.demo_sol = .Some(mp.lessons[1u64].to_demo_solution())
+    let sc_mlearn = step_scene(mp, 412.0, 915.0)
+    let learn_dock = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("alg_dock_2")
+    let chip_ids: [ui.Id; 5] = [
+        learn_dock
+        learn_dock.child("ad_top").child("lt_0")
+        learn_dock.child("ad_top").child("lt_1")
+        learn_dock.child("ad_top").child("lt_2")
+        learn_dock.child("ad_top").child("lt_3")
+    ]
+    let lc_snaps = ui.snapshot_rects(sc_mlearn, chip_ids)
+    assert lc_snaps.len() == 5u64
+    assert (lc_snaps[0u64].rect.x - 16.0).abs() <= 0.5
+    for k in 1..5u64 {
+        assert lc_snaps[k].rect.w >= 48.0
+        assert lc_snaps[k].rect.h >= 48.0
     }
 
     // 4. Mobile Landscape Solve & Learn

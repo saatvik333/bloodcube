@@ -23,25 +23,17 @@ priv fn theme_a11y_label(mode: ThemeMode) -> str {
     }
 }
 
-priv fn mobile_tab_title(s: AppState) -> str {
-    match s.tab {
-        .Scan => if s.scan_phase == .ReviewFix { "Edit Stickers" } else { "Scan Cube" }
-        .Solve => "Solve"
-        .Learn => if s.show_sandbox { "Sandbox" } else { "Learn" }
-    }
-}
-
 priv fn draw_mobile_bottom_nav(mut v: ui.View<Msg>, s: AppState, p: Palette) {
     let wrap_st = v.style(ui.Style {
         bg: .Some(p.canvas)
         pad: ui.Insets {
-            top: 4.0
-            right: 12.0 + s.edges.right
+            top: 6.0
+            right: 16.0 + s.edges.right
             bottom: 8.0 + s.edges.bottom
-            left: 12.0 + s.edges.left
+            left: 16.0 + s.edges.left
         }
     })
-    v.row("bnav_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 72.0 + s.edges.bottom }, align: .Center, style: wrap_st }) { mut v =>
+    v.row("bnav_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 + s.edges.bottom }, align: .Center, style: wrap_st }) { mut v =>
         let bar_st = v.style(ui.Style {
             bg: .Some(p.surface)
             radius: 16.0
@@ -178,7 +170,7 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
             }
         } else if lc is .MobilePortrait {
             let top_h = 56.0 + s.edges.top
-            let bnav_h = 72.0 + s.edges.bottom
+            let bnav_h = 74.0 + s.edges.bottom
             let safe_w = if vp_w > s.edges.left + s.edges.right + 120.0 { vp_w - s.edges.left - s.edges.right } else { 320.0 }
             let body_h = if vp_h > top_h + bnav_h + 120.0 { vp_h - top_h - bnav_h } else { 320.0 }
 
@@ -187,23 +179,16 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
                     bg: .Some(p.canvas)
                     pad: ui.Insets {
                         top: 4.0 + s.edges.top
-                        right: 12.0 + s.edges.right
+                        right: 16.0 + s.edges.right
                         bottom: 4.0
-                        left: 12.0 + s.edges.left
+                        left: 16.0 + s.edges.left
                     }
                 })
-                v.row("m_topbar", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, align: .Center, justify: .SpaceBetween, style: mbar_st }) { mut v =>
-                    v.row("m_tl", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
-                        if s.tab == .Scan && s.scan_phase == .ReviewFix {
-                            icon_btn(mut v, "m_back", s.icons, IC_ARROW_LEFT, false, 48.0, "Back to camera", p, .BackToCamera)
-                        }
-                        let ts = st_text(mut v, p.text, 17.0, ui.FACE_SEMIBOLD)
-                        v.text("m_ttl", mobile_tab_title(s), ts)
-                        v.describe_heading()
-                    }
-                    v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                        icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
-                        icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+                v.row("m_topbar", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: mbar_st }) { mut v =>
+                    match s.tab {
+                        .Scan => draw_scan_portrait_topbar(mut v, s, p)
+                        .Solve => draw_solve_portrait_topbar(mut v, s, p)
+                        .Learn => draw_learn_portrait_topbar(mut v, s, p)
                     }
                 }
 

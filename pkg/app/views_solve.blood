@@ -115,9 +115,82 @@ priv fn draw_solve_stage_indicator(
     }
 }
 
+priv fn is_orbited(s: AppState) -> bool {
+    (s.yaw - DEFAULT_YAW).abs() > 0.04 || (s.pitch - DEFAULT_PITCH).abs() > 0.04
+}
+
+/// Contextual MobilePortrait top bar for Solve: tappable Stage button + Hint / Shuffle / Theme.
+priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette) {
+    let val = bloodcube.cube.validate_facelets(s.facelets)
+    if !val.is_valid() {
+        v.row("m_tl", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start }) { mut v =>
+            let ts = st_text(mut v, p.text, 16.5, ui.FACE_SEMIBOLD)
+            v.text("m_ttl", "Solve", ts)
+            v.describe_heading()
+        }
+        v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
+            icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+        }
+        return
+    }
+
+    let active_sol = s.active_solution()
+    let total = if active_sol is .Some(sol) { sol.move_count() } else { 0u64 }
+    let cur_num = if total == 0u64 { 0u64 } else if s.step_idx >= total { total } else { s.step_idx + 1u64 }
+    let cur_stage_title = if active_sol is .Some(sol) {
+        if s.step_idx < sol.steps.len() {
+            sol.stages[sol.steps[s.step_idx].stage_idx].title.clone()
+        } else {
+            "Solved"
+        }
+    } else {
+        "Solve"
+    }
+    let prog: f32 = if total == 0u64 { 1.0 } else { s.step_idx.to_f32() / total.to_f32() }
+    let done = s.step_idx >= total && total > 0u64
+    let stg_st = v.style(ui.Style {
+        bg: if s.stage_drawer_open { .Some(p.raised) } else { .None }
+        hover_bg: .Some(p.surface)
+        pressed_bg: .Some(p.pressed)
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.row("m_stg_btn", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0, style: stg_st }) { mut v =>
+        v.on_click(.ToggleStageDrawer)
+        v.describe_label("Open stages list: ${cur_stage_title}, move ${cur_num} of ${total}")
+        draw_icon(mut v, "ic", s.icons, IC_LAYERS, .Muted, 16.0)
+        v.col("sc_col", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 3.0 }) { mut v =>
+            let st_t = st_text(mut v, p.text, 14.0, ui.FACE_MEDIUM)
+            v.text_box("st", cur_stage_title, .Fill, .Hug, st_t)
+            v.describe_heading()
+            v.row("sp_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if total > 0u64 {
+                    let cs = st_mono(mut v, p.subtle, 11.5)
+                    v.text("sc", "${cur_num}/${total}", cs)
+                }
+                let trk_w: f32 = 88.0
+                let trk = v.style(ui.Style { bg: .Some(p.raised), radius: 2.0 })
+                let fl = v.style(ui.Style { bg: .Some(if done { p.ok_ink } else { p.accent }), radius: 2.0 })
+                v.row("ptrk", ui.Box { w: .Fixed { pt: trk_w }, h: .Fixed { pt: 2.5 }, style: trk }) { mut v =>
+                    let fw = trk_w * prog
+                    if fw > 1.0 {
+                        v.rect("pf", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fl })
+                    }
+                }
+            }
+        }
+    }
+    v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle step hint", p, .ToggleHints)
+        icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
+        icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+    }
+}
+
 priv fn draw_solve_voice_btn(mut v: ui.View<Msg>, s: AppState, sz: f32, p: Palette) {
     if s.voice_available {
-        icon_toggle_btn(
+        icon_switch_flat(
             mut v, "vox", s.icons,
             if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
             s.voice_enabled, sz,
@@ -169,38 +242,41 @@ priv fn draw_solve_canvas(
     let done = s.step_idx >= total && total > 0u64
 
     let is_port = lc is .MobilePortrait
-    let pad_x: f32 = if is_port { 12.0 } else { 24.0 }
-    let pad_y: f32 = if is_port { 8.0 } else { 16.0 }
+    let pad_x: f32 = if is_port { 16.0 } else { 24.0 }
+    let pad_y: f32 = if is_port { 4.0 } else { 16.0 }
+    let pad_bot: f32 = if is_port { 6.0 } else { 16.0 }
     let usable_w = if stage_w > pad_x * 2.0 + 200.0 { stage_w - pad_x * 2.0 } else { 320.0 }
-    // Use stacked 2-row sub-header whenever usable_w < 860pt so method pills NEVER collide with stage title!
-    let split_subhdr = is_port || usable_w < 860.0
-    let chrome_h: f32 = if is_port { 252.0 } else if split_subhdr { 196.0 } else { 156.0 }
+    // Use stacked 2-row sub-header on Compact whenever usable_w < 860pt so method pills NEVER collide with stage title!
+    let split_subhdr = !is_port && usable_w < 860.0
+    let chrome_h: f32 = if is_port { 196.0 } else if split_subhdr { 196.0 } else { 156.0 }
     let cube_sz = {
         let mh = body_h - chrome_h
-        let mw = usable_w - 16.0
+        let mw = if is_port { usable_w - 8.0 } else { usable_w - 16.0 }
         let c = if mh < mw { mh } else { mw }
-        if c > 680.0 { 680.0 } else if c < 200.0 { 200.0 } else { c }
+        let max_c: f32 = if is_port { 380.0 } else { 680.0 }
+        if c > max_c { max_c } else if c < 200.0 { 200.0 } else { c }
     }
 
-    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(pad_x, pad_y) })
+    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets { top: pad_y, right: pad_x, bottom: pad_bot, left: pad_x } })
     v.col("solve_main", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill, align: .Center, justify: .SpaceBetween, style: pad_st }) { mut v =>
-        // 1. Sub-header (Zero collision at EVERY width: 1-row >= 860pt usable, clean 2-row below!)
-        if split_subhdr {
-            let tab_h: f32 = if is_port { 48.0 } else { 36.0 }
-            let seg_h: f32 = tab_h + 12.0
+        // 1. Sub-header (MobilePortrait: single full-width Method control — Stage lives in top bar!)
+        if is_port {
+            let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
+            v.row("m_seg", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
+                seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, p, .SetMethod(.Beginner))
+                seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, p, .SetMethod(.Cfop))
+                seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, p, .SetMethod(.Optimal))
+            }
+        } else if split_subhdr {
             v.col("s_top_m", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
-                v.row("m_seg", ui.Box { w: if is_port { .Fill } else { .Hug }, h: .Fixed { pt: seg_h }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                    let fw: f32 = if is_port { -1.0 } else { 0.0 }
-                    let l0 = if is_port { "Beginner" } else { "Beginner ${lbl_n}" }
-                    let l1 = if is_port { "CFOP" } else { "CFOP ${cfop_n}" }
-                    let l2 = if is_port { "Optimal" } else { "Optimal ${opt_n}" }
-                    seg_tab_btn(mut v, "m0", s.icons, .None, l0, s.method == .Beginner, fw, tab_h, 10.0, p, .SetMethod(.Beginner))
-                    seg_tab_btn(mut v, "m1", s.icons, .None, l1, s.method == .Cfop, fw, tab_h, 10.0, p, .SetMethod(.Cfop))
-                    seg_tab_btn(mut v, "m2", s.icons, .None, l2, s.method == .Optimal, fw, tab_h, 10.0, p, .SetMethod(.Optimal))
+                v.row("m_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
+                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner ${lbl_n}", s.method == .Beginner, 0.0, 36.0, 10.0, p, .SetMethod(.Beginner))
+                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP ${cfop_n}", s.method == .Cfop, 0.0, 36.0, 10.0, p, .SetMethod(.Cfop))
+                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 10.0, p, .SetMethod(.Optimal))
                 }
                 v.row("s_meta_r", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, if is_port { 128.0 } else { 156.0 }, p)
+                    draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 156.0, p)
                     v.row("s_ic", ui.Box { w: .Hug, h: .Fixed { pt: btn_sz }, align: .Center, gap: 4.0 }) { mut v =>
                         icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset 3D camera", p, .OrbitReset)
                         icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle step hint", p, .ToggleHints)
@@ -243,6 +319,16 @@ priv fn draw_solve_canvas(
                     dark_theme: eff_dark
                 }))
             }
+            if is_port && is_orbited(s) {
+                v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+                    let rst_st = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.raised), pressed_bg: .Some(p.pressed), border: .Some(p.border_subtle), border_w: 1.0, radius: 10.0 })
+                    v.row("v_rst", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
+                        v.on_click(.OrbitReset)
+                        v.describe_label("Reset 3D camera")
+                        draw_icon(mut v, "ic", s.icons, IC_ROTATE_CCW, .Text, 19.0)
+                    }
+                }
+            }
             if s.show_hints && active_sol is .Some(sol) && s.step_idx < sol.steps.len() {
                 let stp = sol.steps[s.step_idx]
                 v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
@@ -262,16 +348,15 @@ priv fn draw_solve_canvas(
         let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
         if is_port {
             v.col("m_dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
-                // Row 1: Move badge + cue on left, Voice + speed slider + readout on right
-                v.row("md_r1", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                // Row 1: Neutral move badge + cue on left, wide 112pt speed slider + readout on right
+                v.row("md_r1", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
                     v.row("mv_rail", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
                         v.describe_live_polite()
-                        draw_solve_move_badge(mut v, s, active_sol, total, 48.0, p)
+                        draw_solve_move_badge(mut v, s, active_sol, total, 48.0, true, p)
                     }
-                    v.row("spd_r", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                        draw_solve_voice_btn(mut v, s, 48.0, p)
+                    v.row("spd_r", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 6.0 }) { mut v =>
                         let sp_val = s.speed_pct.to_f32() / 100.0
-                        let sp_spec = ui.kit.SliderSpec { min: 0.15, max: 2.0, step: 0.05, width: 68.0, disabled: false }
+                        let sp_spec = ui.kit.SliderSpec { min: 0.15, max: 2.0, step: 0.05, width: 112.0, disabled: false }
                         bblack_slider(mut v, "spd_sl", "Playback speed", sp_val, sp_spec, true, p, { val =>
                             .SetSpeedPct(std.f32.round(val * 100.0).to_u64())
                         })
@@ -281,12 +366,15 @@ priv fn draw_solve_canvas(
                         }
                     }
                 }
-                // Row 2: Centered 48dp media transport
-                v.row("md_r2", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                // Row 2: Symmetric rail — borderless Voice left | Prev Play Next center | Restart right
+                v.row("md_r2", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    draw_solve_voice_btn(mut v, s, 48.0, p)
+                    v.row("media", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, 48.0, "Previous move", p, .StepBack)
+                        icon_circle_accent(mut v, "ply", s.icons, if s.playing { IC_PAUSE } else { IC_PLAY }, 48.0, if s.playing { "Pause playback" } else { "Play solution" }, p, .TogglePlay)
+                        icon_btn(mut v, "nxt", s.icons, IC_SKIP_FWD, false, 48.0, "Next move", p, .StepForward)
+                    }
                     icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, 48.0, "Restart solution", p, .JumpStep(0u64))
-                    icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, 48.0, "Previous move", p, .StepBack)
-                    icon_circle_accent(mut v, "ply", s.icons, if s.playing { IC_PAUSE } else { IC_PLAY }, 48.0, if s.playing { "Pause playback" } else { "Play solution" }, p, .TogglePlay)
-                    icon_btn(mut v, "nxt", s.icons, IC_SKIP_FWD, false, 48.0, "Next move", p, .StepForward)
                 }
             }
         } else {
@@ -294,7 +382,7 @@ priv fn draw_solve_canvas(
             v.row("dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0, style: dock_st }) { mut v =>
                 v.row("mv_rail", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Start, gap: 10.0 }) { mut v =>
                     v.describe_live_polite()
-                    draw_solve_move_badge(mut v, s, active_sol, total, 40.0, p)
+                    draw_solve_move_badge(mut v, s, active_sol, total, 40.0, false, p)
                 }
                 v.row("media", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
                     icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, 40.0, "Restart solution", p, .JumpStep(0u64))
@@ -326,6 +414,7 @@ priv fn draw_solve_move_badge(
     active_sol: Option<view bloodcube.cube.Solution>,
     total: u64,
     sz: f32,
+    neutral: bool,
     p: Palette,
 ) {
     if total == 0u64 || s.step_idx >= total {
@@ -336,12 +425,14 @@ priv fn draw_solve_move_badge(
         }
     } else if active_sol is .Some(sol) {
         let stp = sol.steps[s.step_idx]
-        let mb_st = v.style(ui.Style { bg: .Some(p.accent), radius: 10.0 })
+        let mb_bg = if neutral { p.raised } else { p.accent }
+        let mb_ink = if neutral { p.text } else { p.accent_ink }
+        let mb_st = v.style(ui.Style { bg: .Some(mb_bg), radius: 10.0 })
         v.row("mb", ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: mb_st }) { mut v =>
-            let ms = st_mono(mut v, p.accent_ink, 17.0)
+            let ms = st_mono(mut v, mb_ink, 17.0)
             v.text("m", bloodcube.cube.move_notation(stp.mv), ms)
         }
-        let ct = st_text(mut v, p.text, 14.0, ui.FACE_MEDIUM)
+        let ct = st_text(mut v, p.text, if neutral { 15.0 } else { 14.0 }, ui.FACE_MEDIUM)
         v.text("c", clean_move_cue(stp.mv), ct)
     }
 }
@@ -368,7 +459,7 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
     let prog: f32 = if total == 0u64 { 1.0 } else { s.step_idx.to_f32() / total.to_f32() }
     let done = s.step_idx >= total && total > 0u64
 
-    let panel_w: f32 = 340.0
+    let panel_w: f32 = if vp_w >= 820.0 { 368.0 } else { 340.0 }
     let left_w = if vp_w > panel_w + 180.0 { vp_w - panel_w - 24.0 } else { 240.0 }
     let cube_sz = {
         let m = if left_w < body_h - 16.0 { left_w } else { body_h - 16.0 }
@@ -398,45 +489,51 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
         }
 
         v.col("sl_ctrl", ui.Box { w: .Fixed { pt: panel_w }, h: .Fill, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
-            v.row("m_seg", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, p, .SetMethod(.Beginner))
-                seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, p, .SetMethod(.Cfop))
-                seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, p, .SetMethod(.Optimal))
-            }
+            v.col("sl_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
+                v.row("m_seg", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
+                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, p, .SetMethod(.Beginner))
+                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, p, .SetMethod(.Cfop))
+                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, p, .SetMethod(.Optimal))
+                }
 
-            v.row("sl_stg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-                draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 140.0, p)
-                v.row("sl_ic", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                    icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, 48.0, "Reset 3D camera", p, .OrbitReset)
-                    icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle step hint", p, .ToggleHints)
-                    icon_toggle_btn(mut v, "v_drw", s.icons, IC_LAYERS, s.stage_drawer_open, 48.0, "Toggle stages drawer", p, .ToggleStageDrawer)
+                v.row("sl_stg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 148.0, p)
+                    v.row("sl_ic", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                        icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, 48.0, "Reset 3D camera", p, .OrbitReset)
+                        icon_toggle_btn(mut v, "v_inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle step hint", p, .ToggleHints)
+                        icon_toggle_btn(mut v, "v_drw", s.icons, IC_LAYERS, s.stage_drawer_open, 48.0, "Toggle stages drawer", p, .ToggleStageDrawer)
+                    }
                 }
             }
 
             let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
             v.col("sl_dock", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
-                v.row("sl_mv", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("sl_mv", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
                     v.row("mv_l", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
                         v.describe_live_polite()
-                        draw_solve_move_badge(mut v, s, active_sol, total, 48.0, p)
+                        draw_solve_move_badge(mut v, s, active_sol, total, 48.0, true, p)
                     }
-                    v.row("spd_r", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                        draw_solve_voice_btn(mut v, s, 48.0, p)
+                    v.row("spd_r", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 6.0 }) { mut v =>
                         let sp_val = s.speed_pct.to_f32() / 100.0
-                        let sp_spec = ui.kit.SliderSpec { min: 0.15, max: 2.0, step: 0.05, width: 64.0, disabled: false }
+                        let sp_spec = ui.kit.SliderSpec { min: 0.15, max: 2.0, step: 0.05, width: if panel_w >= 360.0 { 104.0 } else { 80.0 }, disabled: false }
                         bblack_slider(mut v, "spd_sl", "Playback speed", sp_val, sp_spec, true, p, { val =>
                             .SetSpeedPct(std.f32.round(val * 100.0).to_u64())
                         })
                         let cs = st_mono(mut v, p.subtle, 12.0)
-                        v.text("sv", format_speed_pct(s.speed_pct), cs)
+                        v.row("sp_lbl", ui.Box { w: .Fixed { pt: 42.0 }, h: .Hug, align: .Center, justify: .End }) { mut v =>
+                            v.text("sv", format_speed_pct(s.speed_pct), cs)
+                        }
                     }
                 }
-                v.row("sl_tr", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+                v.row("sl_tr", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    draw_solve_voice_btn(mut v, s, 48.0, p)
+                    v.row("media", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, 48.0, "Previous move", p, .StepBack)
+                        icon_circle_accent(mut v, "ply", s.icons, if s.playing { IC_PAUSE } else { IC_PLAY }, 48.0, if s.playing { "Pause playback" } else { "Play solution" }, p, .TogglePlay)
+                        icon_btn(mut v, "nxt", s.icons, IC_SKIP_FWD, false, 48.0, "Next move", p, .StepForward)
+                    }
                     icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, 48.0, "Restart solution", p, .JumpStep(0u64))
-                    icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, 48.0, "Previous move", p, .StepBack)
-                    icon_circle_accent(mut v, "ply", s.icons, if s.playing { IC_PAUSE } else { IC_PLAY }, 48.0, if s.playing { "Pause playback" } else { "Play solution" }, p, .TogglePlay)
-                    icon_btn(mut v, "nxt", s.icons, IC_SKIP_FWD, false, 48.0, "Next move", p, .StepForward)
                 }
             }
         }
@@ -476,9 +573,9 @@ pub fn draw_stages_list(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palett
             overscroll: .Stretch
             pad: ui.Insets.all(6.0)
         })
-        let chip_w: f32 = if touch { 48.0 } else { 40.0 }
+        let chip_w: f32 = if touch { -1.0 } else { 40.0 }
         let chip_h: f32 = if touch { 48.0 } else { 30.0 }
-        let per_row: u64 = if touch { 5u64 } else { 6u64 }
+        let per_row: u64 = 6u64
 
         v.scroll("st_list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: scr_st }) { mut v =>
             for i in 0..sol.stages.len() {
@@ -513,13 +610,18 @@ pub fn draw_stages_list(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palett
                         let rows = (stg.move_count + per_row - 1u64) / per_row
                         v.col("tape", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                             for r in 0..rows {
-                                v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                                v.row_ix(r, ui.Box { w: if touch { .Fill } else { .Hug }, h: .Hug, gap: 4.0 }) { mut v =>
                                     let rs = stg.start_step + r * per_row
                                     let re = if rs + per_row < end_step { rs + per_row } else { end_step }
                                     for k in rs..re {
                                         let m = sol.steps[k].mv
                                         let sel = k == s.step_idx
                                         mono_chip(mut v, "tk_${k}", bloodcube.cube.move_notation(m), sel, chip_w, chip_h, p, .JumpStep(k))
+                                    }
+                                    if touch && (re - rs) < per_row {
+                                        for pad_k in (re - rs)..per_row {
+                                            v.spacer("pd_${pad_k}", .Fill, .Fixed { pt: chip_h })
+                                        }
                                     }
                                 }
                             }

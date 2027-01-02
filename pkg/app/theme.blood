@@ -179,6 +179,34 @@ pub fn icon_toggle_btn(
     }
 }
 
+/// Borderless square icon toggle exposing `describe_switch(active)` without a persistent active box.
+pub fn icon_switch_flat(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    active: bool,
+    sz: f32,
+    a11y_label: str,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .None
+        hover_bg: .Some(p.raised)
+        pressed_bg: .Some(p.pressed)
+        radius: 10.0
+    })
+    let tone: IconTone = if active { .Text } else { .Muted }
+    let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(a11y_label)
+        v.describe_switch(active)
+        draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
+    }
+}
+
 /// Quiet non-interactive disabled icon slot (e.g., voice unavailable).
 pub fn icon_btn_disabled(
     mut v: ui.View<Msg>,
@@ -411,7 +439,7 @@ pub fn mono_chip(
             radius: 6.0
         })
     }
-    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: if w < 0.0 { .Fill } else { .Fixed { pt: w } }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label("Step ${label}")
         let col = if selected { p.accent_ink } else { p.text }
@@ -544,7 +572,7 @@ pub fn draw_modal_sheet(
         let radii = if is_right_drawer {
             ui.CornerRadii.new(16.0, 0.0, 0.0, 16.0)
         } else {
-            ui.CornerRadii.new(16.0, 16.0, 0.0, 0.0)
+            ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)
         }
         let panel_st = v.style(ui.Style {
             overlay: true
