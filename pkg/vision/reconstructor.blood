@@ -1,25 +1,75 @@
 namespace bloodcube.vision
 
 // SELF-VERIFYING CONTINUOUS 6-FACE CUBE RECONSTRUCTOR (Zero Falsification!)
-// Never gives up and dumps the user onto a manual verification screen!
-// - `FaceEvidencePool` accumulates noise-averaged multi-frame CIELAB readings
-//   across all 6 sides in ANY order, self-healing split/duplicate slots and
-//   refining ANY re-shown face whenever a 6-side pool is not yet verified.
-// - `reconstruct_verified_cube`:
-//     1. Matches 6 captured centers to canonical Western faces (plus warm-lamp
-//        Red<->Orange and White<->Yellow pair-flip checks!).
-//     2. Pass 1: exact URF-pruned 4^6 rotation search (< 0.15ms).
-//     3. Pass 2 (only if Pass 1 didn't verify): full unpruned 4^6 consistency
-//        alignment (tracks valid unique corners & edges -> finds true alignment
-//        even when U/R/F itself is the corrupted face!), followed by strictly
-//        confidence-bounded borderline 2-sticker swap (canonical + mirrored).
-//     4. If still invalid, pinpoints the exact slot with the highest corner &
-//        edge fault count (`suspect_slot`) so scanning seamlessly refines it!
+// - `FaceEvidencePool` uses a zero-alloc inline ring buffer with warmup discard,
+//   frozen-anchor drift checks, per-sticker confidence-weighted trimmed LAB averaging,
+//   post-lock cooldown hysteresis, 2-frame miss-grace, and automatic Bradford WB tracking.
+// - `reconstruct_verified_cube_detailed`:
+//     1. Auto-adapts all 54 LABs via Bradford chromatic adaptation when scene illuminant
+//        deviates from D65 (handles 2700K tungsten through 6500K+ cool daylight!).
+//     2. Selects top-8 lowest-cost center permutations (including R<->L & U<->D flips).
+//     3. Pass 1: exact URF-pruned 4^6 rotation search on canonical + mirrored chirality (< 0.15ms).
+//     4. Pass 2a: full unpruned 4^6 consistency alignment (O(1) 216-byte corner LUT) +
+//        global-minimum confidence-bounded borderline 2-sticker swap on BOTH canonical & mirrored!
+//     5. Pass 2b: pure nearest-center corrupt-face attribution on BOTH canonical & mirrored,
+//        detecting physical parity faults (`SuspectReason.PhysicalParity`) and breaking single-sticker
+//        ties by sticker color residual & confidence instead of arbitrary face index 0.
 
 @derive(Copy)
 pub enum ReconstructResult {
     Verified { cube: bloodcube.cube.FaceletCube }
     NeedsMore { suspect_slot: u64 }
+}
+
+/// Real-time scan guidance emitted by `FaceEvidencePool.observe_detected` for desktop & Android UI.
+@derive(Copy, Eq)
+pub enum LockHint {
+    Searching
+    TooFast
+    Glare
+    Tilted
+    LowLight
+    HoldSteady
+    AlreadyCaptured
+    Locked
+    NeedsRescan
+    PhysicalParityError
+}
+
+/// Root cause diagnostic when a 6-side pool cannot yet verify cleanly.
+@derive(Copy, Eq)
+pub enum SuspectReason {
+    None
+    CorruptFace
+    GlareOrBlur
+    AmbiguousColor
+    PhysicalParity
+}
+
+/// Rich reconstruction outcome carrying root-cause reason, consistency score, chirality, and confidence.
+pub struct ReconstructDiagnostic {
+    pub result: ReconstructResult
+    pub reason: SuspectReason = .None
+    pub consistency_score: u64 = 0u64
+    pub mirrored: bool = false
+    pub avg_confidence: f32 = 1.0
+}
+
+@inline
+priv fn abs_f32_r(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+/// Build O(1) 216-byte canonical cyclic corner lookup table directly from `CORNER_COLORS`.
+priv fn build_corner_lut() -> [u8; 216] {
+    let lut: [u8; 216] = [99u8; 216]
+    for j in 0..8u64 {
+        let c0 = bloodcube.cube.CORNER_COLORS[j][0u64].to_u64()
+        let c1 = bloodcube.cube.CORNER_COLORS[j][1u64].to_u64()
+        let c2 = bloodcube.cube.CORNER_COLORS[j][2u64].to_u64()
+        lut[c0 * 36u64 + c1 * 6u64 + c2] = j.to_u8()
+        lut[c1 * 36u64 + c2 * 6u64 + c0] = j.to_u8()
+        lut[c2 * 36u64 + c0 * 6u64 + c1] = j.to_u8()
+    }
+    lut
 }
 
 /// Rotate a single 3x3 face clockwise `turns` times (0..3).
@@ -58,6 +108,34 @@ priv fn mirror_all_faces(fc: bloodcube.cube.FaceletCube) -> bloodcube.cube.Facel
     out
 }
 
+priv fn mirror_all_labs(labs: [Lab; 54]) -> [Lab; 54] {
+    let out = labs
+    for f in 0..6u64 {
+        let base = f * 9u64
+        for r in 0..3u64 {
+            let a = labs[base + r * 3u64]
+            let b = labs[base + r * 3u64 + 2u64]
+            out[base + r * 3u64] = b
+            out[base + r * 3u64 + 2u64] = a
+        }
+    }
+    out
+}
+
+priv fn mirror_all_confs(confs: [f32; 54]) -> [f32; 54] {
+    let out = confs
+    for f in 0..6u64 {
+        let base = f * 9u64
+        for r in 0..3u64 {
+            let a = confs[base + r * 3u64]
+            let b = confs[base + r * 3u64 + 2u64]
+            out[base + r * 3u64] = b
+            out[base + r * 3u64 + 2u64] = a
+        }
+    }
+    out
+}
+
 /// Fast partial check on `(U=0, R=1, F=2)` orientations -> prunes >98% of invalid exact 4^6 states!
 priv fn urf_compatible(fc: bloodcube.cube.FaceletCube) -> bool {
     let c0 = fc.s[8u64]; let c1 = fc.s[9u64]; let c2 = fc.s[20u64]
@@ -72,9 +150,10 @@ priv fn urf_compatible(fc: bloodcube.cube.FaceletCube) -> bool {
     true
 }
 
-/// Count how many of the 8 corners & 12 edges are physically legal (exact cyclic chirality!) AND unique (max score = 20).
-/// Symmetric two-pass duplicate check (order-independent!) so faults NEVER leak onto innocent faces!
-priv fn score_cube_consistency(fc: bloodcube.cube.FaceletCube) -> (u64, [u64; 6]) {
+/// O(1)-LUT piece consistency scorer: counts how many of the 8 corners & 12 edges are
+/// physically legal (exact cyclic chirality) AND unique (max score = 20).
+/// Symmetric two-pass duplicate check (order-independent) so faults never leak onto innocent faces.
+priv fn score_cube_consistency(fc: bloodcube.cube.FaceletCube, corner_lut: [u8; 216]) -> (u64, [u64; 6]) {
     let faults: [u64; 6] = [0u64; 6]
     let good: u64 = 0u64
 
@@ -84,26 +163,12 @@ priv fn score_cube_consistency(fc: bloodcube.cube.FaceletCube) -> (u64, [u64; 6]
         let f0 = fc.s[bloodcube.cube.CORNER_FACELETS[ci][0u64].to_u64()]
         let f1 = fc.s[bloodcube.cube.CORNER_FACELETS[ci][1u64].to_u64()]
         let f2 = fc.s[bloodcube.cube.CORNER_FACELETS[ci][2u64].to_u64()]
-        // Match against canonical cyclic CORNER_COLORS (rejects opposite colors AND mirrored chirality!)
-        let matched: u64 = 99u64
-        for ori in 0..3u64 {
-            let c0 = if ori == 0u64 { f0 } else if ori == 1u64 { f1 } else { f2 }
-            if c0 != 0u8 && c0 != 3u8 { continue }
-            let c1 = if ori == 0u64 { f1 } else if ori == 1u64 { f2 } else { f0 }
-            let c2 = if ori == 0u64 { f2 } else if ori == 1u64 { f0 } else { f1 }
-            for j in 0..8u64 {
-                if bloodcube.cube.CORNER_COLORS[j][0u64] == c0 &&
-                   bloodcube.cube.CORNER_COLORS[j][1u64] == c1 &&
-                   bloodcube.cube.CORNER_COLORS[j][2u64] == c2 {
-                    matched = j
-                    break
-                }
+        if f0 < 6u8 && f1 < 6u8 && f2 < 6u8 {
+            let cid = corner_lut[f0.to_u64() * 36u64 + f1.to_u64() * 6u64 + f2.to_u64()].to_u64()
+            if cid < 8u64 {
+                c_id[ci] = cid
+                c_cnt[cid] += 1u64
             }
-            if matched < 8u64 { break }
-        }
-        if matched < 8u64 {
-            c_id[ci] = matched
-            c_cnt[matched] += 1u64
         }
     }
     for ci in 0..8u64 {
@@ -122,8 +187,7 @@ priv fn score_cube_consistency(fc: bloodcube.cube.FaceletCube) -> (u64, [u64; 6]
     for ei in 0..12u64 {
         let a = fc.s[bloodcube.cube.EDGE_FACELETS[ei][0u64].to_u64()]
         let b = fc.s[bloodcube.cube.EDGE_FACELETS[ei][1u64].to_u64()]
-        let invalid = a >= 6u8 || b >= 6u8 || a == b || (a + 3u8) % 6u8 == b
-        if !invalid {
+        if a < 6u8 && b < 6u8 && a != b && (a + 3u8) % 6u8 != b {
             let lo = if a < b { a.to_u64() } else { b.to_u64() }
             let hi = if a < b { b.to_u64() } else { a.to_u64() }
             let eid = lo * 6u64 + hi
@@ -185,95 +249,28 @@ priv fn search_rotations_exact(base: bloodcube.cube.FaceletCube) -> Option<blood
 }
 
 /// Unconstrained nearest-center classifier (zero SPFA cross-face spillover!):
-/// Used purely for Pass-2 fault attribution so 5 clean faces stay 100% pure when 1 face is corrupt!
-priv fn classify_nearest_centers(raw_labs: [Lab; 54]) -> [u8; 54] {
+/// Used purely for Pass-2b fault attribution so 5 clean faces stay 100% pure when 1 face is corrupt!
+priv fn classify_nearest_centers(raw_labs: [Lab; 54]) -> ([u8; 54], [f32; 6]) {
     let centers: [Lab; 6] = [Lab {}; 6]
     for f in 0..6u64 { centers[f] = raw_labs[f * 9u64 + 4u64] }
     let out: [u8; 54] = [0u8; 54]
+    let face_res: [f32; 6] = [0.0; 6]
     for i in 0..54u64 {
+        let f = i / 9u64
         if (i % 9u64) == 4u64 {
-            out[i] = (i / 9u64).to_u8()
+            out[i] = f.to_u8()
             continue
         }
         let bc: u8 = 0u8
         let bd: f32 = 1e30
         for c in 0..6u64 {
-            let d = lab_dist_sq(raw_labs[i], centers[c])
+            let d = cube_color_dist(raw_labs[i], centers[c])
             if d < bd { bd = d; bc = c.to_u8() }
         }
         out[i] = bc
+        face_res[f] += bd
     }
-    out
-}
-
-/// Pass-2 full unpruned 4^6 consistency alignment + strictly confidence-bounded borderline swap!
-/// Tests `try_confident_borderline_swap` on EVERY rotation scoring >= 18/20 (at most 2 broken pieces),
-/// so even a borderline Red/Orange pair on the URF corner is recovered cleanly!
-priv fn search_borderline_swap_all_rots(base: bloodcube.cube.FaceletCube, ordered_labs: [Lab; 54]) -> Option<bloodcube.cube.FaceletCube> {
-    for r0 in 0..4u64 {
-        let f0 = rotate_face_stickers(base, 0u64, r0)
-        for r1 in 0..4u64 {
-            let f1 = rotate_face_stickers(f0, 1u64, r1)
-            for r2 in 0..4u64 {
-                let f2 = rotate_face_stickers(f1, 2u64, r2)
-                for r3 in 0..4u64 {
-                    let f3 = rotate_face_stickers(f2, 3u64, r3)
-                    for r4 in 0..4u64 {
-                        let f4 = rotate_face_stickers(f3, 4u64, r4)
-                        for r5 in 0..4u64 {
-                            let cand = rotate_face_stickers(f4, 5u64, r5)
-                            let (g, _) = score_cube_consistency(cand)
-                            if g >= 16u64 {
-                                let ol = rotate_raw_labs(ordered_labs, [r0, r1, r2, r3, r4, r5])
-                                if try_confident_borderline_swap(cand, ol) is .Some(sol) {
-                                    return .Some(sol)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    .None
-}
-
-/// Full unpruned 4^6 alignment on pure nearest-center colors to pinpoint WHICH 1 face is corrupt!
-/// Maximizes `g + max_fault` (equals 20 iff EVERY broken piece touches ONE single face, i.e.,
-/// the other 5 faces are 100% mutually consistent!), tie-broken by `g`!
-priv fn align_best_faults(base: bloodcube.cube.FaceletCube) -> (u64, u64, [u64; 6]) {
-    let best_comb: u64 = 0u64
-    let best_good: u64 = 0u64
-    let best_faults: [u64; 6] = [0u64; 6]
-
-    for r0 in 0..4u64 {
-        let f0 = rotate_face_stickers(base, 0u64, r0)
-        for r1 in 0..4u64 {
-            let f1 = rotate_face_stickers(f0, 1u64, r1)
-            for r2 in 0..4u64 {
-                let f2 = rotate_face_stickers(f1, 2u64, r2)
-                for r3 in 0..4u64 {
-                    let f3 = rotate_face_stickers(f2, 3u64, r3)
-                    for r4 in 0..4u64 {
-                        let f4 = rotate_face_stickers(f3, 4u64, r4)
-                        for r5 in 0..4u64 {
-                            let cand = rotate_face_stickers(f4, 5u64, r5)
-                            let (g, faults) = score_cube_consistency(cand)
-                            let mx: u64 = 0u64
-                            for fi in 0..6u64 { if faults[fi] > mx { mx = faults[fi] } }
-                            let comb = g + mx
-                            if comb > best_comb || (comb == best_comb && g > best_good) {
-                                best_comb = comb
-                                best_good = g
-                                best_faults = faults
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (best_comb, best_good, best_faults)
+    (out, face_res)
 }
 
 /// Rotate raw 54-sticker LAB array to match a given `[r0..r5]` face rotation vector.
@@ -297,28 +294,62 @@ priv fn rotate_raw_labs(raw_labs: [Lab; 54], rots: [u64; 6]) -> [Lab; 54] {
     out
 }
 
+priv fn rotate_raw_confs(confs: [f32; 54], rots: [u64; 6]) -> [f32; 54] {
+    let out = confs
+    for f in 0..6u64 {
+        let t = rots[f] % 4u64
+        if t == 0u64 { continue }
+        let base = f * 9u64
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                let (nr, nc) = match t {
+                    1u64 => (c, 2u64 - r)
+                    2u64 => (2u64 - r, 2u64 - c)
+                    _    => (2u64 - c, r)
+                }
+                out[base + nr * 3u64 + nc] = confs[base + r * 3u64 + c]
+            }
+        }
+    }
+    out
+}
+
 /// Strictly confidence-bounded borderline 2-sticker swap check:
-/// ONLY swaps two non-center stickers if doing so makes the cube 100% mathematically valid AND
-/// their raw CIELAB delta-cost is genuinely small (e.g. shadowed Red/Orange pair — NEVER falsifies confident colors!).
-priv fn try_confident_borderline_swap(fc: bloodcube.cube.FaceletCube, oriented_labs: [Lab; 54]) -> Option<bloodcube.cube.FaceletCube> {
+/// Returns `(Option<FaceletCube>, best_delta)` using confidence-weighted CIEDE2000^2 delta,
+/// so genuinely ambiguous Red/Orange or glared sticker pairs resolve cleanly while confident
+/// distinct colors are NEVER falsified!
+priv fn find_best_borderline_swap(
+    fc: bloodcube.cube.FaceletCube,
+    oriented_labs: [Lab; 54],
+    oriented_confs: [f32; 54],
+    max_delta: f32,
+) -> (Option<bloodcube.cube.FaceletCube>, f32) {
     let centers: [Lab; 6] = [Lab {}; 6]
     for f in 0..6u64 { centers[f] = oriented_labs[f * 9u64 + 4u64] }
 
-    let best_delta: f32 = 900.0 // Strict max perceptual delta-cost^2 (rejects any non-ambiguous swap!)
+    // Precompute 48*6 weighted distances once (< 3 us!) instead of inside O(48^2) pair loop
+    let wdist: [[f32; 6]; 54] = [[0.0; 6]; 54]
+    for i in 0..54u64 {
+        if (i % 9u64) == 4u64 { continue }
+        let wt = 0.25 + 0.75 * (if oriented_confs[i] < 0.05 { 0.05 } else if oriented_confs[i] > 1.0 { 1.0 } else { oriented_confs[i] })
+        for c in 0..6u64 {
+            let d = cube_color_dist(oriented_labs[i], centers[c])
+            wdist[i][c] = d * d * wt
+        }
+    }
+
+    let best_delta = max_delta
     let best_cube: Option<bloodcube.cube.FaceletCube> = .None
 
     for i in 0..54u64 {
         if (i % 9u64) == 4u64 { continue }
         let ci = fc.s[i].to_u64()
-        let di_self = lab_dist_sq(oriented_labs[i], centers[ci])
+        let di_self = wdist[i][ci]
         for j in (i + 1u64)..54u64 {
             if (j % 9u64) == 4u64 { continue }
             let cj = fc.s[j].to_u64()
             if ci == cj { continue }
-            let dj_self = lab_dist_sq(oriented_labs[j], centers[cj])
-            let di_new = lab_dist_sq(oriented_labs[i], centers[cj])
-            let dj_new = lab_dist_sq(oriented_labs[j], centers[ci])
-            let delta = (di_new + dj_new) - (di_self + dj_self)
+            let delta = (wdist[i][cj] + wdist[j][ci]) - (di_self + wdist[j][cj])
             if delta >= best_delta { continue }
 
             let cand = fc
@@ -330,138 +361,430 @@ priv fn try_confident_borderline_swap(fc: bloodcube.cube.FaceletCube, oriented_l
             }
         }
     }
-    best_cube
+    (best_cube, best_delta)
 }
 
-/// Exact 6! min-cost matching from 6 captured center LABs to canonical Western faces `[U, R, F, D, L, B]`.
-pub fn match_centers_to_canonical(slot_centers: [Lab; 6]) -> [u64; 6] {
-    let refs = default_anchors()
-    let best_perm: [u64; 6] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
-    let best_cost: f32 = 1e30
+/// Pass-2a full unpruned 4^6 consistency alignment + global-minimum confidence-bounded borderline swap!
+/// Checks every rotation scoring >= 16/20 (at most 2 broken pieces, or 4 under symmetric duplicate
+/// marking) and returns the GLOBAL minimum perceptual delta rather than greedy first-hit!
+priv fn search_borderline_swap_best(
+    base: bloodcube.cube.FaceletCube,
+    ordered_labs: [Lab; 54],
+    ordered_confs: [f32; 54],
+    corner_lut: [u8; 216],
+    cur_best_delta: f32,
+) -> (Option<bloodcube.cube.FaceletCube>, f32) {
+    let best_delta = cur_best_delta
+    let best_cube: Option<bloodcube.cube.FaceletCube> = .None
 
-    for a in 0..6u64 {
-        let ca = lab_dist_sq(slot_centers[a], refs[0u64])
-        if ca >= best_cost { continue }
-        for b in 0..6u64 {
-            if b == a { continue }
-            let cb = ca + lab_dist_sq(slot_centers[b], refs[1u64])
-            if cb >= best_cost { continue }
-            for c in 0..6u64 {
-                if c == a || c == b { continue }
-                let cc = cb + lab_dist_sq(slot_centers[c], refs[2u64])
-                if cc >= best_cost { continue }
-                for d in 0..6u64 {
-                    if d == a || d == b || d == c { continue }
-                    let cd = cc + lab_dist_sq(slot_centers[d], refs[3u64])
-                    if cd >= best_cost { continue }
-                    for e in 0..6u64 {
-                        if e == a || e == b || e == c || e == d { continue }
-                        let ce = cd + lab_dist_sq(slot_centers[e], refs[4u64])
-                        if ce >= best_cost { continue }
-                        let f = 15u64 - a - b - c - d - e
-                        let total = ce + lab_dist_sq(slot_centers[f], refs[5u64])
-                        if total < best_cost {
-                            best_cost = total
-                            best_perm = [a, b, c, d, e, f]
+    for r0 in 0..4u64 {
+        let f0 = rotate_face_stickers(base, 0u64, r0)
+        for r1 in 0..4u64 {
+            let f1 = rotate_face_stickers(f0, 1u64, r1)
+            for r2 in 0..4u64 {
+                let f2 = rotate_face_stickers(f1, 2u64, r2)
+                for r3 in 0..4u64 {
+                    let f3 = rotate_face_stickers(f2, 3u64, r3)
+                    for r4 in 0..4u64 {
+                        let f4 = rotate_face_stickers(f3, 4u64, r4)
+                        for r5 in 0..4u64 {
+                            let cand = rotate_face_stickers(f4, 5u64, r5)
+                            let (g, _) = score_cube_consistency(cand, corner_lut)
+                            if g >= 16u64 {
+                                let rots = [r0, r1, r2, r3, r4, r5]
+                                let ol = rotate_raw_labs(ordered_labs, rots)
+                                let oc = rotate_raw_confs(ordered_confs, rots)
+                                let (sol_opt, d) = find_best_borderline_swap(cand, ol, oc, best_delta)
+                                if sol_opt is .Some(sol) && d < best_delta {
+                                    best_delta = d
+                                    best_cube = .Some(sol)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    best_perm
+    (best_cube, best_delta)
 }
 
-/// Fast exact check (Pass 1) for a given center permutation (canonical + mirrored chirality).
-priv fn try_exact_with_perm(slot_labs: [Lab; 54], perm: [u64; 6]) -> (Option<bloodcube.cube.FaceletCube>, bloodcube.cube.FaceletCube, [Lab; 54]) {
-    let ordered: [Lab; 54] = [Lab {}; 54]
-    for f in 0..6u64 {
-        let src_slot = perm[f]
-        for i in 0..9u64 { ordered[f * 9u64 + i] = slot_labs[src_slot * 9u64 + i] }
-    }
-    let base = bloodcube.cube.FaceletCube { s: classify_all_calibrated(ordered) }
-
-    if search_rotations_exact(base) is .Some(sol) {
-        return (.Some(sol), base, ordered)
-    }
-    let mir = mirror_all_faces(base)
-    if search_rotations_exact(mir) is .Some(sol) {
-        return (.Some(sol), base, ordered)
-    }
-    (.None, base, ordered)
-}
-
-/// Verify and reconstruct a 6-side scan with ZERO falsification!
-/// - Tests canonical 6! center match PLUS warm-lamp Red<->Orange & White<->Yellow center pair swaps.
-/// - Returns `.Verified { cube }` ONLY when all 54 stickers pass full Rubik's cube group validation.
-/// - Otherwise runs unpruned 4^6 alignment (even if U/R/F is corrupt!) to resolve genuinely borderline
-///   shadowed pairs or pinpoint the exact corrupted slot (`suspect_slot`).
-pub fn reconstruct_verified_cube(slot_labs: [Lab; 54]) -> ReconstructResult {
-    let centers: [Lab; 6] = [Lab {}; 6]
-    for s in 0..6u64 { centers[s] = slot_labs[s * 9u64 + 4u64] }
-    let p0 = match_centers_to_canonical(centers)
-
-    let perms: [[u64; 6]; 4] = [
-        p0,
-        [p0[0u64], p0[4u64], p0[2u64], p0[3u64], p0[1u64], p0[5u64]], // Swap R<->L (Orange<->Red)
-        [p0[3u64], p0[1u64], p0[2u64], p0[0u64], p0[4u64], p0[5u64]], // Swap U<->D (Yellow<->White)
-        [p0[3u64], p0[4u64], p0[2u64], p0[0u64], p0[1u64], p0[5u64]], // Swap both
-    ]
-
-    // Pass 1: Fast exact check across all 4 center perms (< 0.15ms on normal valid scans!)
-    let bases: [bloodcube.cube.FaceletCube; 4] = [bloodcube.cube.FaceletCube.solved(); 4]
-    let ordereds: [[Lab; 54]; 4] = [[Lab {}; 54]; 4]
-    for k in 0..4u64 {
-        let (res, base, ordered) = try_exact_with_perm(slot_labs, perms[k])
-        if res is .Some(cube) {
-            return .Verified { cube }
-        }
-        bases[k] = base
-        ordereds[k] = ordered
-    }
-
-    // Pass 2a (only reached on borderline shadow or genuinely corrupt face):
-    // Try strictly confidence-bounded borderline 2-sticker swap on all >= 18/20 consistent rotations!
-    for k in 0..4u64 {
-        if search_borderline_swap_all_rots(bases[k], ordereds[k]) is .Some(cube) {
-            return .Verified { cube }
-        }
-    }
-
-    // Pass 2b: Pinpoint WHICH single face is corrupted using unconstrained nearest-center colors
-    // (avoids SPFA cross-face spillover so all 5 innocent faces stay 100% pure!).
+/// Full unpruned 4^6 alignment on pure nearest-center colors to pinpoint WHICH 1 face is corrupt!
+/// Maximizes `g + max_fault` (equals 20 iff EVERY broken piece touches ONE single face), tie-broken by `g`.
+priv fn align_best_faults(base: bloodcube.cube.FaceletCube, corner_lut: [u8; 216]) -> (u64, u64, [u64; 6]) {
     let best_comb: u64 = 0u64
     let best_good: u64 = 0u64
     let best_faults: [u64; 6] = [0u64; 6]
-    let best_perm = p0
 
-    for k in 0..4u64 {
-        let pure_fc = bloodcube.cube.FaceletCube { s: classify_nearest_centers(ordereds[k]) }
-        let (comb, good, faults) = align_best_faults(pure_fc)
-        if k == 0u64 || comb > best_comb || (comb == best_comb && good > best_good) {
-            best_comb = comb
-            best_good = good
-            best_faults = faults
-            best_perm = perms[k]
+    for r0 in 0..4u64 {
+        let f0 = rotate_face_stickers(base, 0u64, r0)
+        for r1 in 0..4u64 {
+            let f1 = rotate_face_stickers(f0, 1u64, r1)
+            for r2 in 0..4u64 {
+                let f2 = rotate_face_stickers(f1, 2u64, r2)
+                for r3 in 0..4u64 {
+                    let f3 = rotate_face_stickers(f2, 3u64, r3)
+                    for r4 in 0..4u64 {
+                        let f4 = rotate_face_stickers(f3, 4u64, r4)
+                        for r5 in 0..4u64 {
+                            let cand = rotate_face_stickers(f4, 5u64, r5)
+                            let (g, faults) = score_cube_consistency(cand, corner_lut)
+                            let mx: u64 = 0u64
+                            for fi in 0..6u64 { if faults[fi] > mx { mx = faults[fi] } }
+                            let comb = g + mx
+                            if comb > best_comb || (comb == best_comb && g > best_good) {
+                                best_comb = comb
+                                best_good = g
+                                best_faults = faults
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (best_comb, best_good, best_faults)
+}
+
+/// Exact 6! min-cost matching from 6 captured center LABs to canonical Western faces `[U, R, F, D, L, B]`
+/// using cube-tuned CIEDE2000^2.
+pub fn match_centers_to_canonical(slot_centers: [Lab; 6]) -> [u64; 6] {
+    let (top_p, _) = build_candidate_perms(slot_centers)
+    top_p[0u64]
+}
+
+/// Collect up to 8 candidate center permutations: always includes `[p0, swap(R,L), swap(U,D), swap(both)]`
+/// PLUS the next-lowest-cost permutations from `6!` (covers Yellow<->Orange or Green<->Blue cast swaps!).
+priv fn build_candidate_perms(slot_centers: [Lab; 6]) -> ([[u64; 6]; 8], u64) {
+    let refs = default_anchors()
+    let cost_mat: [[f32; 6]; 6] = [[0.0; 6]; 6]
+    for s in 0..6u64 {
+        for f in 0..6u64 {
+            let d = cube_color_dist(slot_centers[s], refs[f])
+            cost_mat[s][f] = d * d
+        }
+    }
+    let top_p: [[u64; 6]; 8] = [[0u64, 1u64, 2u64, 3u64, 4u64, 5u64]; 8]
+    let top_c: [f32; 8] = [1e30; 8]
+    let n_top: u64 = 0u64
+
+    for a in 0..6u64 {
+        let ca = cost_mat[a][0u64]
+        if n_top == 8u64 && ca >= top_c[7u64] { continue }
+        for b in 0..6u64 {
+            if b == a { continue }
+            let cb = ca + cost_mat[b][1u64]
+            if n_top == 8u64 && cb >= top_c[7u64] { continue }
+            for c in 0..6u64 {
+                if c == a || c == b { continue }
+                let cc = cb + cost_mat[c][2u64]
+                if n_top == 8u64 && cc >= top_c[7u64] { continue }
+                for d in 0..6u64 {
+                    if d == a || d == b || d == c { continue }
+                    let cd = cc + cost_mat[d][3u64]
+                    if n_top == 8u64 && cd >= top_c[7u64] { continue }
+                    for e in 0..6u64 {
+                        if e == a || e == b || e == c || e == d { continue }
+                        let ce = cd + cost_mat[e][4u64]
+                        if n_top == 8u64 && ce >= top_c[7u64] { continue }
+                        let f = 15u64 - a - b - c - d - e
+                        let total = ce + cost_mat[f][5u64]
+                        if n_top < 8u64 || total < top_c[7u64] {
+                            let pos = if n_top < 8u64 { n_top } else { 7u64 }
+                            if n_top < 8u64 { n_top += 1u64 }
+                            let p_cur: [u64; 6] = [a, b, c, d, e, f]
+                            top_c[pos] = total
+                            top_p[pos] = p_cur
+                            let k = pos
+                            while k > 0u64 && top_c[k] < top_c[k - 1u64] {
+                                let tc = top_c[k]; top_c[k] = top_c[k - 1u64]; top_c[k - 1u64] = tc
+                                let tp = top_p[k]; top_p[k] = top_p[k - 1u64]; top_p[k - 1u64] = tp
+                                k -= 1u64
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // Identify the single captured slot with the most broken corner & edge constraints!
+    // Ensure classic warm-lamp swaps of `p0` (R<->L, U<->D, both) are always present!
+    let p0 = top_p[0u64]
+    let must: [[u64; 6]; 3] = [
+        [p0[0u64], p0[4u64], p0[2u64], p0[3u64], p0[1u64], p0[5u64]],
+        [p0[3u64], p0[1u64], p0[2u64], p0[0u64], p0[4u64], p0[5u64]],
+        [p0[3u64], p0[4u64], p0[2u64], p0[0u64], p0[1u64], p0[5u64]],
+    ]
+    let replace_at: u64 = 7u64
+    for m in must {
+        let present = for k in 0..n_top {
+            if top_p[k][0u64] == m[0u64] && top_p[k][1u64] == m[1u64] && top_p[k][2u64] == m[2u64] &&
+               top_p[k][3u64] == m[3u64] && top_p[k][4u64] == m[4u64] && top_p[k][5u64] == m[5u64] {
+                break true
+            }
+        } else { false }
+        if !present && replace_at >= 4u64 {
+            top_p[replace_at] = m
+            replace_at -= 1u64
+        }
+    }
+    (top_p, n_top)
+}
+
+/// Anti-falsification guard: rejects SPFA `6x8` flow assignments that had to force a confident
+/// sticker onto a perceptually unrelated color (e.g. mapping clean Green to Yellow just to balance
+/// counts on a corrupted solved face!). Allows genuinely borderline pairs & low-confidence glared tiles.
+priv fn spfa_assignment_plausible(
+    assigned: [u8; 54],
+    ordered_labs: [Lab; 54],
+    ordered_confs: [f32; 54],
+) -> bool {
+    let centers: [Lab; 6] = [Lab {}; 6]
+    for f in 0..6u64 { centers[f] = ordered_labs[f * 9u64 + 4u64] }
+    let forced_bad: u64 = 0u64
+    for i in 0..54u64 {
+        if (i % 9u64) == 4u64 { continue }
+        if ordered_confs[i] < 0.40 { continue }
+        let c = assigned[i].to_u64()
+        let d_asg = cube_color_dist(ordered_labs[i], centers[c])
+        if d_asg <= 16.0 { continue }
+        let d_min: f32 = 1e30
+        for k in 0..6u64 {
+            let dk = cube_color_dist(ordered_labs[i], centers[k])
+            if dk < d_min { d_min = dk }
+        }
+        let excess = d_asg - d_min
+        if excess > 26.0 { return false }
+        if excess > 16.0 { forced_bad += 1u64 }
+    }
+    forced_bad <= 2u64
+}
+
+/// Fast exact check (Pass 1) for a given center permutation (canonical + mirrored chirality).
+priv fn try_exact_with_perm(
+    slot_labs: [Lab; 54],
+    slot_confs: [f32; 54],
+    perm: [u64; 6],
+) -> (Option<(bloodcube.cube.FaceletCube, bool)>, bloodcube.cube.FaceletCube, [Lab; 54], [f32; 54]) {
+    let ordered: [Lab; 54] = [Lab {}; 54]
+    let ord_confs: [f32; 54] = [1.0; 54]
+    for f in 0..6u64 {
+        let src_slot = perm[f]
+        for i in 0..9u64 {
+            ordered[f * 9u64 + i] = slot_labs[src_slot * 9u64 + i]
+            ord_confs[f * 9u64 + i] = slot_confs[src_slot * 9u64 + i]
+        }
+    }
+    let assigned = classify_all_weighted(ordered, ord_confs)
+    let base = bloodcube.cube.FaceletCube { s: assigned }
+
+    if !spfa_assignment_plausible(assigned, ordered, ord_confs) {
+        return (.None, base, ordered, ord_confs)
+    }
+
+    if search_rotations_exact(base) is .Some(sol) {
+        return (.Some((sol, false)), base, ordered, ord_confs)
+    }
+    let mir = mirror_all_faces(base)
+    if search_rotations_exact(mir) is .Some(sol) {
+        return (.Some((sol, true)), base, ordered, ord_confs)
+    }
+    (.None, base, ordered, ord_confs)
+}
+
+/// Detailed 6-side cube reconstructor with Bradford white-balance adaptation, confidence-weighted SPFA,
+/// canonical + mirrored chirality across BOTH Pass 1 and Pass 2, global-minimum borderline swap,
+/// physical parity error detection, and residual/confidence tie-breaking on corrupt-face attribution!
+pub fn reconstruct_verified_cube_detailed(
+    slot_labs: [Lab; 54],
+    slot_confs: [f32; 54],
+    slot_quality: [f32; 6],
+    wb: WhiteBalance,
+) -> ReconstructDiagnostic {
+    let conf_sum: f32 = 0.0
+    for i in 0..54u64 { conf_sum += slot_confs[i] }
+    let avg_conf = conf_sum / 54.0
+
+    // Auto-estimate Bradford white balance from the 6 centers when caller didn't supply one
+    let raw_centers: [Lab; 6] = [Lab {}; 6]
+    for s in 0..6u64 { raw_centers[s] = slot_labs[s * 9u64 + 4u64] }
+    let eff_wb = if wb.valid {
+        wb
+    } else {
+        let est = estimate_white_balance_from_labs(raw_centers, 6u64)
+        let dev = abs_f32_r(est.r_gain - 1.0) + abs_f32_r(est.g_gain - 1.0) + abs_f32_r(est.b_gain - 1.0)
+        if est.valid && dev > 0.14 { est } else { WhiteBalance {} }
+    }
+
+    let adapted_labs: [Lab; 54] = [Lab {}; 54]
+    if eff_wb.valid {
+        for i in 0..54u64 { adapted_labs[i] = adapt_lab_wb(slot_labs[i], eff_wb) }
+    } else {
+        for i in 0..54u64 { adapted_labs[i] = slot_labs[i] }
+    }
+
+    let centers: [Lab; 6] = [Lab {}; 6]
+    for s in 0..6u64 { centers[s] = adapted_labs[s * 9u64 + 4u64] }
+    let (perms, n_perms) = build_candidate_perms(centers)
+
+    // Pass 1: Fast exact check across top-8 center perms (canonical + mirrored)
+    let bases: [bloodcube.cube.FaceletCube; 8] = [bloodcube.cube.FaceletCube.solved(); 8]
+    let ordereds: [[Lab; 54]; 8] = [[Lab {}; 54]; 8]
+    let ord_confs_all: [[f32; 54]; 8] = [[1.0; 54]; 8]
+
+    for k in 0..n_perms {
+        let (res, base, ordered, ord_c) = try_exact_with_perm(adapted_labs, slot_confs, perms[k])
+        if res is .Some((cube, is_mir)) {
+            return ReconstructDiagnostic {
+                result: .Verified { cube }
+                reason: .None
+                consistency_score: 20u64
+                mirrored: is_mir
+                avg_confidence: avg_conf
+            }
+        }
+        bases[k] = base
+        ordereds[k] = ordered
+        ord_confs_all[k] = ord_c
+    }
+
+    let corner_lut = build_corner_lut()
+    let p2_limit = if n_perms < 4u64 { n_perms } else { 4u64 }
+
+    // Pass 2a: Global-minimum confidence-bounded borderline 2-sticker swap (BOTH canonical AND mirrored!)
+    let best_swap_delta: f32 = 420.0 // Strict max CIEDE2000^2 weighted delta (borderline ~300 vs confident ~1060+!)
+    let best_swap_cube: Option<bloodcube.cube.FaceletCube> = .None
+    let best_swap_mir = false
+
+    for k in 0..p2_limit {
+        if !spfa_assignment_plausible(bases[k].s, ordereds[k], ord_confs_all[k]) {
+            continue
+        }
+        let (c_opt, cd) = search_borderline_swap_best(bases[k], ordereds[k], ord_confs_all[k], corner_lut, best_swap_delta)
+        if c_opt is .Some(sol) && cd < best_swap_delta {
+            best_swap_delta = cd
+            best_swap_cube = .Some(sol)
+            best_swap_mir = false
+        }
+        let mir_base = mirror_all_faces(bases[k])
+        let mir_labs = mirror_all_labs(ordereds[k])
+        let mir_confs = mirror_all_confs(ord_confs_all[k])
+        let (m_opt, md) = search_borderline_swap_best(mir_base, mir_labs, mir_confs, corner_lut, best_swap_delta)
+        if m_opt is .Some(sol) && md < best_swap_delta {
+            best_swap_delta = md
+            best_swap_cube = .Some(sol)
+            best_swap_mir = true
+        }
+    }
+    if best_swap_cube is .Some(cube) {
+        return ReconstructDiagnostic {
+            result: .Verified { cube }
+            reason: .None
+            consistency_score: 20u64
+            mirrored: best_swap_mir
+            avg_confidence: avg_conf
+        }
+    }
+
+    // Pass 2b: Corrupt-face attribution using unconstrained nearest-center colors (canonical + mirrored!)
+    let best_comb: u64 = 0u64
+    let best_good: u64 = 0u64
+    let best_faults: [u64; 6] = [0u64; 6]
+    let best_res: [f32; 6] = [0.0; 6]
+    let best_perm = perms[0u64]
+    let best_mir = false
+    let have_best = false
+
+    for k in 0..p2_limit {
+        let (pure_s, face_res) = classify_nearest_centers(ordereds[k])
+        let pure_fc = bloodcube.cube.FaceletCube { s: pure_s }
+        let (comb, good, faults) = align_best_faults(pure_fc, corner_lut)
+        if !have_best || comb > best_comb || (comb == best_comb && good > best_good) {
+            have_best = true
+            best_comb = comb; best_good = good; best_faults = faults
+            best_res = face_res; best_perm = perms[k]; best_mir = false
+        }
+        let mir_pure = mirror_all_faces(pure_fc)
+        let (mcomb, mgood, mfaults) = align_best_faults(mir_pure, corner_lut)
+        if mcomb > best_comb || (mcomb == best_comb && mgood > best_good) {
+            best_comb = mcomb; best_good = mgood; best_faults = mfaults
+            best_res = face_res; best_perm = perms[k]; best_mir = true
+        }
+    }
+
+    // Compute per-slot min confidence to break single-sticker ties & detect glare causes
+    let slot_min_conf: [f32; 6] = [1.0; 6]
+    for s in 0..6u64 {
+        let mc: f32 = 1.0
+        for i in 0..9u64 {
+            let c = slot_confs[s * 9u64 + i]
+            if c < mc { mc = c }
+        }
+        slot_min_conf[s] = mc
+    }
+
+    // Detect Physical Parity Error: all 20 pieces locally legal & unique (0 piece faults), yet global parity failed!
+    let max_fault: u64 = 0u64
+    for f in 0..6u64 { if best_faults[f] > max_fault { max_fault = best_faults[f] } }
+
+    if best_good == 20u64 && max_fault == 0u64 {
+        // Blame lowest-confidence/quality slot for re-check, and flag explicit `.PhysicalParity`!
+        let weak_slot: u64 = 0u64
+        let weak_score: f32 = 1e9
+        for s in 0..6u64 {
+            let sc = slot_min_conf[s] * 0.6 + slot_quality[s] * 0.4
+            if sc < weak_score { weak_score = sc; weak_slot = s }
+        }
+        return ReconstructDiagnostic {
+            result: .NeedsMore { suspect_slot: weak_slot }
+            reason: .PhysicalParity
+            consistency_score: 20u64
+            mirrored: best_mir
+            avg_confidence: avg_conf
+        }
+    }
+
+    // Pick suspect face: highest fault count; break ties by highest color residual, then lowest conf/quality!
     let worst_face: u64 = 0u64
     let worst_f: u64 = 0u64
+    let worst_tie: f32 = -1e9
     for f in 0..6u64 {
-        if best_faults[f] > worst_f {
+        let slot = best_perm[f]
+        let tie_score = best_res[f] + (1.0 - slot_min_conf[slot]) * 25.0 + (1.0 - slot_quality[slot]) * 10.0
+        if best_faults[f] > worst_f || (best_faults[f] == worst_f && tie_score > worst_tie) {
             worst_f = best_faults[f]
+            worst_tie = tie_score
             worst_face = f
         }
     }
-    .NeedsMore { suspect_slot: best_perm[worst_face] }
+    let suspect_slot = best_perm[worst_face]
+    let reason: SuspectReason = if slot_min_conf[suspect_slot] < 0.55 {
+        .GlareOrBlur
+    } else if best_good >= 18u64 {
+        .AmbiguousColor
+    } else {
+        .CorruptFace
+    }
+
+    ReconstructDiagnostic {
+        result: .NeedsMore { suspect_slot }
+        reason
+        consistency_score: best_good
+        mirrored: best_mir
+        avg_confidence: avg_conf
+    }
+}
+
+/// Backwards-compatible 6-side verifier wrapper returning `ReconstructResult`.
+pub fn reconstruct_verified_cube(slot_labs: [Lab; 54]) -> ReconstructResult {
+    reconstruct_verified_cube_detailed(slot_labs, [1.0; 54], [0.85; 6], WhiteBalance {}).result
 }
 
 /// Continuous Self-Healing 6-Face Evidence Pool!
-/// - Averages multi-frame LABs during each steady hold to kill webcam grain & LED flicker.
-/// - NEVER stops at 6 if the cube isn't verified yet: keeps refining ANY re-shown face
-///   (and auto-merges duplicate split slots whenever a missing 6th color appears!).
+/// - Zero-alloc inline ring buffer discards warmup blur and performs per-sticker trimmed
+///   confidence-weighted LAB averaging against a frozen anchor (no slow-rotation EMA drift!).
+/// - Tracks adaptive Bradford white balance (`wb`), lock guidance (`lock_state`), per-sticker
+///   confidence (`confs`), post-lock cooldown hysteresis, and 2-frame miss-grace.
 pub struct FaceEvidencePool {
     pub count: u64 = 0u64
     pub labs: [Lab; 54] = [Lab {}; 54]
@@ -470,30 +793,56 @@ pub struct FaceEvidencePool {
     pub canonical_color: [u8; 6] = [255u8; 6]
     pub suspect_slot: u64 = 255u64 // 0..5 if 6 sides captured but 1 side needs a cleaner glance!
 
-    // Multi-frame steady averaging accumulator (kills sensor noise before committing!)
+    // Legacy / steady accumulator fields (kept public for compatibility)
     pub acc_lab: [Lab; 9] = [Lab {}; 9]
     pub acc_ref: [Lab; 9] = [Lab {}; 9]
     pub acc_q_sum: f32 = 0.0
     pub acc_count: u64 = 0u64
+
+    // Additive Wave-2 diagnostic, confidence, WB, and ring-buffer state
+    pub confs: [f32; 54] = [1.0; 54]
+    pub wb: WhiteBalance = WhiteBalance {}
+    pub lock_state: LockHint = .Searching
+    pub last_confidence: f32 = 0.0
+    pub suspect_reason: SuspectReason = .None
+    pub cooldown_frames: u64 = 0u64
+    pub miss_grace: u64 = 0u64
+
+    pub acc_ring_lab: [[Lab; 9]; 9] = [[Lab {}; 9]; 9]
+    pub acc_ring_conf: [[f32; 9]; 9] = [[1.0; 9]; 9]
+    pub acc_ring_q: [f32; 9] = [0.0; 9]
+    pub acc_warmup_done: bool = false
+    pub last_committed_center: Lab = Lab {}
+    pub has_last_committed: bool = false
 }
 
 pub fn FaceEvidencePool.clear(mut p: FaceEvidencePool) {
     p.count = 0u64
     p.quality = [0.0; 6]
     p.canonical_color = [255u8; 6]
+    p.confs = [1.0; 54]
+    p.wb = WhiteBalance {}
     p.suspect_slot = 255u64
-    p.acc_count = 0u64
-    p.acc_q_sum = 0.0
+    p.suspect_reason = .None
+    p.lock_state = .Searching
+    p.last_confidence = 0.0
+    p.cooldown_frames = 0u64
+    p.miss_grace = 0u64
+    p.has_last_committed = false
+    p.reset_streak()
 }
 
 pub fn FaceEvidencePool.reset_streak(mut p: FaceEvidencePool) {
     p.acc_count = 0u64
     p.acc_q_sum = 0.0
+    p.acc_warmup_done = false
+    p.miss_grace = 0u64
 }
 
 pub fn FaceEvidencePool.progress(p: FaceEvidencePool, target: u64) -> f32 {
     if target == 0u64 { return 0.0 }
-    let v = p.acc_count.to_f32() / target.to_f32()
+    let eff = if target > 9u64 { 9u64 } else { target }
+    let v = p.acc_count.to_f32() / eff.to_f32()
     if v > 1.0 { 1.0 } else { v }
 }
 
@@ -511,21 +860,23 @@ pub fn FaceEvidencePool.live_anchors(p: FaceEvidencePool) -> ([Lab; 6], [bool; 6
     (anchors, cal)
 }
 
-priv fn guess_canonical_color(center_lab: Lab) -> u8 {
+priv fn guess_canonical_color(center_lab: Lab, wb: WhiteBalance) -> u8 {
+    let adapted = adapt_lab_wb(center_lab, wb)
     let refs = default_anchors()
     let bc: u8 = 0u8
     let bd: f32 = 1e30
     for c in 0..6u64 {
-        let d = center_match_dist(center_lab, refs[c])
+        let d = center_match_dist(adapted, refs[c])
         if d < bd { bd = d; bc = c.to_u8() }
     }
     bc
 }
 
 /// Assign distinct canonical display colors across all currently captured slots (`0..p.count`)
-/// using illumination-invariant `center_match_dist` so progress dots never show duplicate hues.
+/// using WB-adapted illumination-invariant `center_match_dist` so progress dots never show duplicate hues.
 priv fn relabel_canonical_colors(mut p: FaceEvidencePool) {
     if p.count == 0u64 { return }
+    p.wb = estimate_white_balance_from_labs(p.centers, p.count)
     let refs = default_anchors()
     let used_s: [bool; 6] = [false; 6]
     let used_c: [bool; 6] = [false; 6]
@@ -535,9 +886,10 @@ priv fn relabel_canonical_colors(mut p: FaceEvidencePool) {
         let bd: f32 = 1e30
         for s in 0..p.count {
             if used_s[s] { continue }
+            let adapted = adapt_lab_wb(p.centers[s], p.wb)
             for c in 0..6u64 {
                 if used_c[c] { continue }
-                let d = center_match_dist(p.centers[s], refs[c])
+                let d = center_match_dist(adapted, refs[c])
                 if d < bd {
                     bd = d
                     bs = s
@@ -551,10 +903,10 @@ priv fn relabel_canonical_colors(mut p: FaceEvidencePool) {
     }
 }
 
-/// Find existing slot matching `center_lab` using illumination-invariant chromaticity distance!
+/// Find existing slot matching `center_lab` using smooth illumination-invariant chromaticity distance!
 pub fn FaceEvidencePool.matching_slot(p: FaceEvidencePool, center_lab: Lab) -> u64 {
     let best_i: u64 = 255u64
-    let best_d: f32 = 23.0
+    let best_d: f32 = 22.0
     for i in 0..p.count {
         let d = center_match_dist(p.centers[i], center_lab)
         if d < best_d {
@@ -565,19 +917,18 @@ pub fn FaceEvidencePool.matching_slot(p: FaceEvidencePool, center_lab: Lab) -> u
     best_i
 }
 
-/// Commit a clean averaged 9-sticker face into the pool!
-/// - New face (`count < 6`) -> appends to next slot.
-/// - Matching existing slot -> upgrades if suspect, higher quality, OR (when unverified at 6 sides)
-///   whenever the new steady face fixes verification or offers a meaningfully fresh view!
-/// - New 6th color when `count == 6` -> auto-merges the two closest duplicate slots!
-pub fn FaceEvidencePool.commit_face(mut p: FaceEvidencePool, labs9: [Lab; 9], quality: f32, force_replace: bool) -> bool {
+priv fn commit_face_with_conf(
+    mut p: FaceEvidencePool,
+    labs9: [Lab; 9],
+    confs9: [f32; 9],
+    quality: f32,
+    force_replace: bool,
+) -> bool {
     let existing = p.matching_slot(labs9[4u64])
     if existing < 6u64 {
         let is_suspect = existing == p.suspect_slot
         let should_replace = force_replace || is_suspect || quality > p.quality[existing] + 0.03
 
-        // When all 6 sides exist but the cube is STILL unverified, never get locked out by an earlier
-        // high-quality glared frame: test-check whether this clean re-scan immediately verifies!
         if !should_replace && p.count == 6u64 && p.suspect_slot < 6u64 {
             let max_diff: f32 = 0.0
             for i in 0..9u64 {
@@ -585,23 +936,35 @@ pub fn FaceEvidencePool.commit_face(mut p: FaceEvidencePool, labs9: [Lab; 9], qu
                 if d > max_diff { max_diff = d }
             }
             if max_diff > 4.0 {
-                let trial = p.labs
-                for i in 0..9u64 { trial[existing * 9u64 + i] = labs9[i] }
-                if reconstruct_verified_cube(trial) is .Verified { .. } {
+                if quality >= p.quality[existing] - 0.08 {
                     should_replace = true
-                } else if quality >= p.quality[existing] - 0.08 {
-                    should_replace = true
+                } else {
+                    let trial = p.labs
+                    let trial_c = p.confs
+                    for i in 0..9u64 {
+                        trial[existing * 9u64 + i] = labs9[i]
+                        trial_c[existing * 9u64 + i] = confs9[i]
+                    }
+                    if reconstruct_verified_cube_detailed(trial, trial_c, p.quality, p.wb).result is .Verified { .. } {
+                        should_replace = true
+                    }
                 }
             }
         }
 
         if should_replace {
-            for i in 0..9u64 { p.labs[existing * 9u64 + i] = labs9[i] }
+            for i in 0..9u64 {
+                p.labs[existing * 9u64 + i] = labs9[i]
+                p.confs[existing * 9u64 + i] = confs9[i]
+            }
             p.centers[existing] = labs9[4u64]
             p.quality[existing] = quality
-            p.canonical_color[existing] = guess_canonical_color(labs9[4u64])
+            p.canonical_color[existing] = guess_canonical_color(labs9[4u64], p.wb)
             relabel_canonical_colors(mut p)
-            if is_suspect { p.suspect_slot = 255u64 }
+            if is_suspect {
+                p.suspect_slot = 255u64
+                p.suspect_reason = .None
+            }
             p.reset_streak()
             return true
         }
@@ -611,17 +974,20 @@ pub fn FaceEvidencePool.commit_face(mut p: FaceEvidencePool, labs9: [Lab; 9], qu
 
     if p.count < 6u64 {
         let slot = p.count
-        for i in 0..9u64 { p.labs[slot * 9u64 + i] = labs9[i] }
+        for i in 0..9u64 {
+            p.labs[slot * 9u64 + i] = labs9[i]
+            p.confs[slot * 9u64 + i] = confs9[i]
+        }
         p.centers[slot] = labs9[4u64]
         p.quality[slot] = quality
-        p.canonical_color[slot] = guess_canonical_color(labs9[4u64])
+        p.canonical_color[slot] = guess_canonical_color(labs9[4u64], p.wb)
         p.count += 1u64
         relabel_canonical_colors(mut p)
         p.reset_streak()
         return true
     }
 
-    // Self-healing: all 6 slots were occupied, yet a BRAND-NEW distinct center color arrived!
+    // Self-healing: all 6 slots occupied, yet a BRAND-NEW distinct center color arrived!
     // Merge the two closest duplicate slots and replace the lower-quality one!
     let dup_a: u64 = 0u64; let dup_b: u64 = 1u64
     let min_pair_d: f32 = 1e30
@@ -635,73 +1001,229 @@ pub fn FaceEvidencePool.commit_face(mut p: FaceEvidencePool, labs9: [Lab; 9], qu
         }
     }
     let replace_slot = if p.quality[dup_a] < p.quality[dup_b] { dup_a } else { dup_b }
-    for i in 0..9u64 { p.labs[replace_slot * 9u64 + i] = labs9[i] }
+    for i in 0..9u64 {
+        p.labs[replace_slot * 9u64 + i] = labs9[i]
+        p.confs[replace_slot * 9u64 + i] = confs9[i]
+    }
     p.centers[replace_slot] = labs9[4u64]
     p.quality[replace_slot] = quality
-    p.canonical_color[replace_slot] = guess_canonical_color(labs9[4u64])
+    p.canonical_color[replace_slot] = guess_canonical_color(labs9[4u64], p.wb)
     relabel_canonical_colors(mut p)
     p.suspect_slot = 255u64
+    p.suspect_reason = .None
     p.reset_streak()
     true
 }
 
-/// Feed a detected face frame into the steady multi-frame averaging buffer.
-/// Returns `true` when a face commits (new side, suspect refresh, quality upgrade, or duplicate self-heal).
-pub fn FaceEvidencePool.observe(mut p: FaceEvidencePool, labs9: [Lab; 9], quality: f32, target_frames: u64) -> bool {
-    if p.acc_count == 0u64 {
-        p.acc_lab = labs9
-        p.acc_ref = labs9
-        p.acc_q_sum = quality
-        p.acc_count = 1u64
+/// Commit a clean averaged 9-sticker face into the pool (uniform confidence wrapper).
+pub fn FaceEvidencePool.commit_face(mut p: FaceEvidencePool, labs9: [Lab; 9], quality: f32, force_replace: bool) -> bool {
+    commit_face_with_conf(mut p, labs9, [1.0; 9], quality, force_replace)
+}
+
+/// Compute per-sticker trimmed, confidence-weighted LAB average across `n` ring-buffer frames.
+priv fn summarize_ring(p: FaceEvidencePool, n: u64) -> ([Lab; 9], [f32; 9], f32) {
+    let avg_labs: [Lab; 9] = [Lab {}; 9]
+    let avg_confs: [f32; 9] = [1.0; 9]
+    let trim: u64 = if n >= 5u64 { 1u64 } else { 0u64 }
+    let lo = trim
+    let hi = n - trim
+
+    for i in 0..9u64 {
+        let ord: [u64; 9] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64]
+        for a in 1..n {
+            let key = ord[a]
+            let key_l = p.acc_ring_lab[key][i].l
+            let j = a
+            while j > 0u64 && p.acc_ring_lab[ord[j - 1u64]][i].l > key_l {
+                ord[j] = ord[j - 1u64]
+                j -= 1u64
+            }
+            ord[j] = key
+        }
+        let w_sum: f32 = 0.0
+        let sl: f32 = 0.0; let sa: f32 = 0.0; let sb: f32 = 0.0
+        let sc: f32 = 0.0
+        for k in lo..hi {
+            let idx = ord[k]
+            let c = p.acc_ring_conf[idx][i]
+            let wt = if c < 0.05 { 0.05 } else { c }
+            let lb = p.acc_ring_lab[idx][i]
+            sl += lb.l * wt
+            sa += lb.a * wt
+            sb += lb.b * wt
+            sc += c
+            w_sum += wt
+        }
+        let inv_w = if w_sum > 1e-5 { 1.0 / w_sum } else { 1.0 }
+        let cnt = (hi - lo).to_f32()
+        avg_labs[i] = Lab { l: sl * inv_w, a: sa * inv_w, b: sb * inv_w }
+        avg_confs[i] = if cnt > 0.0 { sc / cnt } else { 1.0 }
+    }
+
+    // Trimmed mean quality across ring
+    let q_arr: [f32; 9] = [0.0; 9]
+    for k in 0..n { q_arr[k] = p.acc_ring_q[k] }
+    for a in 1..n {
+        let kq = q_arr[a]
+        let j = a
+        while j > 0u64 && q_arr[j - 1u64] > kq { q_arr[j] = q_arr[j - 1u64]; j -= 1u64 }
+        q_arr[j] = kq
+    }
+    let q_sum: f32 = 0.0
+    for k in lo..hi { q_sum += q_arr[k] }
+    let avg_q = if hi > lo { q_sum / (hi - lo).to_f32() } else { 0.0 }
+    (avg_labs, avg_confs, avg_q)
+}
+
+/// Unified high-precision live observation entry point for BOTH `pkg/app` (desktop) and `app/android`!
+/// - Rejects coasted frames (`det.is_coasted`), motion blur (`det.motion_px > 2.8`), extreme tilt
+///   (`det.tilt_ratio < 0.60`), severe glare, and low-light blur.
+/// - Discards 1 arrival warmup frame, checks stability against a FROZEN anchor (no EMA drift!),
+///   accumulates into the zero-alloc ring buffer, commits via trimmed confidence-weighted LAB average,
+///   and applies post-lock cooldown hysteresis + 2-frame miss-grace.
+pub fn FaceEvidencePool.observe_detected(
+    mut p: FaceEvidencePool,
+    det: DetectedFace,
+    mirrored: bool,
+    target_frames: u64,
+) -> bool {
+    if !det.found || !det.reading.valid {
+        if p.acc_count > 0u64 && p.miss_grace < 2u64 {
+            p.miss_grace += 1u64
+            return false
+        }
+        p.reset_streak()
+        p.cooldown_frames = 0u64
+        p.lock_state = if p.suspect_reason == .PhysicalParity {
+            .PhysicalParityError
+        } else if p.suspect_slot < 6u64 {
+            .NeedsRescan
+        } else {
+            .Searching
+        }
+        return false
+    }
+    p.miss_grace = 0u64
+
+    // Never poison the LAB ring with stale miss-frame coasting!
+    if det.is_coasted {
+        return false
+    }
+    if det.motion_px > 2.8 {
+        p.reset_streak()
+        p.lock_state = .TooFast
+        return false
+    }
+    if det.tilt_ratio < 0.60 {
+        p.reset_streak()
+        p.lock_state = .Tilted
+        return false
+    }
+    if det.glare_detected && det.reading.min_conf < 0.25 {
+        p.reset_streak()
+        p.lock_state = .Glare
+        return false
+    }
+    if det.quality < 0.45 {
+        p.reset_streak()
+        p.lock_state = .LowLight
         return false
     }
 
-    // Ensure all 9 stickers are physically steady across frames (no mid-turn motion blur!)
+    let reading = det.reading.unmirror(mirrored)
+
+    // Post-lock cooldown hysteresis prevents double-flashing while user still holds the same face!
+    if p.cooldown_frames > 0u64 {
+        if p.has_last_committed && center_match_dist(p.last_committed_center, reading.lab[4u64]) < 18.5 {
+            p.cooldown_frames -= 1u64
+            p.lock_state = .Locked
+            return false
+        }
+        p.cooldown_frames = 0u64
+    }
+
+    let existing = p.matching_slot(reading.lab[4u64])
+    let already = existing < 6u64 && existing != p.suspect_slot && !(p.count == 6u64 && p.suspect_slot < 6u64)
+
+    // Arrival warmup discard: capture frozen reference anchor on frame 0 without committing blur!
+    if !p.acc_warmup_done {
+        p.acc_ref = reading.lab
+        p.acc_lab = reading.lab
+        p.acc_count = 0u64
+        p.acc_q_sum = 0.0
+        p.acc_warmup_done = true
+        p.lock_state = if already { .AlreadyCaptured } else { .HoldSteady }
+        return false
+    }
+
+    // Frozen-anchor drift check (blocks slow-rotation drift that fools EMA!)
     let steady = for i in 0..9u64 {
-        if lab_dist(labs9[i], p.acc_ref[i]) > 14.0 {
+        if lab_dist(reading.lab[i], p.acc_ref[i]) > 14.0 {
             break false
         }
     } else {
         true
     }
-
     if !steady {
-        p.acc_lab = labs9
-        p.acc_ref = labs9
-        p.acc_q_sum = quality
-        p.acc_count = 1u64
+        p.acc_ref = reading.lab
+        p.acc_lab = reading.lab
+        p.acc_count = 0u64
+        p.acc_q_sum = 0.0
+        p.acc_warmup_done = true
+        p.lock_state = if already { .AlreadyCaptured } else { .HoldSteady }
         return false
     }
 
-    for i in 0..9u64 {
-        p.acc_lab[i] = Lab {
-            l: p.acc_lab[i].l + labs9[i].l
-            a: p.acc_lab[i].a + labs9[i].a
-            b: p.acc_lab[i].b + labs9[i].b
-        }
-        p.acc_ref[i] = Lab {
-            l: p.acc_ref[i].l * 0.70 + labs9[i].l * 0.30
-            a: p.acc_ref[i].a * 0.70 + labs9[i].a * 0.30
-            b: p.acc_ref[i].b * 0.70 + labs9[i].b * 0.30
-        }
-    }
-    p.acc_q_sum += quality
+    let eff_target = if target_frames == 0u64 { 1u64 } else if target_frames > 9u64 { 9u64 } else { target_frames }
+    let idx = if p.acc_count < 9u64 { p.acc_count } else { 8u64 }
+    p.acc_ring_lab[idx] = reading.lab
+    p.acc_ring_conf[idx] = reading.conf
+    p.acc_ring_q[idx] = det.quality
+    p.acc_q_sum += det.quality
     p.acc_count += 1u64
+    p.last_confidence = det.quality * (0.5 + 0.5 * reading.min_conf)
+    p.lock_state = if already { .AlreadyCaptured } else { .HoldSteady }
 
-    if p.acc_count >= target_frames {
-        let inv = 1.0 / p.acc_count.to_f32()
-        let avg_labs: [Lab; 9] = [Lab {}; 9]
-        for i in 0..9u64 {
-            avg_labs[i] = Lab {
-                l: p.acc_lab[i].l * inv
-                a: p.acc_lab[i].a * inv
-                b: p.acc_lab[i].b * inv
-            }
-        }
-        let avg_q = p.acc_q_sum * inv
-        return p.commit_face(avg_labs, avg_q, false)
+    if p.acc_count >= eff_target {
+        let n = if p.acc_count > 9u64 { 9u64 } else { p.acc_count }
+        let (avg_labs, avg_confs, avg_q) = summarize_ring(p, n)
+        let committed = commit_face_with_conf(mut p, avg_labs, avg_confs, avg_q, false)
+        p.last_committed_center = avg_labs[4u64]
+        p.has_last_committed = true
+        p.cooldown_frames = if committed { 10u64 } else { 8u64 }
+        p.lock_state = if committed { .Locked } else { .AlreadyCaptured }
+        return committed
     }
     false
+}
+
+/// Run full self-verifying 6-face reconstruction on the pool, updating `suspect_slot`,
+/// `suspect_reason`, `lock_state`, and `last_confidence` cleanly!
+pub fn FaceEvidencePool.verify(mut p: FaceEvidencePool) -> ReconstructDiagnostic {
+    if p.count < 6u64 {
+        return ReconstructDiagnostic {
+            result: .NeedsMore { suspect_slot: 255u64 }
+            reason: .None
+            consistency_score: 0u64
+            mirrored: false
+            avg_confidence: p.last_confidence
+        }
+    }
+    let diag = reconstruct_verified_cube_detailed(p.labs, p.confs, p.quality, p.wb)
+    p.last_confidence = diag.avg_confidence
+    match diag.result {
+        .Verified { .. } => {
+            p.suspect_slot = 255u64
+            p.suspect_reason = .None
+            p.lock_state = .Locked
+        }
+        .NeedsMore { suspect_slot } => {
+            p.suspect_slot = suspect_slot
+            p.suspect_reason = diag.reason
+            p.lock_state = if diag.reason == .PhysicalParity { .PhysicalParityError } else { .NeedsRescan }
+        }
+    }
+    diag
 }
 
 /// Remove a single captured slot so the user can manually clear and re-show that side.
@@ -709,15 +1231,23 @@ pub fn FaceEvidencePool.remove_slot(mut p: FaceEvidencePool, slot: u64) {
     if slot >= p.count { return }
     let last = p.count - 1u64
     if slot != last {
-        for i in 0..9u64 { p.labs[slot * 9u64 + i] = p.labs[last * 9u64 + i] }
+        for i in 0..9u64 {
+            p.labs[slot * 9u64 + i] = p.labs[last * 9u64 + i]
+            p.confs[slot * 9u64 + i] = p.confs[last * 9u64 + i]
+        }
         p.centers[slot] = p.centers[last]
         p.quality[slot] = p.quality[last]
         p.canonical_color[slot] = p.canonical_color[last]
     }
     p.canonical_color[last] = 255u8
     p.quality[last] = 0.0
+    for i in 0..9u64 { p.confs[last * 9u64 + i] = 1.0 }
     p.count -= 1u64
     p.suspect_slot = 255u64
+    p.suspect_reason = .None
+    p.cooldown_frames = 0u64
+    p.has_last_committed = false
+    relabel_canonical_colors(mut p)
     p.reset_streak()
 }
 
@@ -730,18 +1260,19 @@ pub fn FaceEvidencePool.preview_cube(p: FaceEvidencePool) -> bloodcube.cube.Face
     for s in 0..p.count {
         let bf: u64 = 0u64
         let bd: f32 = 1e30
+        let sc_wb = adapt_lab_wb(p.centers[s], p.wb)
         for f in 0..6u64 {
             if used_face[f] { continue }
-            let d = lab_dist_sq(p.centers[s], refs[f])
+            let d = cube_color_dist(sc_wb, refs[f])
             if d < bd { bd = d; bf = f }
         }
         used_face[bf] = true
         for i in 0..9u64 {
-            let lab = p.labs[s * 9u64 + i]
+            let lab = adapt_lab_wb(p.labs[s * 9u64 + i], p.wb)
             let bc: u8 = 0u8
             let cd: f32 = 1e30
             for c in 0..6u64 {
-                let d = lab_dist_sq(lab, refs[c])
+                let d = cube_color_dist(lab, refs[c])
                 if d < cd { cd = d; bc = c.to_u8() }
             }
             arr[bf * 9u64 + i] = bc

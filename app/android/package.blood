@@ -23,6 +23,11 @@ Package {
             "blood_android_close"
             "blood_android_event"
             "blood_android_snapshot"
+            "blood_android_reader"
+            "bloodcube_android_init_bridge"
+            "bloodcube_camera_take_frame"
+            "bloodcube_host_cmd"
+            "bloodcube_mono_ns"
         ]
         common: Link {
             c_sources: [
@@ -31,6 +36,7 @@ Package {
                 "android/host/vulkan_text_android.c"
                 "android/host/text_android.c"
                 "android/host/text_atlas_android.c"
+                "android/host/camera_jni.c"
             ]
             include_dirs: ["android"]
             c_flags: ["-std=c23", "-DBLOOD_ANDROID_VIEW"]

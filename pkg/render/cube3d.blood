@@ -1,20 +1,24 @@
 namespace bloodcube.render
 
 // FLAGSHIP 3D PHYSICAL SPEED-CUBE RENDERER (Pure Blood -> Vulkan TriInst)
-// - True 100% WATERTIGHT 3D solid beveled/filleted 26-chunk machined cubie mesh:
-//   every cubie is a closed convex solid composed of 6 flat faces + 12 curved
-//   3-segment edge fillets + 8 9-triangle spherical octant corner domes sharing
-//   bit-identical 3D boundary vertices (ZERO corner notches, ZERO edge pinholes,
-//   even at 800% zoom!)
-// - Exact 2D convex-hull analytical silhouette AA fringe per cubie + analytical
-//   per-edge AA on every inset rounded satin sticker and floating turn arrow!
-// - Exact cubie-level back-to-front painter's sort by camera Z depth (zero
-//   z-fighting or overlap artifacts even during animated slice turns!)
-// - 3-plane sculptural studio lighting + continuous curved bevel specular
-//   highlights + cool rim catchlight + recessed inter-cubie groove AO.
+// - True 100% watertight 3D solid beveled/filleted 26-chunk machined cubie mesh:
+//   6 flat faces + 12 curved 3-segment edge fillets + 8 9-triangle spherical octant
+//   corner domes sharing bit-identical 3D boundary vertices.
+// - Exact plane-separated painter's sort along `n_slice · eye_w - 0.5` during slice turns
+//   + clipped stationary core + circular axle seam disc (ZERO z-order overlap or core
+//   protrusion at ANY pitch, yaw, or rotation angle!).
+// - Zero per-cubie heap allocations (stack convex-hull AA & triangle index buffers +
+//   zero-alloc `build_cube_tris_into` reuse for 120Hz mobile).
+// - Physically calibrated linear satin studio lighting + encoded-sRGB surface mixing
+//   (`ui.Color.mix_srgb`, `.with_alpha()`, `.scale_alpha()`).
+// - Choreographed floating turn arrow with non-bleeding outer silhouette borders, smooth
+//   `arrow_opacity` fade, subtle `arrow_pulse`, and double-chevron tandem arrowheads for 180°.
 
 const PI: f32 = 3.14159265
+const CAM_DIST: f32 = 7.2
 const MAX_VERTS: u64 = 16u64
+const MAX_CUBIE_VERTS: u64 = 80u64
+const MAX_CUBIE_TRIS: u64 = 128u64
 
 /// Modern satin speedcube pigments — vibrant, refined, glare-free on pure BBlack & BWhite.
 pub fn sticker_color(c: u8) -> ui.Color {
@@ -29,11 +33,12 @@ pub fn sticker_color(c: u8) -> ui.Color {
     }
 }
 
-/// High-contrast ink color placed over a sticker swatch.
+/// High-contrast ink color placed over a sticker swatch (>= 4.65:1 WCAG AA across all 6 pigments).
 pub fn sticker_ink(c: u8) -> ui.Color {
-    match c {
-        0u8 | 3u8 => ui.Color.srgb(16u8, 18u8, 22u8, 1.0)
-        _ => ui.Color.srgb(250u8, 251u8, 253u8, 1.0)
+    if c < 6u8 {
+        ui.Color.srgb(5u8, 5u8, 6u8, 1.0)
+    } else {
+        ui.Color.srgb(250u8, 251u8, 253u8, 1.0)
     }
 }
 
@@ -67,19 +72,7 @@ priv fn cos_f32(a: f32) -> f32 { std.f64.cos(a.to_f64()).to_f32() }
 
 @inline
 priv fn clamp01(v: f32) -> f32 {
-    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
-}
-
-@inline
-priv fn lerp_col(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
-    let k = clamp01(t)
-    let ik = 1.0 - k
-    ui.Color {
-        r: a.r * ik + b.r * k
-        g: a.g * ik + b.g * k
-        b: a.b * ik + b.b * k
-        a: a.a * ik + b.a * k
-    }
+    if !(v > 0.0) { 0.0 } else if v >= 1.0 { 1.0 } else { v }
 }
 
 priv fn rot_x(p: Vec3, a: f32) -> Vec3 {
@@ -123,14 +116,49 @@ priv fn in_face_slice(ix: i32, iy: i32, iz: i32, face: u8) -> bool {
     }
 }
 
+priv fn face_normal(face: u8) -> Vec3 {
+    match face {
+        0u8 => v3(0.0, 1.0, 0.0)
+        1u8 => v3(1.0, 0.0, 0.0)
+        2u8 => v3(0.0, 0.0, 1.0)
+        3u8 => v3(0.0, -1.0, 0.0)
+        4u8 => v3(-1.0, 0.0, 0.0)
+        _   => v3(0.0, 0.0, -1.0)
+    }
+}
+
+priv fn face_u_axis(face: u8) -> Vec3 {
+    match face {
+        0u8 => v3(1.0, 0.0, 0.0)
+        1u8 => v3(0.0, 0.0, -1.0)
+        2u8 => v3(1.0, 0.0, 0.0)
+        3u8 => v3(1.0, 0.0, 0.0)
+        4u8 => v3(0.0, 0.0, 1.0)
+        _   => v3(-1.0, 0.0, 0.0)
+    }
+}
+
+priv fn face_v_axis(face: u8) -> Vec3 {
+    match face {
+        0u8 => v3(0.0, 0.0, -1.0)
+        1u8 => v3(0.0, 1.0, 0.0)
+        2u8 => v3(0.0, 1.0, 0.0)
+        3u8 => v3(0.0, 0.0, 1.0)
+        4u8 => v3(0.0, 1.0, 0.0)
+        _   => v3(0.0, 1.0, 0.0)
+    }
+}
+
 @derive(Copy)
 pub struct Cube3dParams {
-    pub yaw: f32 = -0.56           // Orbit yaw in radians (classic 3/4 view: Front + Right + Top)
-    pub pitch: f32 = 0.44          // Orbit pitch in radians
-    pub active_move: u8 = 255u8    // 0..17 if animating or previewing a turn, 255 = none
-    pub anim_t: f32 = 0.0          // 0.0..1.0 eased animation progress of active_move
-    pub show_arrow: bool = false
-    pub highlight_face: u8 = 255u8 // 0..5 to subtly highlight a face being scanned
+    pub yaw: f32 = -0.56             // Orbit yaw in radians (classic 3/4 view: Front + Right + Top)
+    pub pitch: f32 = 0.44            // Orbit pitch in radians
+    pub active_move: u8 = 255u8      // 0..17, 255 = none
+    pub anim_angle_rad: f32 = 0.0    // Physical sprung angle in radians (supports magnetic overshoot!)
+    pub anim_active: bool = false    // Enables plane-separated painter's sort for active_move's slice
+    pub arrow_opacity: f32 = 0.0     // 0.0..1.0 smoothly faded turn arrow
+    pub arrow_pulse: f32 = 0.0       // -1.0..1.0 subtle breath phase (0.0 under reduce_motion)
+    pub highlight_face: u8 = 255u8   // 0..5 to subtly highlight a face being scanned
     pub dark_theme: bool = true
 }
 
@@ -153,11 +181,48 @@ struct ScreenVert {
 }
 
 @derive(Copy)
-struct RenderItem {
+struct CubieItem {
     ix: i32
     iy: i32
     iz: i32
     dist_sq: f32
+    in_slice: bool
+}
+
+struct FrameContext {
+    yaw: f32
+    pitch: f32
+    cx: f32
+    cy: f32
+    focal: f32
+    min_dim: f32
+    aa_px: f32
+    high_detail: bool
+    dark_theme: bool
+    anim_active: bool
+    anim_face: u8
+    anim_angle: f32
+    highlight_face: u8
+    key_l: Vec3
+    rim_l: Vec3
+    body_outer: ui.Color
+    body_seam: ui.Color
+    body_hi: ui.Color
+    core_col: ui.Color
+}
+
+struct CubieMesh {
+    tris: [(u8, u8, u8); 128]
+    tri_n: u64
+    used: [bool; 80]
+}
+
+@derive(Copy)
+struct SurfaceSpec {
+    base: ui.Color
+    ao: f32
+    spec_s: f32
+    rim_s: f32
 }
 
 /// Transform world-space point into camera-space (orbit by yaw around Y, then pitch around X).
@@ -165,53 +230,50 @@ priv fn to_cam(p: Vec3, yaw: f32, pitch: f32) -> Vec3 {
     rot_x(rot_y(p, yaw), pitch)
 }
 
-/// Project camera-space point to 2D local pixel coordinates inside a box `(w, h)`.
-@inline
-priv fn project(cp: Vec3, cx: f32, cy: f32, focal: f32) -> (f32, f32) {
-    let cam_dist: f32 = 7.2
-    let z = cam_dist - cp.z
-    let inv = if z > 0.5 { focal / z } else { focal / 0.5 }
-    (cx + cp.x * inv, cy - cp.y * inv)
+/// World-space camera eye position matching `to_cam(eye_w, yaw, pitch) == (0, 0, CAM_DIST)`.
+priv fn eye_world_pos(yaw: f32, pitch: f32) -> Vec3 {
+    rot_y(rot_x(v3(0.0, 0.0, CAM_DIST), -pitch), -yaw)
 }
 
-/// True 3-plane sculptural studio lighting with crisp Top / Front / Side value separation,
-/// subtle Blinn-Phong satin sheen, and cool silhouette rim light.
-priv fn shade_vertex(
-    base: ui.Color,
-    n_cam: Vec3,
-    pos_cam: Vec3,
-    key_l: Vec3,
-    rim_l: Vec3,
-    ao: f32,
-    spec_strength: f32,
-    rim_strength: f32,
-) -> ui.Color {
-    let to_eye = v3_norm(v3(-pos_cam.x, -pos_cam.y, 7.2 - pos_cam.z))
-    let ndotl = v3_dot(n_cam, key_l)
-    let key = clamp01((ndotl + 0.14) / 1.14)
-    let hemi = 0.56 + 0.18 * n_cam.y
-    let diffuse = (hemi + 0.44 * key) * ao
+/// Project camera-space point to 2D local pixel coordinates inside `(w, h)`.
+@inline
+priv fn project(cp: Vec3, ctx: FrameContext) -> (f32, f32) {
+    let z = CAM_DIST - cp.z
+    let inv = if z > 0.5 { ctx.focal / z } else { ctx.focal / 0.5 }
+    (ctx.cx + cp.x * inv, ctx.cy - cp.y * inv)
+}
 
-    let half_v = v3_norm(v3_add(key_l, to_eye))
+/// Physically calibrated linear-space 3-plane studio lighting for `ui.Color` (linear RGBA).
+/// Specular (`0.05..0.09`) and rim (`0.08..0.14`) are calibrated in linear light so dark plastic
+/// stays crisp satin charcoal instead of washing out to milky grey.
+priv fn shade_vertex(ctx: FrameContext, n_cam: Vec3, pos_cam: Vec3, mat: SurfaceSpec) -> ui.Color {
+    let to_eye = v3_norm(v3(-pos_cam.x, -pos_cam.y, CAM_DIST - pos_cam.z))
+    let ndotl = v3_dot(n_cam, ctx.key_l)
+    let key = clamp01((ndotl + 0.14) / 1.14)
+    let hemi = 0.50 + 0.16 * n_cam.y
+    let diffuse = (hemi + 0.42 * key) * mat.ao
+
+    let half_v = v3_norm(v3_add(ctx.key_l, to_eye))
     let ndoth = clamp01(v3_dot(n_cam, half_v))
     let s2 = ndoth * ndoth
     let s4 = s2 * s2
     let s16 = s4 * s4 * s4 * s4
-    let spec = s16 * spec_strength * ao
+    let spec = s16 * mat.spec_s * mat.ao
 
     let fres = 1.0 - clamp01(v3_dot(n_cam, to_eye))
-    let ndot_rim = clamp01(v3_dot(n_cam, rim_l) + 0.25)
-    let rim = fres * fres * ndot_rim * rim_strength
+    let fres2 = fres * fres
+    let ndot_rim = clamp01(v3_dot(n_cam, ctx.rim_l) + 0.22)
+    let rim = fres2 * sqrt_f32(fres) * ndot_rim * mat.rim_s
 
     ui.Color {
-        r: clamp01(base.r * diffuse + spec + rim * 0.88)
-        g: clamp01(base.g * diffuse + spec + rim * 0.93)
-        b: clamp01(base.b * diffuse + spec + rim * 1.00)
-        a: base.a
+        r: clamp01(mat.base.r * diffuse + spec + rim * 0.90)
+        g: clamp01(mat.base.g * diffuse + spec + rim * 0.94)
+        b: clamp01(mat.base.b * diffuse + spec + rim * 1.00)
+        a: mat.base.a
     }
 }
 
-/// Emit a convex shaded polygon with watertight analytical GPU premultiplied-alpha AA fringe!
+/// Emit a convex shaded polygon with watertight analytical GPU premultiplied-alpha AA fringe.
 priv fn emit_aa_poly(mut tris: Vec<ui.engine.TriInst>, p: ShadedPoly) {
     let n = p.n
     if n < 3u64 { return }
@@ -266,8 +328,8 @@ priv fn emit_aa_poly(mut tris: Vec<ui.engine.TriInst>, p: ShadedPoly) {
         let j = (i + 1u64) % n
         let ci = p.cs[i]
         let cj = p.cs[j]
-        let zi = ui.Color { r: ci.r, g: ci.g, b: ci.b, a: 0.0 }
-        let zj = ui.Color { r: cj.r, g: cj.g, b: cj.b, a: 0.0 }
+        let zi = ci.with_alpha(0.0)
+        let zj = cj.with_alpha(0.0)
         tris.push(ui.engine.tri_inst(
             p.xs[i], p.ys[i], p.xs[j], p.ys[j], qx[j], qy[j],
             ci, cj, zj,
@@ -281,17 +343,18 @@ priv fn emit_aa_poly(mut tris: Vec<ui.engine.TriInst>, p: ShadedPoly) {
     }
 }
 
-/// Emit outward analytical AA feather strictly around the 2D convex hull of a solid convex cubie!
-/// Keeps interior face/bevel/corner-dome joints 100% hardware-watertight (0.00px seam) while giving
-/// every exterior silhouette edge of every cubie silky GPU anti-aliasing!
-priv fn emit_convex_hull_aa(mut tris: Vec<ui.engine.TriInst>, pts_in: [ScreenVert], aa_px: f32) {
-    let n = pts_in.len
+/// Zero-allocation stack 2D convex-hull analytical silhouette AA fringe for a convex solid cubie.
+priv fn emit_convex_hull_aa(
+    mut tris: Vec<ui.engine.TriInst>,
+    mut pts: [ScreenVert; 80],
+    n: u64,
+    aa_px: f32,
+) {
     if n < 3u64 || aa_px <= 0.01 { return }
+    let count = if n > MAX_CUBIE_VERTS { MAX_CUBIE_VERTS } else { n }
 
-    // Copy & sort points lexicographically by (x, y) via insertion sort
-    let pts: Vec<ScreenVert> = Vec.with_capacity<ScreenVert>(n)
-    for i in 0..n { pts.push(pts_in[i]) }
-    for i in 1..n {
+    // Lexicographic insertion sort by (x, y) in-place on stack buffer.
+    for i in 1..count {
         let key = pts[i]
         let j = i
         while j > 0u64 && (pts[j - 1u64].x > key.x || (pts[j - 1u64].x == key.x && pts[j - 1u64].y > key.y)) {
@@ -301,61 +364,72 @@ priv fn emit_convex_hull_aa(mut tris: Vec<ui.engine.TriInst>, pts_in: [ScreenVer
         pts[j] = key
     }
 
-    // Andrew's monotone chain 2D convex hull (CCW in screen coords -> area2 > 0)
-    let hull: Vec<ScreenVert> = Vec.with_capacity<ScreenVert>(n * 2u64)
-    for i in 0..n {
+    // Andrew's monotone chain 2D convex hull on stack array (`<= 80` vertices).
+    let dummy = pts[0u64]
+    let hull: [ScreenVert; 84] = [dummy; 84]
+    let hlen: u64 = 0u64
+    for i in 0..count {
         let p = pts[i]
-        while hull.len() >= 2u64 {
-            let a = hull[hull.len() - 2u64]
-            let b = hull[hull.len() - 1u64]
+        while hlen >= 2u64 {
+            let a = hull[hlen - 2u64]
+            let b = hull[hlen - 1u64]
             let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-            if cross <= 0.001 { hull.truncate(hull.len() - 1u64) } else { break }
+            if cross <= 0.001 { hlen -= 1u64 } else { break }
         }
-        hull.push(p)
+        if hlen < 84u64 {
+            hull[hlen] = p
+            hlen += 1u64
+        }
     }
-    let lower_len = hull.len()
-    let rev = n
+    let lower_len = hlen
+    let rev = count
     while rev > 0u64 {
         rev -= 1u64
         let p = pts[rev]
-        while hull.len() > lower_len {
-            let a = hull[hull.len() - 2u64]
-            let b = hull[hull.len() - 1u64]
+        while hlen > lower_len {
+            let a = hull[hlen - 2u64]
+            let b = hull[hlen - 1u64]
             let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-            if cross <= 0.001 { hull.truncate(hull.len() - 1u64) } else { break }
+            if cross <= 0.001 { hlen -= 1u64 } else { break }
         }
-        hull.push(p)
+        if hlen < 84u64 {
+            hull[hlen] = p
+            hlen += 1u64
+        }
     }
-    if hull.len() > 1u64 { hull.truncate(hull.len() - 1u64) }
-    let hn = hull.len()
-    if hn < 3u64 { return }
+    if hlen > 1u64 { hlen -= 1u64 }
+    if hlen < 3u64 { return }
 
-    // Deduplicate near-coincident hull points so edge normals stay numerically rock-solid
-    let clean: Vec<ScreenVert> = Vec.with_capacity<ScreenVert>(hn)
-    for i in 0..hn {
+    // Deduplicate near-coincident hull vertices on stack.
+    let clean: [ScreenVert; 84] = [dummy; 84]
+    let cn: u64 = 0u64
+    for i in 0..hlen {
         let cur = hull[i]
-        if clean.len() == 0u64 {
-            clean.push(cur)
+        if cn == 0u64 {
+            clean[0u64] = cur
+            cn = 1u64
         } else {
-            let prev = clean[clean.len() - 1u64]
+            let prev = clean[cn - 1u64]
             let dx = cur.x - prev.x
             let dy = cur.y - prev.y
-            if dx * dx + dy * dy > 0.04 { clean.push(cur) }
+            if dx * dx + dy * dy > 0.04 {
+                clean[cn] = cur
+                cn += 1u64
+            }
         }
     }
-    if clean.len() >= 2u64 {
+    if cn >= 2u64 {
         let first = clean[0u64]
-        let last = clean[clean.len() - 1u64]
+        let last = clean[cn - 1u64]
         let dx = first.x - last.x
         let dy = first.y - last.y
-        if dx * dx + dy * dy <= 0.04 { clean.truncate(clean.len() - 1u64) }
+        if dx * dx + dy * dy <= 0.04 { cn -= 1u64 }
     }
-    let cn = clean.len()
     if cn < 3u64 { return }
 
-    // Outward unit normal for each hull edge (CCW in x-right, y-down -> outward is (+dy, -dx))
-    let enx = Vec.filled<f32>(cn, 0.0)
-    let eny = Vec.filled<f32>(cn, 0.0)
+    // Outward unit normal for each hull edge (CCW in x-right, y-down -> outward (+dy, -dx)).
+    let enx: [f32; 84] = [0.0; 84]
+    let eny: [f32; 84] = [0.0; 84]
     for i in 0..cn {
         let j = (i + 1u64) % cn
         let dx = clean[j].x - clean[i].x
@@ -367,8 +441,8 @@ priv fn emit_convex_hull_aa(mut tris: Vec<ui.engine.TriInst>, pts_in: [ScreenVer
         }
     }
 
-    let qx = Vec.filled<f32>(cn, 0.0)
-    let qy = Vec.filled<f32>(cn, 0.0)
+    let qx: [f32; 84] = [0.0; 84]
+    let qy: [f32; 84] = [0.0; 84]
     for i in 0..cn {
         let prev = if i == 0u64 { cn - 1u64 } else { i - 1u64 }
         let bx = enx[prev] + enx[i]
@@ -385,8 +459,8 @@ priv fn emit_convex_hull_aa(mut tris: Vec<ui.engine.TriInst>, pts_in: [ScreenVer
         let j = (i + 1u64) % cn
         let ci = clean[i].col
         let cj = clean[j].col
-        let zi = ui.Color { r: ci.r, g: ci.g, b: ci.b, a: 0.0 }
-        let zj = ui.Color { r: cj.r, g: cj.g, b: cj.b, a: 0.0 }
+        let zi = ci.with_alpha(0.0)
+        let zj = cj.with_alpha(0.0)
         tris.push(ui.engine.tri_inst(
             clean[i].x, clean[i].y, clean[j].x, clean[j].y, qx[j], qy[j],
             ci, cj, zj,
@@ -400,146 +474,104 @@ priv fn emit_convex_hull_aa(mut tris: Vec<ui.engine.TriInst>, pts_in: [ScreenVer
     }
 }
 
-/// Evaluate, shade, and project one surface point on a solid rounded cubie (`p_world = base + n * bevel_r`).
+/// Evaluate, shade, and project one surface point on a solid rounded cubie.
 priv fn eval_bevel_vert(
+    ctx: FrameContext,
+    it: CubieItem,
     p_world: Vec3,
     n_world: Vec3,
-    ix: i32,
-    iy: i32,
-    iz: i32,
-    rotating: bool,
-    anim_face: u8,
-    anim_angle: f32,
-    body_outer: ui.Color,
-    body_seam: ui.Color,
-    highlight_face: u8,
     spec_s: f32,
     rim_s: f32,
-    yaw: f32,
-    pitch: f32,
-    cx: f32,
-    cy: f32,
-    focal: f32,
-    key_l: Vec3,
-    rim_l: Vec3,
 ) -> ScreenVert {
-    // Smoothly blend exterior satin-graphite vs recessed groove dark plastic along normal axes!
     let ext_w: f32 = 0.0
-    let tot_w: f32 = 0.0
     let ax = if n_world.x < 0.0 { -n_world.x } else { n_world.x }
     let ay = if n_world.y < 0.0 { -n_world.y } else { n_world.y }
     let az = if n_world.z < 0.0 { -n_world.z } else { n_world.z }
-    tot_w = ax + ay + az
-    if (n_world.x > 0.0 && ix == 1i32) || (n_world.x < 0.0 && ix == -1i32) { ext_w += ax }
-    if (n_world.y > 0.0 && iy == 1i32) || (n_world.y < 0.0 && iy == -1i32) { ext_w += ay }
-    if (n_world.z > 0.0 && iz == 1i32) || (n_world.z < 0.0 && iz == -1i32) { ext_w += az }
+    let tot_w = ax + ay + az
+    if (n_world.x > 0.0 && it.ix == 1i32) || (n_world.x < 0.0 && it.ix == -1i32) { ext_w += ax }
+    if (n_world.y > 0.0 && it.iy == 1i32) || (n_world.y < 0.0 && it.iy == -1i32) { ext_w += ay }
+    if (n_world.z > 0.0 && it.iz == 1i32) || (n_world.z < 0.0 && it.iz == -1i32) { ext_w += az }
     let ext_f = if tot_w > 0.001 { ext_w / tot_w } else { 1.0 }
 
-    let base_outer = if highlight_face < 6u8 {
-        let on_hi = match highlight_face {
-            0u8 => iy == 1i32 && n_world.y > 0.5
-            1u8 => ix == 1i32 && n_world.x > 0.5
-            2u8 => iz == 1i32 && n_world.z > 0.5
-            3u8 => iy == -1i32 && n_world.y < -0.5
-            4u8 => ix == -1i32 && n_world.x < -0.5
-            _   => iz == -1i32 && n_world.z < -0.5
+    let base_outer = if ctx.highlight_face < 6u8 {
+        let on_hi = match ctx.highlight_face {
+            0u8 => it.iy == 1i32 && n_world.y > 0.5
+            1u8 => it.ix == 1i32 && n_world.x > 0.5
+            2u8 => it.iz == 1i32 && n_world.z > 0.5
+            3u8 => it.iy == -1i32 && n_world.y < -0.5
+            4u8 => it.ix == -1i32 && n_world.x < -0.5
+            _   => it.iz == -1i32 && n_world.z < -0.5
         }
-        if on_hi { ui.Color.srgb(56u8, 64u8, 82u8, 1.0) } else { body_outer }
+        if on_hi { ctx.body_hi } else { ctx.body_outer }
     } else {
-        body_outer
+        ctx.body_outer
     }
 
-    let base_col = lerp_col(body_seam, base_outer, ext_f)
+    // Perceptual encoded-sRGB surface mixing between dark seam groove and satin outer shell.
+    let base_col = ui.Color.mix_srgb(ctx.body_seam, base_outer, ext_f)
     let ao = 0.62 + 0.36 * ext_f
 
-    let rp = if rotating { rot_slice(p_world, anim_face, anim_angle) } else { p_world }
-    let rn = if rotating { rot_slice(n_world, anim_face, anim_angle) } else { n_world }
-    let pc = to_cam(rp, yaw, pitch)
-    let nc = v3_norm(to_cam(rn, yaw, pitch))
-    let (px, py) = project(pc, cx, cy, focal)
-    let col = shade_vertex(base_col, nc, pc, key_l, rim_l, ao, spec_s * ext_f, rim_s * ext_f)
+    let rotating = ctx.anim_active && it.in_slice
+    let rp = if rotating { rot_slice(p_world, ctx.anim_face, ctx.anim_angle) } else { p_world }
+    let rn = if rotating { rot_slice(n_world, ctx.anim_face, ctx.anim_angle) } else { n_world }
+    let pc = to_cam(rp, ctx.yaw, ctx.pitch)
+    let nc = v3_norm(to_cam(rn, ctx.yaw, ctx.pitch))
+    let (px, py) = project(pc, ctx)
+    let mat = SurfaceSpec { base: base_col, ao, spec_s: spec_s * ext_f, rim_s: rim_s * ext_f }
+    let col = shade_vertex(ctx, nc, pc, mat)
     ScreenVert { x: px, y: py, col }
 }
 
-/// Emit one triangle of a closed convex solid if front-facing in 2D screen space (watertight!).
+/// Record one front-facing triangle index triple into the stack cubie mesh buffer.
 @inline
-priv fn push_solid_tri(
-    mut tris: Vec<ui.engine.TriInst>,
-    mut hull_pts: Vec<ScreenVert>,
-    a: ScreenVert,
-    b: ScreenVert,
-    c: ScreenVert,
+priv fn push_solid_tri_idx(
+    mut mesh: CubieMesh,
+    verts: [ScreenVert; 80],
+    ia: u8,
+    ib: u8,
+    ic: u8,
 ) {
-    // Screen coords have X right, Y down -> front-facing CCW 3D triangles project with cross < 0!
-    // (Wait: verify sign! World +X->right, +Y->up (-screen Y), +Z->eye: (1,0)->(0,1)->(0,0) has screen
-    //  a=(+1,0), b=(0,-1), c=(0,0) => (b-a)x(c-a) = (-1)(-0) - (-1)(-1) = -1 < 0!)
-    // Actually check both signs via explicit winding chosen consistently in caller:
+    let a = verts[ia.to_u64()]
+    let b = verts[ib.to_u64()]
+    let c = verts[ic.to_u64()]
     let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    if cross < -0.005 {
-        tris.push(ui.engine.tri_inst(
-            a.x, a.y, b.x, b.y, c.x, c.y,
-            a.col, b.col, c.col,
-            1.0, ui.engine.NO_CLIP, 0u32,
-        ))
-        hull_pts.push(a)
-        hull_pts.push(b)
-        hull_pts.push(c)
+    if cross < -0.005 && mesh.tri_n < MAX_CUBIE_TRIS {
+        mesh.tris[mesh.tri_n] = (ia, ib, ic)
+        mesh.tri_n += 1u64
+        mesh.used[ia.to_u64()] = true
+        mesh.used[ib.to_u64()] = true
+        mesh.used[ic.to_u64()] = true
     }
 }
 
-/// Emit a 100% WATERTIGHT solid machined 3D beveled cubie (6 flat faces + 12 curved edge fillets +
-/// 8 spherical octant corner domes + exact 2D convex-hull silhouette AA fringe)!
-/// Zero corner notches, zero pinholes, continuous specular rolloff across every edge and 3-way corner!
+/// Vertex slot helper in the 80-slot octant vertex table (`oct * 10 + local_slot`).
+@inline
+priv fn oct_v(oct: u64, slot: u64) -> u8 {
+    (oct * 10u64 + slot).to_u8()
+}
+
+/// Emit a 100% watertight solid machined 3D beveled cubie with ZERO per-cubie heap allocations.
 priv fn emit_solid_beveled_cubie(
     mut tris: Vec<ui.engine.TriInst>,
-    ix: i32,
-    iy: i32,
-    iz: i32,
+    ctx: FrameContext,
+    it: CubieItem,
     half_chunk: f32,
     bevel_r: f32,
-    high_detail: bool,
-    rotating: bool,
-    anim_face: u8,
-    anim_angle: f32,
-    body_outer: ui.Color,
-    body_seam: ui.Color,
-    highlight_face: u8,
-    dark_theme: bool,
-    aa_px: f32,
-    yaw: f32,
-    pitch: f32,
-    cx: f32,
-    cy: f32,
-    focal: f32,
-    key_l: Vec3,
-    rim_l: Vec3,
 ) {
-    let center = v3(ix.to_f32(), iy.to_f32(), iz.to_f32())
+    let center = v3(it.ix.to_f32(), it.iy.to_f32(), it.iz.to_f32())
     let inner = half_chunk - bevel_r
-    let spec_s: f32 = 0.16
-    let rim_s: f32 = if dark_theme { 0.26 } else { 0.12 }
+    // Calibrated linear specular & rim energy for satin charcoal speedcube plastic.
+    let spec_s: f32 = 0.075
+    let rim_s: f32 = if ctx.dark_theme { 0.11 } else { 0.06 }
 
-    // Precompute the 8 octants' shared boundary vertices (all faces, fillets, and corner domes
-    // reference the EXACT same projected ScreenVerts -> 0.000px bit-identical watertight joins!).
-    // Octant index `oct = (sx>0?1:0) | (sy>0?2:0) | (sz>0?4:0)`:
-    //   vx[oct] = on ±X face edge; vy[oct] = on ±Y face edge; vz[oct] = on ±Z face edge
-    //   vxy1, vxy2 (30°/60° X->Y), vyz1, vyz2 (30°/60° Y->Z), vzx1, vzx2 (30°/60° Z->X), vmid (apex)
     let c30: f32 = 0.8660254
     let s30: f32 = 0.5
     let inv_s3: f32 = 0.57735027
 
-    let dummy = ScreenVert { x: 0.0, y: 0.0, col: body_outer }
-    let vx: [ScreenVert; 8] = [dummy; 8]
-    let vy: [ScreenVert; 8] = [dummy; 8]
-    let vz: [ScreenVert; 8] = [dummy; 8]
-    let vxy1: [ScreenVert; 8] = [dummy; 8]
-    let vxy2: [ScreenVert; 8] = [dummy; 8]
-    let vyz1: [ScreenVert; 8] = [dummy; 8]
-    let vyz2: [ScreenVert; 8] = [dummy; 8]
-    let vzx1: [ScreenVert; 8] = [dummy; 8]
-    let vzx2: [ScreenVert; 8] = [dummy; 8]
-    let vmid: [ScreenVert; 8] = [dummy; 8]
-
+    let dummy = ScreenVert { x: 0.0, y: 0.0, col: ctx.body_outer }
+    let verts: [ScreenVert; 80] = [dummy; 80]
+    // Per-octant local slots:
+    //   0=vx, 1=vy, 2=vz, 3=vxy1, 4=vxy2, 5=vyz1, 6=vyz2, 7=vzx1, 8=vzx2, 9=vmid
     for oct in 0..8u64 {
         let sx: f32 = if (oct & 1u64) != 0u64 { 1.0 } else { -1.0 }
         let sy: f32 = if (oct & 2u64) != 0u64 { 1.0 } else { -1.0 }
@@ -549,12 +581,13 @@ priv fn emit_solid_beveled_cubie(
         let nx = v3(sx, 0.0, 0.0)
         let ny = v3(0.0, sy, 0.0)
         let nz = v3(0.0, 0.0, sz)
+        let base = oct * 10u64
 
-        vx[oct] = eval_bevel_vert(v3_add(b, v3_scale(nx, bevel_r)), nx, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-        vy[oct] = eval_bevel_vert(v3_add(b, v3_scale(ny, bevel_r)), ny, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-        vz[oct] = eval_bevel_vert(v3_add(b, v3_scale(nz, bevel_r)), nz, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
+        verts[base]        = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(nx, bevel_r)), nx, spec_s, rim_s)
+        verts[base + 1u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(ny, bevel_r)), ny, spec_s, rim_s)
+        verts[base + 2u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(nz, bevel_r)), nz, spec_s, rim_s)
 
-        if high_detail {
+        if ctx.high_detail {
             let n_xy1 = v3(sx * c30, sy * s30, 0.0)
             let n_xy2 = v3(sx * s30, sy * c30, 0.0)
             let n_yz1 = v3(0.0, sy * c30, sz * s30)
@@ -563,169 +596,174 @@ priv fn emit_solid_beveled_cubie(
             let n_zx2 = v3(sx * c30, 0.0, sz * s30)
             let n_m = v3(sx * inv_s3, sy * inv_s3, sz * inv_s3)
 
-            vxy1[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_xy1, bevel_r)), n_xy1, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vxy2[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_xy2, bevel_r)), n_xy2, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vyz1[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_yz1, bevel_r)), n_yz1, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vyz2[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_yz2, bevel_r)), n_yz2, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vzx1[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_zx1, bevel_r)), n_zx1, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vzx2[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_zx2, bevel_r)), n_zx2, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
-            vmid[oct] = eval_bevel_vert(v3_add(b, v3_scale(n_m, bevel_r)), n_m, ix, iy, iz, rotating, anim_face, anim_angle, body_outer, body_seam, highlight_face, spec_s, rim_s, yaw, pitch, cx, cy, focal, key_l, rim_l)
+            verts[base + 3u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_xy1, bevel_r)), n_xy1, spec_s, rim_s)
+            verts[base + 4u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_xy2, bevel_r)), n_xy2, spec_s, rim_s)
+            verts[base + 5u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_yz1, bevel_r)), n_yz1, spec_s, rim_s)
+            verts[base + 6u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_yz2, bevel_r)), n_yz2, spec_s, rim_s)
+            verts[base + 7u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_zx1, bevel_r)), n_zx1, spec_s, rim_s)
+            verts[base + 8u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_zx2, bevel_r)), n_zx2, spec_s, rim_s)
+            verts[base + 9u64] = eval_bevel_vert(ctx, it, v3_add(b, v3_scale(n_m, bevel_r)), n_m, spec_s, rim_s)
         }
     }
 
-    // Collect solid mesh triangles & front-facing vertices first so we can emit the silhouette AA
-    // ring strictly BEHIND the watertight solid mesh!
-    let solid_tris: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(128u64)
-    let hull_pts: Vec<ScreenVert> = Vec.with_capacity<ScreenVert>(96u64)
+    let mesh = CubieMesh {
+        tris: [(0u8, 0u8, 0u8); 128]
+        tri_n: 0u64
+        used: [false; 80]
+    }
 
-    // Helper closure-free macro pattern via consistent outward CCW 3D winding (a, b, c):
-    // 1. All 6 flat square faces (outward CCW in right-handed +X right, +Y up, +Z toward viewer):
-    //    +Z (octs 4,5,7,6): (4,5,7), (4,7,6)
-    push_solid_tri(mut solid_tris, mut hull_pts, vz[4u64], vz[5u64], vz[7u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vz[4u64], vz[7u64], vz[6u64])
-    //    -Z (octs 1,0,2,3): (1,0,2), (1,2,3)
-    push_solid_tri(mut solid_tris, mut hull_pts, vz[1u64], vz[0u64], vz[2u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vz[1u64], vz[2u64], vz[3u64])
-    //    +X (octs 5,1,3,7): (5,1,3), (5,3,7)
-    push_solid_tri(mut solid_tris, mut hull_pts, vx[5u64], vx[1u64], vx[3u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vx[5u64], vx[3u64], vx[7u64])
-    //    -X (octs 0,4,6,2): (0,4,6), (0,6,2)
-    push_solid_tri(mut solid_tris, mut hull_pts, vx[0u64], vx[4u64], vx[6u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vx[0u64], vx[6u64], vx[2u64])
-    //    +Y (octs 6,7,3,2): (6,7,3), (6,3,2)
-    push_solid_tri(mut solid_tris, mut hull_pts, vy[6u64], vy[7u64], vy[3u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vy[6u64], vy[3u64], vy[2u64])
-    //    -Y (octs 0,1,5,4): (0,1,5), (0,5,4)
-    push_solid_tri(mut solid_tris, mut hull_pts, vy[0u64], vy[1u64], vy[5u64])
-    push_solid_tri(mut solid_tris, mut hull_pts, vy[0u64], vy[5u64], vy[4u64])
+    // 1. All 6 flat square faces (outward CCW):
+    push_solid_tri_idx(mut mesh, verts, oct_v(4u64, 2u64), oct_v(5u64, 2u64), oct_v(7u64, 2u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(4u64, 2u64), oct_v(7u64, 2u64), oct_v(6u64, 2u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(1u64, 2u64), oct_v(0u64, 2u64), oct_v(2u64, 2u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(1u64, 2u64), oct_v(2u64, 2u64), oct_v(3u64, 2u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(5u64, 0u64), oct_v(1u64, 0u64), oct_v(3u64, 0u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(5u64, 0u64), oct_v(3u64, 0u64), oct_v(7u64, 0u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(0u64, 0u64), oct_v(4u64, 0u64), oct_v(6u64, 0u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(0u64, 0u64), oct_v(6u64, 0u64), oct_v(2u64, 0u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(6u64, 1u64), oct_v(7u64, 1u64), oct_v(3u64, 1u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(6u64, 1u64), oct_v(3u64, 1u64), oct_v(2u64, 1u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(0u64, 1u64), oct_v(1u64, 1u64), oct_v(5u64, 1u64))
+    push_solid_tri_idx(mut mesh, verts, oct_v(0u64, 1u64), oct_v(5u64, 1u64), oct_v(4u64, 1u64))
 
-    // 2. All 12 edge bevel strips (4 along Z connecting X<->Y, 4 along X connecting Y<->Z, 4 along Y connecting Z<->X):
-    //    XY edges (pairs (a, b) ordered so (a->b) x (vx->vy) points outward!):
-    //    (sx,sy)=(+1,+1): oct 3(-z) -> 7(+z), (+z) x (+x->+y) = (+z) x (-x+y) ... wait:
-    //    Check right-hand rule for (+1,+1) edge: outward = (+1,+1,0). Strip from X to Y goes (-1,+1,0).
-    //    We need (p0->p1) x (p0->p3) = (+1,+1,0). If p0->p1 is X->Y (-1,+1,0), then p0->p3 must be -Z (0,0,-1)!
-    //    Because (-1,+1,0) x (0,0,-1) = (-1,-1,0) -> FLIP! (-1,+1,0) x (0,0,+1) = (+1,+1,0)! YES!
-    //    So for sx*sy > 0: p0=oct(-z), p3=oct(+z)! For sx*sy < 0: p0=oct(+z), p3=oct(-z)!
+    // 2. All 12 edge bevel strips:
     let xy_edges: [(u64, u64); 4] = [(3u64, 7u64), (0u64, 4u64), (5u64, 1u64), (6u64, 2u64)]
     for e in xy_edges {
         let o0 = e.0; let o1 = e.1
-        if high_detail {
-            let r0: [ScreenVert; 4] = [vx[o0], vxy1[o0], vxy2[o0], vy[o0]]
-            let r1: [ScreenVert; 4] = [vx[o1], vxy1[o1], vxy2[o1], vy[o1]]
+        if ctx.high_detail {
+            let r0: [u8; 4] = [oct_v(o0, 0u64), oct_v(o0, 3u64), oct_v(o0, 4u64), oct_v(o0, 1u64)]
+            let r1: [u8; 4] = [oct_v(o1, 0u64), oct_v(o1, 3u64), oct_v(o1, 4u64), oct_v(o1, 1u64)]
             for s in 0..3u64 {
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r0[s + 1u64], r1[s + 1u64])
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r1[s + 1u64], r1[s])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r0[s + 1u64], r1[s + 1u64])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r1[s + 1u64], r1[s])
             }
         } else {
-            push_solid_tri(mut solid_tris, mut hull_pts, vx[o0], vy[o0], vy[o1])
-            push_solid_tri(mut solid_tris, mut hull_pts, vx[o0], vy[o1], vx[o1])
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 0u64), oct_v(o0, 1u64), oct_v(o1, 1u64))
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 0u64), oct_v(o1, 1u64), oct_v(o1, 0u64))
         }
     }
 
-    //    YZ edges along X (Y->Z has vector (0,-1,+1) for (+1,+1); (0,-1,+1) x (+1,0,0) = (0,+1,+1) -> outward!):
-    //    So for sy*sz > 0: o0=oct(-x), o1=oct(+x); for sy*sz < 0: o0=oct(+x), o1=oct(-x)!
     let yz_edges: [(u64, u64); 4] = [(6u64, 7u64), (0u64, 1u64), (3u64, 2u64), (5u64, 4u64)]
     for e in yz_edges {
         let o0 = e.0; let o1 = e.1
-        if high_detail {
-            let r0: [ScreenVert; 4] = [vy[o0], vyz1[o0], vyz2[o0], vz[o0]]
-            let r1: [ScreenVert; 4] = [vy[o1], vyz1[o1], vyz2[o1], vz[o1]]
+        if ctx.high_detail {
+            let r0: [u8; 4] = [oct_v(o0, 1u64), oct_v(o0, 5u64), oct_v(o0, 6u64), oct_v(o0, 2u64)]
+            let r1: [u8; 4] = [oct_v(o1, 1u64), oct_v(o1, 5u64), oct_v(o1, 6u64), oct_v(o1, 2u64)]
             for s in 0..3u64 {
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r0[s + 1u64], r1[s + 1u64])
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r1[s + 1u64], r1[s])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r0[s + 1u64], r1[s + 1u64])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r1[s + 1u64], r1[s])
             }
         } else {
-            push_solid_tri(mut solid_tris, mut hull_pts, vy[o0], vz[o0], vz[o1])
-            push_solid_tri(mut solid_tris, mut hull_pts, vy[o0], vz[o1], vy[o1])
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 1u64), oct_v(o0, 2u64), oct_v(o1, 2u64))
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 1u64), oct_v(o1, 2u64), oct_v(o1, 1u64))
         }
     }
 
-    //    ZX edges along Y (Z->X has vector (+1,0,-1) for (+1,+1); (+1,0,-1) x (0,+1,0) = (+1,0,+1) -> outward!):
-    //    So for sz*sx > 0: o0=oct(-y), o1=oct(+y); for sz*sx < 0: o0=oct(+y), o1=oct(-y)!
     let zx_edges: [(u64, u64); 4] = [(5u64, 7u64), (0u64, 2u64), (3u64, 1u64), (6u64, 4u64)]
     for e in zx_edges {
         let o0 = e.0; let o1 = e.1
-        if high_detail {
-            let r0: [ScreenVert; 4] = [vz[o0], vzx1[o0], vzx2[o0], vx[o0]]
-            let r1: [ScreenVert; 4] = [vz[o1], vzx1[o1], vzx2[o1], vx[o1]]
+        if ctx.high_detail {
+            let r0: [u8; 4] = [oct_v(o0, 2u64), oct_v(o0, 7u64), oct_v(o0, 8u64), oct_v(o0, 0u64)]
+            let r1: [u8; 4] = [oct_v(o1, 2u64), oct_v(o1, 7u64), oct_v(o1, 8u64), oct_v(o1, 0u64)]
             for s in 0..3u64 {
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r0[s + 1u64], r1[s + 1u64])
-                push_solid_tri(mut solid_tris, mut hull_pts, r0[s], r1[s + 1u64], r1[s])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r0[s + 1u64], r1[s + 1u64])
+                push_solid_tri_idx(mut mesh, verts, r0[s], r1[s + 1u64], r1[s])
             }
         } else {
-            push_solid_tri(mut solid_tris, mut hull_pts, vz[o0], vx[o0], vx[o1])
-            push_solid_tri(mut solid_tris, mut hull_pts, vz[o0], vx[o1], vz[o1])
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 2u64), oct_v(o0, 0u64), oct_v(o1, 0u64))
+            push_solid_tri_idx(mut mesh, verts, oct_v(o0, 2u64), oct_v(o1, 0u64), oct_v(o1, 2u64))
         }
     }
 
-    // 3. All 8 spherical octant corner domes (SEALS EVERY 3-WAY CORNER 100% WATERTIGHT!):
-    //    Check parity: for oct 7 (+1,+1,+1), (vx->vy) x (vx->vz) = (-1,+1,0) x (-1,0,+1) = (+1,+1,+1) -> CCW!
-    //    In general, parity = (sx*sy*sz > 0): positive -> [vx, vxy1, vxy2, vy, vyz1, vyz2, vz, vzx1, vzx2];
-    //    negative -> reverse order so outward normal ALWAYS points strictly outward!
+    // 3. All 8 spherical octant corner domes:
     for oct in 0..8u64 {
         let pos_parity = (((oct & 1u64) ^ ((oct >> 1u64) & 1u64) ^ ((oct >> 2u64) & 1u64)) == 1u64)
-        if high_detail {
-            let ring: [ScreenVert; 9] = if pos_parity {
-                [vx[oct], vxy1[oct], vxy2[oct], vy[oct], vyz1[oct], vyz2[oct], vz[oct], vzx1[oct], vzx2[oct]]
+        if ctx.high_detail {
+            let ring: [u8; 9] = if pos_parity {
+                [
+                    oct_v(oct, 0u64), oct_v(oct, 3u64), oct_v(oct, 4u64),
+                    oct_v(oct, 1u64), oct_v(oct, 5u64), oct_v(oct, 6u64),
+                    oct_v(oct, 2u64), oct_v(oct, 7u64), oct_v(oct, 8u64),
+                ]
             } else {
-                [vx[oct], vzx2[oct], vzx1[oct], vz[oct], vyz2[oct], vyz1[oct], vy[oct], vxy2[oct], vxy1[oct]]
+                [
+                    oct_v(oct, 0u64), oct_v(oct, 8u64), oct_v(oct, 7u64),
+                    oct_v(oct, 2u64), oct_v(oct, 6u64), oct_v(oct, 5u64),
+                    oct_v(oct, 1u64), oct_v(oct, 4u64), oct_v(oct, 3u64),
+                ]
             }
-            let apex = vmid[oct]
+            let apex = oct_v(oct, 9u64)
             for s in 0..9u64 {
                 let nxt = (s + 1u64) % 9u64
-                push_solid_tri(mut solid_tris, mut hull_pts, apex, ring[s], ring[nxt])
+                push_solid_tri_idx(mut mesh, verts, apex, ring[s], ring[nxt])
             }
         } else {
             if pos_parity {
-                push_solid_tri(mut solid_tris, mut hull_pts, vx[oct], vy[oct], vz[oct])
+                push_solid_tri_idx(mut mesh, verts, oct_v(oct, 0u64), oct_v(oct, 1u64), oct_v(oct, 2u64))
             } else {
-                push_solid_tri(mut solid_tris, mut hull_pts, vx[oct], vz[oct], vy[oct])
+                push_solid_tri_idx(mut mesh, verts, oct_v(oct, 0u64), oct_v(oct, 2u64), oct_v(oct, 1u64))
             }
         }
     }
 
-    // 4. Emit exterior convex-hull silhouette AA feather first, then watertight solid cubie mesh on top!
-    emit_convex_hull_aa(mut tris, hull_pts, aa_px)
-    for t in solid_tris { tris.push(t) }
+    // 4. Emit exterior convex-hull silhouette AA fringe first (strictly behind solid mesh),
+    //    using unique front-facing vertices on the stack (zero heap allocations!).
+    let hull_in: [ScreenVert; 80] = [dummy; 80]
+    let hull_n: u64 = 0u64
+    for vi in 0..MAX_CUBIE_VERTS {
+        if mesh.used[vi] {
+            hull_in[hull_n] = verts[vi]
+            hull_n += 1u64
+        }
+    }
+    emit_convex_hull_aa(mut tris, mut hull_in, hull_n, ctx.aa_px)
+
+    for ti in 0..mesh.tri_n {
+        let tri = mesh.tris[ti]
+        let a = verts[tri.0.to_u64()]
+        let b = verts[tri.1.to_u64()]
+        let c = verts[tri.2.to_u64()]
+        tris.push(ui.engine.tri_inst(
+            a.x, a.y, b.x, b.y, c.x, c.y,
+            a.col, b.col, c.col,
+            1.0, ui.engine.NO_CLIP, 0u32,
+        ))
+    }
 }
 
-/// Emit a precision 16-vertex rounded-rectangle 3D satin sticker directly into `tris` if front-facing!
+/// Emit a precision 16-vertex rounded-rectangle 3D satin sticker directly into `tris` if front-facing.
 priv fn emit_rounded_tile(
     mut tris: Vec<ui.engine.TriInst>,
-    center: Vec3,
-    n_world: Vec3,
-    ua: Vec3,
-    va: Vec3,
-    half: f32,
-    rad: f32,
-    bevel_tilt: f32,
-    edge_ao: f32,
-    rotating: bool,
-    anim_face: u8,
-    anim_angle: f32,
+    ctx: FrameContext,
+    it: CubieItem,
+    face: u8,
     base_col: ui.Color,
-    spec_strength: f32,
-    rim_strength: f32,
-    aa_px: f32,
-    yaw: f32,
-    pitch: f32,
-    cx: f32,
-    cy: f32,
-    focal: f32,
-    key_l: Vec3,
-    rim_l: Vec3,
 ) {
-    let rc_world = if rotating { rot_slice(center, anim_face, anim_angle) } else { center }
-    let rn_world = if rotating { rot_slice(n_world, anim_face, anim_angle) } else { n_world }
-    let c_cam = to_cam(rc_world, yaw, pitch)
-    let n_cam = v3_norm(to_cam(rn_world, yaw, pitch))
-    let to_eye = v3_norm(v3(-c_cam.x, -c_cam.y, 7.2 - c_cam.z))
+    let half: f32 = 0.394
+    let rad: f32 = 0.094
+    let stick_lift: f32 = 0.471
+    let bevel_tilt: f32 = 0.16
+    let edge_ao: f32 = 0.90
+    let spec_s: f32 = 0.065
+    let rim_s: f32 = if ctx.dark_theme { 0.055 } else { 0.03 }
+
+    let n_world = face_normal(face)
+    let ua = face_u_axis(face)
+    let va = face_v_axis(face)
+    let center = v3_add(v3(it.ix.to_f32(), it.iy.to_f32(), it.iz.to_f32()), v3_scale(n_world, stick_lift))
+
+    let rotating = ctx.anim_active && it.in_slice
+    let rc_world = if rotating { rot_slice(center, ctx.anim_face, ctx.anim_angle) } else { center }
+    let rn_world = if rotating { rot_slice(n_world, ctx.anim_face, ctx.anim_angle) } else { n_world }
+    let c_cam = to_cam(rc_world, ctx.yaw, ctx.pitch)
+    let n_cam = v3_norm(to_cam(rn_world, ctx.yaw, ctx.pitch))
+    let to_eye = v3_norm(v3(-c_cam.x, -c_cam.y, CAM_DIST - c_cam.z))
     if v3_dot(n_cam, to_eye) <= 0.015 { return }
 
-    let rua = if rotating { rot_slice(ua, anim_face, anim_angle) } else { ua }
-    let rva = if rotating { rot_slice(va, anim_face, anim_angle) } else { va }
-    let ua_cam = to_cam(rua, yaw, pitch)
-    let va_cam = to_cam(rva, yaw, pitch)
+    let rua = if rotating { rot_slice(ua, ctx.anim_face, ctx.anim_angle) } else { ua }
+    let rva = if rotating { rot_slice(va, ctx.anim_face, ctx.anim_angle) } else { va }
+    let ua_cam = to_cam(rua, ctx.yaw, ctx.pitch)
+    let va_cam = to_cam(rva, ctx.yaw, ctx.pitch)
 
     let inner = half - rad
     let c30: f32 = 0.8660254
@@ -749,19 +787,19 @@ priv fn emit_rounded_tile(
         (-inner, -half),
     ]
 
-    let (pcx, pcy) = project(c_cam, cx, cy, focal)
-    let pcc = shade_vertex(base_col, n_cam, c_cam, key_l, rim_l, 1.0, spec_strength, rim_strength)
+    let (pcx, pcy) = project(c_cam, ctx)
+    let pcc = shade_vertex(ctx, n_cam, c_cam, SurfaceSpec { base: base_col, ao: 1.0, spec_s, rim_s })
 
     let xs: [f32; 16] = [0.0; 16]
     let ys: [f32; 16] = [0.0; 16]
     let cs: [ui.Color; 16] = [pcc; 16]
-    let inv_half = if half > 0.001 { 1.0 / half } else { 1.0 }
+    let inv_half = 1.0 / half
 
     for i in 0..MAX_VERTS {
         let ou = offsets[i].0
         let ov = offsets[i].1
         let vp_cam = v3_add(c_cam, v3_add(v3_scale(ua_cam, ou), v3_scale(va_cam, ov)))
-        let (px, py) = project(vp_cam, cx, cy, focal)
+        let (px, py) = project(vp_cam, ctx)
         xs[i] = px
         ys[i] = py
 
@@ -769,100 +807,251 @@ priv fn emit_rounded_tile(
             n_cam,
             v3_add(v3_scale(ua_cam, ou * inv_half * bevel_tilt), v3_scale(va_cam, ov * inv_half * bevel_tilt)),
         ))
-        cs[i] = shade_vertex(base_col, vn_cam, vp_cam, key_l, rim_l, edge_ao, spec_strength, rim_strength)
+        cs[i] = shade_vertex(ctx, vn_cam, vp_cam, SurfaceSpec { base: base_col, ao: edge_ao, spec_s, rim_s })
     }
 
-    let poly = ShadedPoly {
+    emit_aa_poly(mut tris, ShadedPoly {
         xs, ys, cs
         cx: pcx, cy: pcy, cc: pcc
         n: MAX_VERTS
-        aa_px
-    }
-    emit_aa_poly(mut tris, poly)
+        aa_px: ctx.aa_px * 0.95
+    })
 }
 
-/// Emit a flat 4-vertex shaded quad (used for deep matte-black inner cube core).
-priv fn emit_box_quad(
+/// Emit a flat shaded rectangular quad for the matte-black inner cube core.
+priv fn emit_core_quad(
     mut tris: Vec<ui.engine.TriInst>,
+    ctx: FrameContext,
     center: Vec3,
     n_world: Vec3,
     ua: Vec3,
     va: Vec3,
-    half: f32,
-    base_col: ui.Color,
-    ao: f32,
-    aa_px: f32,
-    yaw: f32,
-    pitch: f32,
-    cx: f32,
-    cy: f32,
-    focal: f32,
-    key_l: Vec3,
-    rim_l: Vec3,
+    half_u: f32,
+    half_v: f32,
 ) {
-    let c_cam = to_cam(center, yaw, pitch)
-    let n_cam = v3_norm(to_cam(n_world, yaw, pitch))
-    let to_eye = v3_norm(v3(-c_cam.x, -c_cam.y, 7.2 - c_cam.z))
+    let c_cam = to_cam(center, ctx.yaw, ctx.pitch)
+    let n_cam = v3_norm(to_cam(n_world, ctx.yaw, ctx.pitch))
+    let to_eye = v3_norm(v3(-c_cam.x, -c_cam.y, CAM_DIST - c_cam.z))
     if v3_dot(n_cam, to_eye) <= 0.01 { return }
 
-    let ua_cam = to_cam(ua, yaw, pitch)
-    let va_cam = to_cam(va, yaw, pitch)
-    let (pcx, pcy) = project(c_cam, cx, cy, focal)
-    let pcc = shade_vertex(base_col, n_cam, c_cam, key_l, rim_l, ao, 0.02, 0.04)
+    let ua_cam = to_cam(ua, ctx.yaw, ctx.pitch)
+    let va_cam = to_cam(va, ctx.yaw, ctx.pitch)
+    let (pcx, pcy) = project(c_cam, ctx)
+    let mat = SurfaceSpec { base: ctx.core_col, ao: 0.45, spec_s: 0.015, rim_s: 0.02 }
+    let pcc = shade_vertex(ctx, n_cam, c_cam, mat)
 
-    let offs: [(f32, f32); 4] = [(-half, -half), (half, -half), (half, half), (-half, half)]
+    let offs: [(f32, f32); 4] = [(-half_u, -half_v), (half_u, -half_v), (half_u, half_v), (-half_u, half_v)]
     let xs: [f32; 16] = [0.0; 16]
     let ys: [f32; 16] = [0.0; 16]
     let cs: [ui.Color; 16] = [pcc; 16]
     for i in 0..4u64 {
         let vp_cam = v3_add(c_cam, v3_add(v3_scale(ua_cam, offs[i].0), v3_scale(va_cam, offs[i].1)))
-        let (px, py) = project(vp_cam, cx, cy, focal)
+        let (px, py) = project(vp_cam, ctx)
         xs[i] = px
         ys[i] = py
-        cs[i] = shade_vertex(base_col, n_cam, vp_cam, key_l, rim_l, ao, 0.02, 0.04)
+        cs[i] = shade_vertex(ctx, n_cam, vp_cam, mat)
     }
 
-    let poly = ShadedPoly {
+    emit_aa_poly(mut tris, ShadedPoly {
         xs, ys, cs
         cx: pcx, cy: pcy, cc: pcc
         n: 4u64
-        aa_px
-    }
-    emit_aa_poly(mut tris, poly)
+        aa_px: 0.6
+    })
 }
 
-/// Emit a sleek, floating screen-space-width 3D curved ribbon turn arrow with a crisp visible air gap!
+/// Emit the compact matte-black inner core box.
+/// When a slice turn is active, clips the core strictly to `n_slice · p <= 0.45` inside the
+/// stationary half-space so ZERO core corners can ever protrude during 45° rotations!
+priv fn emit_inner_core(mut tris: Vec<ui.engine.TriInst>, ctx: FrameContext) {
+    if !ctx.high_detail { return }
+    let h: f32 = 0.86
+    let min_x: f32 = if ctx.anim_active && ctx.anim_face == 4u8 { -0.45 } else { -h }
+    let max_x: f32 = if ctx.anim_active && ctx.anim_face == 1u8 {  0.45 } else {  h }
+    let min_y: f32 = if ctx.anim_active && ctx.anim_face == 3u8 { -0.45 } else { -h }
+    let max_y: f32 = if ctx.anim_active && ctx.anim_face == 0u8 {  0.45 } else {  h }
+    let min_z: f32 = if ctx.anim_active && ctx.anim_face == 5u8 { -0.45 } else { -h }
+    let max_z: f32 = if ctx.anim_active && ctx.anim_face == 2u8 {  0.45 } else {  h }
+
+    let mid_x = 0.5 * (min_x + max_x)
+    let mid_y = 0.5 * (min_y + max_y)
+    let mid_z = 0.5 * (min_z + max_z)
+    let hx = 0.5 * (max_x - min_x)
+    let hy = 0.5 * (max_y - min_y)
+    let hz = 0.5 * (max_z - min_z)
+
+    emit_core_quad(mut tris, ctx, v3(mid_x, max_y, mid_z), face_normal(0u8), face_u_axis(0u8), face_v_axis(0u8), hx, hz)
+    emit_core_quad(mut tris, ctx, v3(max_x, mid_y, mid_z), face_normal(1u8), face_u_axis(1u8), face_v_axis(1u8), hz, hy)
+    emit_core_quad(mut tris, ctx, v3(mid_x, mid_y, max_z), face_normal(2u8), face_u_axis(2u8), face_v_axis(2u8), hx, hy)
+    emit_core_quad(mut tris, ctx, v3(mid_x, min_y, mid_z), face_normal(3u8), face_u_axis(3u8), face_v_axis(3u8), hx, hz)
+    emit_core_quad(mut tris, ctx, v3(min_x, mid_y, mid_z), face_normal(4u8), face_u_axis(4u8), face_v_axis(4u8), hz, hy)
+    emit_core_quad(mut tris, ctx, v3(mid_x, mid_y, min_z), face_normal(5u8), face_u_axis(5u8), face_v_axis(5u8), hx, hy)
+}
+
+/// Emit a circular matte-black axle/seam disc strictly inside the separating plane `n_slice · p = 0.50`
+/// (radius `0.86`, well inside the inscribed circle `1.468` of the rotated layer -> zero protrusion!).
+priv fn emit_slice_seam_disc(mut tris: Vec<ui.engine.TriInst>, ctx: FrameContext, face_toward_slice: bool) {
+    if !ctx.high_detail || !ctx.anim_active { return }
+    let n_slice = face_normal(ctx.anim_face)
+    let n_world = if face_toward_slice { n_slice } else { v3_scale(n_slice, -1.0) }
+    let ua = face_u_axis(ctx.anim_face)
+    let va = face_v_axis(ctx.anim_face)
+    let center = v3_scale(n_slice, 0.50)
+
+    let c_cam = to_cam(center, ctx.yaw, ctx.pitch)
+    let n_cam = v3_norm(to_cam(n_world, ctx.yaw, ctx.pitch))
+    let to_eye = v3_norm(v3(-c_cam.x, -c_cam.y, CAM_DIST - c_cam.z))
+    if v3_dot(n_cam, to_eye) <= 0.01 { return }
+
+    let ua_cam = to_cam(ua, ctx.yaw, ctx.pitch)
+    let va_cam = to_cam(va, ctx.yaw, ctx.pitch)
+    let (pcx, pcy) = project(c_cam, ctx)
+    let mat = SurfaceSpec { base: ctx.core_col, ao: 0.42, spec_s: 0.015, rim_s: 0.02 }
+    let pcc = shade_vertex(ctx, n_cam, c_cam, mat)
+
+    let radius: f32 = 0.86
+    let xs: [f32; 16] = [0.0; 16]
+    let ys: [f32; 16] = [0.0; 16]
+    let cs: [ui.Color; 16] = [pcc; 16]
+    for i in 0..MAX_VERTS {
+        let ang = (i.to_f32() / MAX_VERTS.to_f32()) * (2.0 * PI)
+        let ou = cos_f32(ang) * radius
+        let ov = sin_f32(ang) * radius
+        let vp_cam = v3_add(c_cam, v3_add(v3_scale(ua_cam, ou), v3_scale(va_cam, ov)))
+        let (px, py) = project(vp_cam, ctx)
+        xs[i] = px
+        ys[i] = py
+        cs[i] = shade_vertex(ctx, n_cam, vp_cam, mat)
+    }
+
+    emit_aa_poly(mut tris, ShadedPoly {
+        xs, ys, cs
+        cx: pcx, cy: pcy, cc: pcc
+        n: MAX_VERTS
+        aa_px: 0.55
+    })
+}
+
+/// Emit one crisp arrowhead triangle with NON-OVERLAPPING mitered outer silhouette border + AA fringe.
+/// Because the rim sits strictly outside the crimson triangle perimeter, there is ZERO salmon-pink
+/// or grey bleed through the core at any `arrow_opacity` on both dark and light backgrounds!
+priv fn emit_arrow_head(
+    mut tris: Vec<ui.engine.TriInst>,
+    anchor_x: f32,
+    anchor_y: f32,
+    ux: f32,
+    uy: f32,
+    head_len: f32,
+    head_w: f32,
+    rim_w: f32,
+    core_col: ui.Color,
+    rim_col: ui.Color,
+) {
+    let pnx = -uy
+    let pny = ux
+    let tip_x = anchor_x + ux * head_len * 0.72
+    let tip_y = anchor_y + uy * head_len * 0.72
+    let base_x = anchor_x - ux * head_len * 0.28
+    let base_y = anchor_y - uy * head_len * 0.28
+
+    let vx: [f32; 3] = [base_x - pnx * head_w, base_x + pnx * head_w, tip_x]
+    let vy: [f32; 3] = [base_y - pny * head_w, base_y + pny * head_w, tip_y]
+
+    let area2 = (vx[1u64] - vx[0u64]) * (vy[2u64] - vy[0u64]) - (vy[1u64] - vy[0u64]) * (vx[2u64] - vx[0u64])
+    if area2 > -0.05 && area2 < 0.05 { return }
+    let sign: f32 = if area2 > 0.0 { 1.0 } else { -1.0 }
+
+    // Outward unit normals of the 3 edges: (0->1), (1->2), (2->0).
+    let enx: [f32; 3] = [0.0; 3]
+    let eny: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        let dx = vx[j] - vx[i]
+        let dy = vy[j] - vy[i]
+        let len = sqrt_f32(dx * dx + dy * dy)
+        if len > 0.0001 {
+            enx[i] = (dy / len) * sign
+            eny[i] = (-dx / len) * sign
+        }
+    }
+
+    // Mitered outer border ring (`ox, oy`) and AA outer feather (`fx, fy`) strictly outside core!
+    let aa_pt: f32 = 1.1
+    let ox: [f32; 3] = [0.0; 3]
+    let oy: [f32; 3] = [0.0; 3]
+    let fx: [f32; 3] = [0.0; 3]
+    let fy: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let prev = if i == 0u64 { 2u64 } else { i - 1u64 }
+        let bx = enx[prev] + enx[i]
+        let by = eny[prev] + eny[i]
+        let blen = sqrt_f32(bx * bx + by * by)
+        let (mx, my) = if blen > 0.001 { (bx / blen, by / blen) } else { (enx[i], eny[i]) }
+        let denom = mx * enx[i] + my * eny[i]
+        let miter = if denom > 0.35 { 1.0 / denom } else { 2.6 }
+        ox[i] = vx[i] + mx * (rim_w * miter)
+        oy[i] = vy[i] + my * (rim_w * miter)
+        fx[i] = vx[i] + mx * ((rim_w + aa_pt) * miter)
+        fy[i] = vy[i] + my * ((rim_w + aa_pt) * miter)
+    }
+
+    // 1. Non-overlapping outer silhouette frame + outer AA feather around all 3 edges.
+    let zr = rim_col.with_alpha(0.0)
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        tris.push(ui.engine.tri_inst(vx[i], vy[i], vx[j], vy[j], ox[j], oy[j], rim_col, rim_col, rim_col, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(vx[i], vy[i], ox[j], oy[j], ox[i], oy[i], rim_col, rim_col, rim_col, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(ox[i], oy[i], ox[j], oy[j], fx[j], fy[j], rim_col, rim_col, zr, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(ox[i], oy[i], fx[j], fy[j], fx[i], fy[i], rim_col, zr, zr, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+
+    // 2. Pure crimson core triangle (shared exact boundary vertices `(vx, vy)` -> zero gap, zero bleed!).
+    tris.push(ui.engine.tri_inst(
+        vx[0u64], vy[0u64], vx[1u64], vy[1u64], vx[2u64], vy[2u64],
+        core_col, core_col, core_col,
+        1.0, ui.engine.NO_CLIP, 0u32,
+    ))
+}
+
+/// Emit a choreographed floating 3D turn arrow:
+/// - Smooth `arrow_opacity` fade + subtle `arrow_pulse` breath
+/// - Non-overlapping outer silhouette border (ZERO salmon-pink/grey tail bleed on `#000` or `#FFF`!)
+/// - Distinct **double-chevron tandem arrowheads** + wider `1.05*PI` arc for 180° (`2`) moves!
 priv fn emit_floating_turn_arrow(
     mut tris: Vec<ui.engine.TriInst>,
-    n: Vec3,
-    ua: Vec3,
-    va: Vec3,
-    p: u8,
-    yaw: f32,
-    pitch: f32,
-    cx: f32,
-    cy: f32,
-    focal: f32,
-    min_dim: f32,
-    dark_theme: bool,
+    ctx: FrameContext,
+    move_id: u8,
+    arrow_opacity: f32,
+    arrow_pulse: f32,
 ) {
+    let op = clamp01(arrow_opacity)
+    if op <= 0.005 || move_id >= 18u8 { return }
+
+    let face = move_id / 3u8
+    let p = move_id % 3u8
+    let n = face_normal(face)
+    let ua = face_u_axis(face)
+    let va = face_v_axis(face)
+
     let dir: f32 = if p == 2u8 { 1.0 } else { -1.0 }
     let is_double = p == 1u8
-    let sweep: f32 = if is_double { PI * 0.92 } else { PI * 0.64 }
+    let sweep: f32 = if is_double { PI * 1.05 } else { PI * 0.64 }
 
-    let eye_w = rot_y(rot_x(v3(0.0, 0.0, 1.0), -pitch), -yaw)
+    let eye_w = v3_norm(eye_world_pos(ctx.yaw, ctx.pitch))
     let face_dot = v3_dot(n, eye_w)
+    let pulse = if arrow_pulse < -1.0 { -1.0 } else if arrow_pulse > 1.0 { 1.0 } else { arrow_pulse }
+    let pulse_lift = pulse * 0.065
 
     let (lift, r_arc, mid_a): (f32, f32, f32) = if face_dot > 0.12 {
         let eu = v3_dot(eye_w, ua)
         let ev = v3_dot(eye_w, va)
         let a = std.f64.atan2(ev.to_f64(), eu.to_f64()).to_f32()
-        (2.34, 0.72, a)
+        (2.34 + pulse_lift, 0.72 + pulse * 0.025, a)
     } else {
         let eu = v3_dot(eye_w, ua)
         let ev = v3_dot(eye_w, va)
         let a = std.f64.atan2(ev.to_f64(), eu.to_f64()).to_f32()
-        (1.06, 2.28, a)
+        (1.06, 2.28 + pulse_lift, a)
     }
 
     let start_a = mid_a - dir * (sweep * 0.5)
@@ -875,7 +1064,7 @@ priv fn emit_floating_turn_arrow(
         let t = s.to_f32() / segs.to_f32()
         let a = start_a + dir * sweep * t
         let wp = v3_add(c_l, v3_add(v3_scale(ua, cos_f32(a) * r_arc), v3_scale(va, sin_f32(a) * r_arc)))
-        let (sx, sy) = project(to_cam(wp, yaw, pitch), cx, cy, focal)
+        let (sx, sy) = project(to_cam(wp, ctx.yaw, ctx.pitch), ctx)
         px[s] = sx
         py[s] = sy
     }
@@ -894,160 +1083,155 @@ priv fn emit_floating_turn_arrow(
         }
     }
 
-    let scale_pt = min_dim / 400.0
+    let pulse_scale = 1.0 + pulse * 0.035
+    let scale_pt = (ctx.min_dim / 400.0) * pulse_scale
     let base_hw = 3.2 * scale_pt
-    let aa_pt: f32 = 1.25
+    let rim_w = 1.45 * scale_pt
+    let aa_pt: f32 = 1.15
+    let head_len = 13.2 * scale_pt
+    let head_w = 8.6 * scale_pt
 
-    let rim_col = if dark_theme {
-        ui.Color.srgb(248u8, 249u8, 252u8, 0.96)
-    } else {
-        ui.Color.srgb(12u8, 13u8, 16u8, 0.92)
-    }
-    let core_col = ui.Color.srgb(237u8, 35u8, 68u8, 1.0) // #ED2344 official Blood crimson
-
-    for pass in 0..2u64 {
-        let is_rim = pass == 0u64
-        let extra = if is_rim { 1.55 * scale_pt } else { 0.0 }
-        let col = if is_rim { rim_col } else { core_col }
-
-        for s in 0..segs {
-            let t0 = s.to_f32() / segs.to_f32()
-            let t1 = (s + 1u64).to_f32() / segs.to_f32()
-            let hw0 = base_hw * (0.42 + 0.68 * t0) + extra
-            let hw1 = base_hw * (0.42 + 0.68 * t1) + extra
-            let al0 = col.a * (0.10 + 0.90 * t0)
-            let al1 = col.a * (0.10 + 0.90 * t1)
-            let c0 = ui.Color { r: col.r, g: col.g, b: col.b, a: al0 }
-            let c1 = ui.Color { r: col.r, g: col.g, b: col.b, a: al1 }
-            let z0 = ui.Color { r: col.r, g: col.g, b: col.b, a: 0.0 }
-            let z1 = ui.Color { r: col.r, g: col.g, b: col.b, a: 0.0 }
-
-            let l0x = px[s] - nx[s] * hw0;        let l0y = py[s] - ny[s] * hw0
-            let r0x = px[s] + nx[s] * hw0;        let r0y = py[s] + ny[s] * hw0
-            let l1x = px[s + 1u64] - nx[s + 1u64] * hw1; let l1y = py[s + 1u64] - ny[s + 1u64] * hw1
-            let r1x = px[s + 1u64] + nx[s + 1u64] * hw1; let r1y = py[s + 1u64] + ny[s + 1u64] * hw1
-
-            let fl0x = px[s] - nx[s] * (hw0 + aa_pt);        let fl0y = py[s] - ny[s] * (hw0 + aa_pt)
-            let fr0x = px[s] + nx[s] * (hw0 + aa_pt);        let fr0y = py[s] + ny[s] * (hw0 + aa_pt)
-            let fl1x = px[s + 1u64] - nx[s + 1u64] * (hw1 + aa_pt); let fl1y = py[s + 1u64] - ny[s + 1u64] * (hw1 + aa_pt)
-            let fr1x = px[s + 1u64] + nx[s + 1u64] * (hw1 + aa_pt); let fr1y = py[s + 1u64] + ny[s + 1u64] * (hw1 + aa_pt)
-
-            tris.push(ui.engine.tri_inst(l0x, l0y, r0x, r0y, r1x, r1y, c0, c0, c1, 1.0, ui.engine.NO_CLIP, 0u32))
-            tris.push(ui.engine.tri_inst(l0x, l0y, r1x, r1y, l1x, l1y, c0, c1, c1, 1.0, ui.engine.NO_CLIP, 0u32))
-            tris.push(ui.engine.tri_inst(fl0x, fl0y, l0x, l0y, l1x, l1y, z0, c0, c1, 1.0, ui.engine.NO_CLIP, 0u32))
-            tris.push(ui.engine.tri_inst(fl0x, fl0y, l1x, l1y, fl1x, fl1y, z0, c1, z1, 1.0, ui.engine.NO_CLIP, 0u32))
-            tris.push(ui.engine.tri_inst(r0x, r0y, fr0x, fr0y, fr1x, fr1y, c0, z0, z1, 1.0, ui.engine.NO_CLIP, 0u32))
-            tris.push(ui.engine.tri_inst(r0x, r0y, fr1x, fr1y, r1x, r1y, c0, z1, c1, 1.0, ui.engine.NO_CLIP, 0u32))
+    // For 180° double-turns, find the exact screen-space backtrack index for the rear tandem chevron
+    // with clean air-gap clearance between rear tip rim and front base rim.
+    let rear_idx: u64 = segs
+    if is_double {
+        let want_dist = head_len * 1.38
+        let acc: f32 = 0.0
+        let k = segs
+        while k > 4u64 && acc < want_dist {
+            let dx = px[k] - px[k - 1u64]
+            let dy = py[k] - py[k - 1u64]
+            acc += sqrt_f32(dx * dx + dy * dy)
+            k -= 1u64
         }
+        rear_idx = k
+    }
+    let shaft_end = if is_double { rear_idx } else { segs }
 
-        let tx = px[segs] - px[segs - 1u64]
-        let ty = py[segs] - py[segs - 1u64]
-        let tlen = sqrt_f32(tx * tx + ty * ty)
-        if tlen > 0.001 {
-            let ux = tx / tlen
-            let uy = ty / tlen
-            let pnx = -uy
-            let pny = ux
-            let head_len = 13.5 * scale_pt + extra * 1.4
-            let head_w = 8.8 * scale_pt + extra * 1.3
-            let tip_x = px[segs] + ux * head_len * 0.72
-            let tip_y = py[segs] + uy * head_len * 0.72
-            let base_x = px[segs] - ux * head_len * 0.28
-            let base_y = py[segs] - uy * head_len * 0.28
+    let rim_base = if ctx.dark_theme {
+        ui.Color.srgb(246u8, 247u8, 250u8, 0.92)
+    } else {
+        ui.Color.srgb(12u8, 13u8, 16u8, 0.88)
+    }
+    let core_base = ui.Color.srgb(237u8, 35u8, 68u8, 1.0) // #ED2344 official Blood crimson
 
-            let h0x = base_x - pnx * head_w; let h0y = base_y - pny * head_w
-            let h1x = base_x + pnx * head_w; let h1y = base_y + pny * head_w
+    // Single geometric pass: pure crimson core [l..r] + NON-OVERLAPPING outer rim rails [bl..l] & [r..br]
+    // + analytical AA fringes outside the rim rails. Zero double-blended bleed!
+    for s in 0..shaft_end {
+        let t0 = s.to_f32() / shaft_end.to_f32()
+        let t1 = (s + 1u64).to_f32() / shaft_end.to_f32()
+        let hw0 = base_hw * (0.42 + 0.68 * t0)
+        let hw1 = base_hw * (0.42 + 0.68 * t1)
+        let rw0 = rim_w * (0.55 + 0.45 * t0)
+        let rw1 = rim_w * (0.55 + 0.45 * t1)
 
-            let xs: [f32; 16] = [0.0; 16]
-            let ys: [f32; 16] = [0.0; 16]
-            let cs: [ui.Color; 16] = [col; 16]
-            xs[0u64] = h0x; ys[0u64] = h0y
-            xs[1u64] = h1x; ys[1u64] = h1y
-            xs[2u64] = tip_x; ys[2u64] = tip_y
-            let head = ShadedPoly {
-                xs, ys, cs
-                cx: (h0x + h1x + tip_x) / 3.0
-                cy: (h0y + h1y + tip_y) / 3.0
-                cc: col
-                n: 3u64
-                aa_px: 1.15
-            }
-            emit_aa_poly(mut tris, head)
+        // Tail alpha ramps cleanly; rim ramps smoothly with t^1.35 so fine tail tip never halos grey.
+        let ca0 = (0.12 + 0.88 * t0) * op
+        let ca1 = (0.12 + 0.88 * t1) * op
+        let ra0 = (t0 * sqrt_f32(t0)) * op
+        let ra1 = (t1 * sqrt_f32(t1)) * op
+
+        let cc0 = core_base.scale_alpha(ca0)
+        let cc1 = core_base.scale_alpha(ca1)
+        let rc0 = rim_base.scale_alpha(ra0)
+        let rc1 = rim_base.scale_alpha(ra1)
+        let zr0 = rim_base.with_alpha(0.0)
+        let zr1 = rim_base.with_alpha(0.0)
+
+        let l0x = px[s] - nx[s] * hw0;                let l0y = py[s] - ny[s] * hw0
+        let r0x = px[s] + nx[s] * hw0;                let r0y = py[s] + ny[s] * hw0
+        let l1x = px[s + 1u64] - nx[s + 1u64] * hw1;  let l1y = py[s + 1u64] - ny[s + 1u64] * hw1
+        let r1x = px[s + 1u64] + nx[s + 1u64] * hw1;  let r1y = py[s + 1u64] + ny[s + 1u64] * hw1
+
+        let bl0x = px[s] - nx[s] * (hw0 + rw0);               let bl0y = py[s] - ny[s] * (hw0 + rw0)
+        let br0x = px[s] + nx[s] * (hw0 + rw0);               let br0y = py[s] + ny[s] * (hw0 + rw0)
+        let bl1x = px[s + 1u64] - nx[s + 1u64] * (hw1 + rw1); let bl1y = py[s + 1u64] - ny[s + 1u64] * (hw1 + rw1)
+        let br1x = px[s + 1u64] + nx[s + 1u64] * (hw1 + rw1); let br1y = py[s + 1u64] + ny[s + 1u64] * (hw1 + rw1)
+
+        let fl0x = px[s] - nx[s] * (hw0 + rw0 + aa_pt);               let fl0y = py[s] - ny[s] * (hw0 + rw0 + aa_pt)
+        let fr0x = px[s] + nx[s] * (hw0 + rw0 + aa_pt);               let fr0y = py[s] + ny[s] * (hw0 + rw0 + aa_pt)
+        let fl1x = px[s + 1u64] - nx[s + 1u64] * (hw1 + rw1 + aa_pt); let fl1y = py[s + 1u64] - ny[s + 1u64] * (hw1 + rw1 + aa_pt)
+        let fr1x = px[s + 1u64] + nx[s + 1u64] * (hw1 + rw1 + aa_pt); let fr1y = py[s + 1u64] + ny[s + 1u64] * (hw1 + rw1 + aa_pt)
+
+        // Pure crimson interior shaft
+        tris.push(ui.engine.tri_inst(l0x, l0y, r0x, r0y, r1x, r1y, cc0, cc0, cc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(l0x, l0y, r1x, r1y, l1x, l1y, cc0, cc1, cc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        // Left outer border rail + AA fringe
+        tris.push(ui.engine.tri_inst(bl0x, bl0y, l0x, l0y, l1x, l1y, rc0, rc0, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(bl0x, bl0y, l1x, l1y, bl1x, bl1y, rc0, rc1, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(fl0x, fl0y, bl0x, bl0y, bl1x, bl1y, zr0, rc0, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(fl0x, fl0y, bl1x, bl1y, fl1x, fl1y, zr0, rc1, zr1, 1.0, ui.engine.NO_CLIP, 0u32))
+        // Right outer border rail + AA fringe
+        tris.push(ui.engine.tri_inst(r0x, r0y, br0x, br0y, br1x, br1y, rc0, rc0, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(r0x, r0y, br1x, br1y, r1x, r1y, rc0, rc1, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(br0x, br0y, fr0x, fr0y, fr1x, fr1y, rc0, zr0, zr1, 1.0, ui.engine.NO_CLIP, 0u32))
+        tris.push(ui.engine.tri_inst(br0x, br0y, fr1x, fr1y, br1x, br1y, rc0, zr1, rc1, 1.0, ui.engine.NO_CLIP, 0u32))
+    }
+
+    let head_core = core_base.scale_alpha(op)
+    let head_rim = rim_base.scale_alpha(op)
+
+    // Primary arrowhead at arc tip `segs`.
+    let tx1 = px[segs] - px[segs - 1u64]
+    let ty1 = py[segs] - py[segs - 1u64]
+    let tlen1 = sqrt_f32(tx1 * tx1 + ty1 * ty1)
+    if tlen1 > 0.001 {
+        emit_arrow_head(
+            mut tris,
+            px[segs], py[segs],
+            tx1 / tlen1, ty1 / tlen1,
+            head_len, head_w, rim_w,
+            head_core, head_rim,
+        )
+    }
+
+    // Secondary tandem chevron arrowhead for 180° double turns (`U2`, `R2`, `F2`, `D2`, `L2`, `B2`).
+    if is_double && rear_idx >= 1u64 && rear_idx < segs {
+        let tx0 = px[rear_idx] - px[rear_idx - 1u64]
+        let ty0 = py[rear_idx] - py[rear_idx - 1u64]
+        let tlen0 = sqrt_f32(tx0 * tx0 + ty0 * ty0)
+        if tlen0 > 0.001 {
+            emit_arrow_head(
+                mut tris,
+                px[rear_idx], py[rear_idx],
+                tx0 / tlen0, ty0 / tlen0,
+                head_len * 0.90, head_w * 0.92, rim_w,
+                head_core, head_rim,
+            )
         }
     }
 }
 
-/// Build the full GPU triangle list for the flagship 3D watertight beveled Rubik's cube!
-pub fn build_cube_tris(
-    fc: bloodcube.cube.FaceletCube,
-    w: f32,
-    h: f32,
-    params: Cube3dParams,
-) -> Vec<ui.engine.TriInst> {
-    let min_dim = if w < h { w } else { h }
-    let cx = w * 0.5
-    let cy = h * 0.53
-    let focal = min_dim * 0.98
-    let key_l = v3_norm(v3(-0.48, 0.82, 0.52))
-    let rim_l = v3_norm(v3(0.72, 0.36, -0.45))
-    let aa_px: f32 = if min_dim < 90.0 { 0.85 } else { 1.10 }
-
-    let has_anim = params.active_move < 18u8 && params.anim_t > 0.001
-    let anim_face = if params.active_move < 18u8 { params.active_move / 3u8 } else { 255u8 }
-    let anim_angle: f32 = if has_anim {
-        let p = params.active_move % 3u8
-        let target = if p == 0u8 { PI * 0.5 } else if p == 1u8 { PI } else { -PI * 0.5 }
-        let t = clamp01(params.anim_t)
-        let ease = if t < 0.5 { 4.0 * t * t * t } else { let u = -2.0 * t + 2.0; 1.0 - (u * u * u) * 0.5 }
-        target * ease
-    } else {
-        0.0
+/// Sort a stack array of cubies strictly farthest-to-nearest by `dist_sq`.
+priv fn sort_items_desc(mut arr: [CubieItem; 26], n: u64) {
+    for i in 1..n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64].dist_sq < key.dist_sq {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
     }
+}
 
-    let body_outer = if params.dark_theme {
-        ui.Color.srgb(30u8, 33u8, 41u8, 1.0)
-    } else {
-        ui.Color.srgb(26u8, 29u8, 36u8, 1.0)
-    }
-    let body_seam = ui.Color.srgb(12u8, 13u8, 17u8, 1.0)
-    let core_col = ui.Color.srgb(6u8, 7u8, 9u8, 1.0)
+/// Compute exact plane-separated painter's order for all 26 cubies.
+/// Returns `(ordered_26, slice_in_front, stat_count, rot_count)`.
+/// When `anim_active`, ALL stationary cubies (`17`) and ALL rotating cubies (`9`) are strictly
+/// partitioned by the separating plane `n_slice · eye_w - 0.5`, eliminating inter-layer z-seams!
+fn compute_cubie_order(
+    yaw: f32,
+    pitch: f32,
+    anim_active: bool,
+    anim_face: u8,
+    anim_angle: f32,
+) -> ([CubieItem; 26], bool, u64, u64) {
+    let empty = CubieItem { ix: 0i32, iy: 0i32, iz: 0i32, dist_sq: 0.0, in_slice: false }
+    let stat_arr: [CubieItem; 26] = [empty; 26]
+    let rot_arr: [CubieItem; 26] = [empty; 26]
+    let stat_n: u64 = 0u64
+    let rot_n: u64 = 0u64
 
-    let tris: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(6400u64)
-
-    // Precision machined speedcube proportions:
-    // Flat face spans [-0.414, +0.414] (inner = 0.468 - 0.054), sticker sits strictly inside [-0.394, +0.394]!
-    let half_chunk: f32 = 0.468
-    let bevel_r: f32 = 0.054
-    let half_stick: f32 = 0.394
-    let rad_stick: f32 = 0.094
-    let stick_lift: f32 = 0.471
-
-    let normals: [Vec3; 6] = [
-        v3(0.0, 1.0, 0.0),   // 0: U
-        v3(1.0, 0.0, 0.0),   // 1: R
-        v3(0.0, 0.0, 1.0),   // 2: F
-        v3(0.0, -1.0, 0.0),  // 3: D
-        v3(-1.0, 0.0, 0.0),  // 4: L
-        v3(0.0, 0.0, -1.0),  // 5: B
-    ]
-    let u_axes: [Vec3; 6] = [
-        v3(1.0, 0.0, 0.0),   // U
-        v3(0.0, 0.0, -1.0),  // R
-        v3(1.0, 0.0, 0.0),   // F
-        v3(1.0, 0.0, 0.0),   // D
-        v3(0.0, 0.0, 1.0),   // L
-        v3(-1.0, 0.0, 0.0),  // B
-    ]
-    let v_axes: [Vec3; 6] = [
-        v3(0.0, 0.0, -1.0),  // U
-        v3(0.0, 1.0, 0.0),   // R
-        v3(0.0, 1.0, 0.0),   // F
-        v3(0.0, 0.0, 1.0),   // D
-        v3(0.0, 1.0, 0.0),   // L
-        v3(0.0, 1.0, 0.0),   // B
-    ]
-
-    let items: Vec<RenderItem> = Vec.with_capacity<RenderItem>(26u64)
     for ix_u in 0..3i32 {
         let ix = ix_u - 1i32
         for iy_u in 0..3i32 {
@@ -1055,101 +1239,179 @@ pub fn build_cube_tris(
             for iz_u in 0..3i32 {
                 let iz = iz_u - 1i32
                 if ix == 0i32 && iy == 0i32 && iz == 0i32 { continue }
-                let rotating = has_anim && in_face_slice(ix, iy, iz, anim_face)
+                let in_sl = anim_active && in_face_slice(ix, iy, iz, anim_face)
                 let wpos = v3(ix.to_f32(), iy.to_f32(), iz.to_f32())
-                let rpos = if rotating { rot_slice(wpos, anim_face, anim_angle) } else { wpos }
-                let cp = to_cam(rpos, params.yaw, params.pitch)
-                let dz = 7.2 - cp.z
+                let rpos = if in_sl { rot_slice(wpos, anim_face, anim_angle) } else { wpos }
+                let cp = to_cam(rpos, yaw, pitch)
+                let dz = CAM_DIST - cp.z
                 let dist_sq = cp.x * cp.x + cp.y * cp.y + dz * dz
-                items.push(RenderItem { ix, iy, iz, dist_sq })
+                let item = CubieItem { ix, iy, iz, dist_sq, in_slice: in_sl }
+                if in_sl {
+                    rot_arr[rot_n] = item
+                    rot_n += 1u64
+                } else {
+                    stat_arr[stat_n] = item
+                    stat_n += 1u64
+                }
             }
         }
     }
 
-    // Exact perspective painter's sort: farthest from camera eye (largest dist_sq) FIRST, nearest LAST!
-    let in_len = items.len()
-    for i in 1..in_len {
-        let key = items[i]
-        let j = i
-        while j > 0u64 && items[j - 1u64].dist_sq < key.dist_sq {
-            items[j] = items[j - 1u64]
-            j -= 1u64
+    sort_items_desc(mut stat_arr, stat_n)
+    sort_items_desc(mut rot_arr, rot_n)
+
+    let eye_w = eye_world_pos(yaw, pitch)
+    let slice_in_front = if anim_active {
+        v3_dot(face_normal(anim_face), eye_w) - 0.5 >= 0.0
+    } else {
+        false
+    }
+
+    let ordered: [CubieItem; 26] = [empty; 26]
+    let out_n: u64 = 0u64
+    if !anim_active || slice_in_front {
+        for i in 0..stat_n { ordered[out_n] = stat_arr[i]; out_n += 1u64 }
+        for i in 0..rot_n  { ordered[out_n] = rot_arr[i];  out_n += 1u64 }
+    } else {
+        for i in 0..rot_n  { ordered[out_n] = rot_arr[i];  out_n += 1u64 }
+        for i in 0..stat_n { ordered[out_n] = stat_arr[i]; out_n += 1u64 }
+    }
+    (ordered, slice_in_front, stat_n, rot_n)
+}
+
+/// Emit one cubie body + all of its exterior satin stickers.
+priv fn emit_cubie_and_stickers(
+    mut tris: Vec<ui.engine.TriInst>,
+    ctx: FrameContext,
+    fc: bloodcube.cube.FaceletCube,
+    it: CubieItem,
+) {
+    let half_chunk: f32 = 0.468
+    let bevel_r: f32 = 0.054
+    emit_solid_beveled_cubie(mut tris, ctx, it, half_chunk, bevel_r)
+
+    for f in 0..6u64 {
+        let fu = f.to_u8()
+        let is_ext = match fu {
+            0u8 => it.iy == 1i32
+            1u8 => it.ix == 1i32
+            2u8 => it.iz == 1i32
+            3u8 => it.iy == -1i32
+            4u8 => it.ix == -1i32
+            _   => it.iz == -1i32
         }
-        items[j] = key
+        if !is_ext { continue }
+
+        let s_idx: u64 = match fu {
+            0u8 => ((it.iz + 1i32) * 3i32 + (it.ix + 1i32)).to_u64()
+            1u8 => (9i32 + (1i32 - it.iy) * 3i32 + (1i32 - it.iz)).to_u64()
+            2u8 => (18i32 + (1i32 - it.iy) * 3i32 + (it.ix + 1i32)).to_u64()
+            3u8 => (27i32 + (1i32 - it.iz) * 3i32 + (it.ix + 1i32)).to_u64()
+            4u8 => (36i32 + (1i32 - it.iy) * 3i32 + (it.iz + 1i32)).to_u64()
+            _   => (45i32 + (1i32 - it.iy) * 3i32 + (1i32 - it.ix)).to_u64()
+        }
+        emit_rounded_tile(mut tris, ctx, it, fu, sticker_color(fc.s[s_idx]))
+    }
+}
+
+/// Zero-allocation hot-path GPU triangle builder reusing caller's `out` buffer capacity.
+pub fn build_cube_tris_into(
+    fc: bloodcube.cube.FaceletCube,
+    w: f32,
+    h: f32,
+    params: Cube3dParams,
+    mut out: Vec<ui.engine.TriInst>,
+) {
+    out.clear()
+    let min_dim = if w < h { w } else { h }
+    if !(min_dim > 1.0) { return }
+
+    let has_anim = params.anim_active && params.active_move < 18u8
+    let anim_face = if params.active_move < 18u8 { params.active_move / 3u8 } else { 255u8 }
+    let anim_angle = if has_anim && std.f32.is_finite(params.anim_angle_rad) { params.anim_angle_rad } else { 0.0 }
+
+    let body_outer = if params.dark_theme {
+        ui.Color.srgb(26u8, 29u8, 36u8, 1.0)
+    } else {
+        ui.Color.srgb(24u8, 27u8, 34u8, 1.0)
+    }
+    let body_seam = ui.Color.srgb(11u8, 12u8, 15u8, 1.0)
+    let body_hi = ui.Color.mix_srgb(body_outer, ui.Color.srgb(92u8, 96u8, 104u8, 1.0), 0.35)
+    let core_col = ui.Color.srgb(6u8, 7u8, 9u8, 1.0)
+
+    let ctx = FrameContext {
+        yaw: if std.f32.is_finite(params.yaw) { params.yaw } else { HOME_YAW }
+        pitch: if std.f32.is_finite(params.pitch) { params.pitch } else { HOME_PITCH }
+        cx: w * 0.5
+        cy: h * 0.53
+        focal: min_dim * 0.98
+        min_dim
+        aa_px: if min_dim < 90.0 { 0.85 } else { 1.10 }
+        high_detail: min_dim >= 90.0
+        dark_theme: params.dark_theme
+        anim_active: has_anim
+        anim_face
+        anim_angle
+        highlight_face: params.highlight_face
+        key_l: v3_norm(v3(-0.48, 0.82, 0.52))
+        rim_l: v3_norm(v3(0.72, 0.36, -0.45))
+        body_outer
+        body_seam
+        body_hi
+        core_col
     }
 
-    // Draw matte-black inner core STRICTLY FIRST so it seals inter-cubie gaps without EVER clipping any cubie!
-    let high_detail = min_dim >= 90.0
-    if high_detail {
-        let core_half: f32 = 1.02
-        for f in 0..6u64 {
-            let n = normals[f]
-            emit_box_quad(
-                mut tris, v3_scale(n, core_half), n, u_axes[f], v_axes[f],
-                core_half, core_col, 0.45, 0.6,
-                params.yaw, params.pitch, cx, cy, focal, key_l, rim_l,
-            )
+    let (ordered, slice_in_front, stat_n, rot_n) = compute_cubie_order(
+        ctx.yaw, ctx.pitch, has_anim, anim_face, anim_angle,
+    )
+
+    if !has_anim {
+        // Resting cube: compact inner core first, then all 26 cubies back-to-front.
+        emit_inner_core(mut out, ctx)
+        for i in 0..26u64 {
+            emit_cubie_and_stickers(mut out, ctx, fc, ordered[i])
+        }
+    } else if slice_in_front {
+        // Eye is on the rotating slice's side:
+        // 1. Clipped stationary core + 17 stationary cubies
+        // 2. Circular matte-black seam disc in `n_slice · p = 0.50`
+        // 3. 9 rotating cubies strictly on top
+        emit_inner_core(mut out, ctx)
+        for i in 0..stat_n {
+            emit_cubie_and_stickers(mut out, ctx, fc, ordered[i])
+        }
+        emit_slice_seam_disc(mut out, ctx, true)
+        for i in stat_n..(stat_n + rot_n) {
+            emit_cubie_and_stickers(mut out, ctx, fc, ordered[i])
+        }
+    } else {
+        // Eye is on the stationary half's side:
+        // 1. 9 rotating cubies strictly behind
+        // 2. Circular matte-black seam disc in `n_slice · p = 0.50`
+        // 3. Clipped stationary core + 17 stationary cubies strictly on top
+        for i in 0..rot_n {
+            emit_cubie_and_stickers(mut out, ctx, fc, ordered[i])
+        }
+        emit_slice_seam_disc(mut out, ctx, false)
+        emit_inner_core(mut out, ctx)
+        for i in rot_n..(rot_n + stat_n) {
+            emit_cubie_and_stickers(mut out, ctx, fc, ordered[i])
         }
     }
 
-    for it in items {
-        let ix = it.ix; let iy = it.iy; let iz = it.iz
-        let center = v3(ix.to_f32(), iy.to_f32(), iz.to_f32())
-        let rotating = has_anim && in_face_slice(ix, iy, iz, anim_face)
-
-        // Pass A: 100% Watertight solid machined 3D beveled cubie body + convex-hull silhouette AA!
-        emit_solid_beveled_cubie(
-            mut tris, ix, iy, iz,
-            half_chunk, bevel_r, high_detail,
-            rotating, anim_face, anim_angle,
-            body_outer, body_seam, params.highlight_face, params.dark_theme, aa_px,
-            params.yaw, params.pitch, cx, cy, focal, key_l, rim_l,
-        )
-
-        // Pass B: Plush inset rounded satin speedcube stickers strictly inside each flat face!
-        for f in 0..6u64 {
-            let fu = f.to_u8()
-            let is_ext = match fu {
-                0u8 => iy == 1i32
-                1u8 => ix == 1i32
-                2u8 => iz == 1i32
-                3u8 => iy == -1i32
-                4u8 => ix == -1i32
-                _   => iz == -1i32
-            }
-            if !is_ext { continue }
-
-            let n = normals[f]
-            let s_idx: u64 = match fu {
-                0u8 => ((iz + 1i32) * 3i32 + (ix + 1i32)).to_u64()
-                1u8 => (9i32 + (1i32 - iy) * 3i32 + (1i32 - iz)).to_u64()
-                2u8 => (18i32 + (1i32 - iy) * 3i32 + (ix + 1i32)).to_u64()
-                3u8 => (27i32 + (1i32 - iz) * 3i32 + (ix + 1i32)).to_u64()
-                4u8 => (36i32 + (1i32 - iy) * 3i32 + (iz + 1i32)).to_u64()
-                _   => (45i32 + (1i32 - iy) * 3i32 + (1i32 - ix)).to_u64()
-            }
-            let scol = sticker_color(fc.s[s_idx])
-            let s_center = v3_add(center, v3_scale(n, stick_lift))
-            emit_rounded_tile(
-                mut tris, s_center, n, u_axes[f], v_axes[f],
-                half_stick, rad_stick, 0.16, 0.90,
-                rotating, anim_face, anim_angle,
-                scol, 0.14, 0.09,
-                aa_px * 0.95,
-                params.yaw, params.pitch, cx, cy, focal, key_l, rim_l,
-            )
-        }
+    if params.arrow_opacity > 0.005 && params.active_move < 18u8 {
+        emit_floating_turn_arrow(mut out, ctx, params.active_move, params.arrow_opacity, params.arrow_pulse)
     }
+}
 
-    if params.show_arrow && params.active_move < 18u8 {
-        let f = params.active_move / 3u8
-        let p = params.active_move % 3u8
-        let fu = f.to_u64()
-        emit_floating_turn_arrow(
-            mut tris, normals[fu], u_axes[fu], v_axes[fu], p,
-            params.yaw, params.pitch, cx, cy, focal, min_dim, params.dark_theme,
-        )
-    }
-
+/// Build a freshly allocated GPU triangle list for the flagship 3D watertight beveled Rubik's cube.
+pub fn build_cube_tris(
+    fc: bloodcube.cube.FaceletCube,
+    w: f32,
+    h: f32,
+    params: Cube3dParams,
+) -> Vec<ui.engine.TriInst> {
+    let tris: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(6400u64)
+    build_cube_tris_into(fc, w, h, params, mut tris)
     tris
 }

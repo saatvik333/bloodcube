@@ -1,15 +1,326 @@
 namespace bloodcube.render
 
+// Comprehensive renderer, painter's sort, arrow choreography, and motion physics test suite.
+
 test "3D GPU cube renderer produces valid triangle meshes at resting and animated states" {
     let fc = bloodcube.cube.FaceletCube.solved()
         .apply_seq(bloodcube.cube.parse_moves("R U R' U'"))
     let tris_rest = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {})
-    assert tris_rest.len() >= 100u64
+    assert tris_rest.len() >= 1000u64
 
     let tris_anim = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {
         active_move: bloodcube.cube.MV_R
-        anim_t: 0.45
-        show_arrow: true
+        anim_angle_rad: 0.72
+        anim_active: true
+        arrow_opacity: 1.0
     })
     assert tris_anim.len() > tris_rest.len()
+}
+
+test "build_cube_tris_into matches build_cube_tris and executes with zero steady-state heap allocs" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2"))
+    let params = Cube3dParams {
+        yaw: -0.62
+        pitch: 0.38
+        active_move: bloodcube.cube.MV_U2
+        anim_angle_rad: 1.15
+        anim_active: true
+        arrow_opacity: 0.85
+        arrow_pulse: 0.5
+        dark_theme: true
+    }
+
+    let fresh = build_cube_tris(fc, 480.0, 480.0, params)
+    let buf: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(8192u64)
+
+    // Warm twice to stabilize capacity & any lazy caches.
+    build_cube_tris_into(fc, 480.0, 480.0, params, mut buf)
+    build_cube_tris_into(fc, 480.0, 480.0, params, mut buf)
+    assert buf.len() == fresh.len()
+
+    let allocs_before = std.perf.heap_allocs()
+    build_cube_tris_into(fc, 480.0, 480.0, params, mut buf)
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+    assert buf.len() == fresh.len()
+}
+
+test "plane-separated painter's sort strictly partitions rotating and stationary cubies across yaw/pitch/angle triples" {
+    let yaws: [f32; 6] = [-2.6, -1.57, -0.56, 0.0, 0.95, 2.35]
+    let pitches: [f32; 5] = [-1.35, -0.45, 0.0, 0.44, 1.35]
+    let angles: [f32; 4] = [-1.1, 0.42, 0.785398, 2.2]
+
+    for face in 0..6u8 {
+        for yaw in yaws {
+            for pitch in pitches {
+                for angle in angles {
+                    let (ordered, slice_in_front, stat_n, rot_n) = compute_cubie_order(
+                        yaw, pitch, true, face, angle,
+                    )
+                    assert stat_n == 17u64
+                    assert rot_n == 9u64
+
+                    let expected_front = v3_dot(face_normal(face), eye_world_pos(yaw, pitch)) - 0.5 >= 0.0
+                    assert slice_in_front == expected_front
+
+                    // Verify strict plane partition AND monotonic descending dist_sq inside each partition!
+                    if slice_in_front {
+                        for i in 0..17u64 {
+                            assert !ordered[i].in_slice
+                            if i > 0u64 { assert ordered[i - 1u64].dist_sq >= ordered[i].dist_sq }
+                        }
+                        for i in 17..26u64 {
+                            assert ordered[i].in_slice
+                            if i > 17u64 { assert ordered[i - 1u64].dist_sq >= ordered[i].dist_sq }
+                        }
+                    } else {
+                        for i in 0..9u64 {
+                            assert ordered[i].in_slice
+                            if i > 0u64 { assert ordered[i - 1u64].dist_sq >= ordered[i].dist_sq }
+                        }
+                        for i in 9..26u64 {
+                            assert !ordered[i].in_slice
+                            if i > 9u64 { assert ordered[i - 1u64].dist_sq >= ordered[i].dist_sq }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "zero-panic rendering across all 18 moves, extreme pitches, low-detail mini cube, and dark/light themes" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U' F2 L' D B2"))
+    let buf: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(8192u64)
+    let extreme_pitches: [f32; 3] = [-1.35, 0.0, 1.35]
+
+    for mv in 0..18u8 {
+        for pitch in extreme_pitches {
+            let p_dark = Cube3dParams {
+                yaw: -0.56 + mv.to_f32() * 0.35
+                pitch
+                active_move: mv
+                anim_angle_rad: move_target_rad(mv) * 0.5
+                anim_active: true
+                arrow_opacity: 0.9
+                arrow_pulse: 0.4
+                highlight_face: mv / 3u8
+                dark_theme: true
+            }
+            build_cube_tris_into(fc, 420.0, 420.0, p_dark, mut buf)
+            assert buf.len() >= 1000u64
+            for t in buf {
+                let pa = std.simd.f32x2.to_array(t.a)
+                let pb = std.simd.f32x2.to_array(t.b)
+                let pc = std.simd.f32x2.to_array(t.c)
+                assert std.f32.is_finite(pa[0u64]) && std.f32.is_finite(pa[1u64])
+                assert std.f32.is_finite(pb[0u64]) && std.f32.is_finite(pb[1u64])
+                assert std.f32.is_finite(pc[0u64]) && std.f32.is_finite(pc[1u64])
+            }
+
+            let p_light = Cube3dParams { dark_theme: false, ..p_dark }
+            build_cube_tris_into(fc, 48.0, 48.0, p_light, mut buf)
+            assert buf.len() >= 200u64
+        }
+    }
+}
+
+test "turn arrow emits distinct double-chevron tandem arrowheads for 180-degree moves and respects opacity" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+    let base_tris = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {
+        active_move: bloodcube.cube.MV_U
+        arrow_opacity: 0.0
+    })
+    let single_tris = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {
+        active_move: bloodcube.cube.MV_U
+        arrow_opacity: 1.0
+    })
+    let double_tris = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {
+        active_move: bloodcube.cube.MV_U2
+        arrow_opacity: 1.0
+    })
+
+    // Single turn arrow adds shaft + 1 framed arrowhead (> 200 tris over base).
+    let single_added = single_tris.len() - base_tris.len()
+    assert single_added >= 200u64
+
+    // 180° double turn adds a second tandem framed arrowhead (+13 tris per arrowhead) while shortening shaft slightly;
+    // verify double arrow is present and distinct across all 6 faces (both front-facing & edge-on)!
+    for f in 0..6u8 {
+        let mv90 = f * 3u8
+        let mv180 = f * 3u8 + 1u8
+        let t90 = build_cube_tris(fc, 400.0, 400.0, Cube3dParams { active_move: mv90, arrow_opacity: 1.0 })
+        let t180 = build_cube_tris(fc, 400.0, 400.0, Cube3dParams { active_move: mv180, arrow_opacity: 1.0 })
+        assert t90.len() > base_tris.len()
+        assert t180.len() > base_tris.len()
+        assert t180.len() != t90.len()
+    }
+    assert double_tris.len() > base_tris.len()
+}
+
+test "speedcube spring physics: 180-degree 1.35x duration, magnetic bounce, reduce_motion zero-bounce, and dt invariance" {
+    let d90 = turn_duration_s(bloodcube.cube.MV_R, 100u64)
+    let d180 = turn_duration_s(bloodcube.cube.MV_R2, 100u64)
+    assert (d180 / d90 - DOUBLE_TURN_SCALE).abs() < 0.001
+
+    let sp90 = turn_spring(bloodcube.cube.MV_R, d90, .Full)
+    let sp180 = turn_spring(bloodcube.cube.MV_R2, d180, .Full)
+    let sp_red = turn_spring(bloodcube.cube.MV_R, d90, motion_mode(true))
+    assert (sp90.bounce - 0.11).abs() < 0.0001
+    assert (sp180.bounce - 0.08).abs() < 0.0001
+    assert sp_red.bounce == 0.0
+
+    // Frame-rate invariance: 10 steps of 16ms vs 20 steps of 8ms arrive at the exact same spring angle!
+    let t60 = SliceTurn.start(bloodcube.cube.MV_R, d90, .Full)
+    let t120 = SliceTurn.start(bloodcube.cube.MV_R, d90, .Full)
+    for _ in 0..10u64 { let _ = t60.advance(0.016) }
+    for _ in 0..20u64 { let _ = t120.advance(0.008) }
+    assert (t60.angle() - t120.angle()).abs() < 0.0005
+    assert t60.progress() > 0.0 && t60.progress() <= 1.0
+
+    // Full completion lands cleanly and marks inactive; reduced motion stays strictly monotonic (zero overshoot).
+    let tr = SliceTurn.start(bloodcube.cube.MV_R, d90, .Reduced)
+    let target = move_target_rad(bloodcube.cube.MV_R)
+    let prev_ang: f32 = 0.0
+    let done = false
+    for _ in 0..120u64 {
+        if tr.advance(0.016) {
+            done = true
+            break
+        }
+        let ang = tr.angle()
+        assert ang >= prev_ang - 0.0001
+        assert ang <= target + 0.001
+        prev_ang = ang
+    }
+    assert done
+    assert !tr.active
+
+    // Verify CCW (-PI/2) and 180° (+PI) turns move in the correct sign and converge to target!
+    let t_ccw = SliceTurn.start(bloodcube.cube.MV_RP, d90, .Full)
+    let _ = t_ccw.advance(d90 * 0.3)
+    assert t_ccw.angle() < -0.2
+    let last_ccw: f32 = t_ccw.angle()
+    let ccw_done = false
+    for _ in 0..120u64 {
+        if t_ccw.advance(0.016) { ccw_done = true; break }
+        last_ccw = t_ccw.angle()
+    }
+    assert ccw_done && (last_ccw - (-PI * 0.5)).abs() < 0.02
+
+    let t_dbl = SliceTurn.start(bloodcube.cube.MV_R2, d180, .Full)
+    let _ = t_dbl.advance(d180 * 0.3)
+    assert t_dbl.angle() > 0.4
+    let last_dbl: f32 = t_dbl.angle()
+    let dbl_done = false
+    for _ in 0..160u64 {
+        if t_dbl.advance(0.016) { dbl_done = true; break }
+        last_dbl = t_dbl.angle()
+    }
+    assert dbl_done && (last_dbl - PI).abs() < 0.02
+
+    // Verify sandbox duration adapts when queued & still scales 1.35x for 180°.
+    assert sandbox_turn_duration_s(bloodcube.cube.MV_U, 4u64) < sandbox_turn_duration_s(bloodcube.cube.MV_U, 0u64)
+    assert (sandbox_turn_duration_s(bloodcube.cube.MV_U2, 1u64) / sandbox_turn_duration_s(bloodcube.cube.MV_U, 1u64) - DOUBLE_TURN_SCALE).abs() < 0.001
+    assert pause_duration_s(15u64) > pause_duration_s(100u64)
+}
+
+test "orbit inertia damping, shortest-angle yaw wrap, spring OrbitReset, Revealing handoff, and ArrowMotion" {
+    // 1. Shortest-angle yaw wrap across multiple revolutions.
+    let spun = HOME_YAW + 5.0 * motion.TAU + 0.25
+    let wrapped = wrap_angle_near(spun, HOME_YAW)
+    assert (wrapped - (HOME_YAW + 0.25)).abs() < 0.001
+
+    // 2. Analytic orbit inertia is frame-rate invariant and disabled under MotionMode.Reduced.
+    let (y1, p1, yv1, pv1) = step_orbit_inertia(0.0, 0.2, 4.0, 1.0, 0.032, .Full)
+    let (ym, pm, yvm, pvm) = step_orbit_inertia(0.0, 0.2, 4.0, 1.0, 0.016, .Full)
+    let (y2, p2, yv2, pv2) = step_orbit_inertia(ym, pm, yvm, pvm, 0.016, .Full)
+    assert (y1 - y2).abs() < 0.0005
+    assert (p1 - p2).abs() < 0.0005
+    assert (yv1 - yv2).abs() < 0.0005
+    assert (pv1 - pv2).abs() < 0.0005
+
+    let (yr, _pr, yvr, pvr) = step_orbit_inertia(0.5, 0.2, 4.0, 1.0, 0.016, .Reduced)
+    assert yr == 0.5 && yvr == 0.0 && pvr == 0.0
+    assert damp_velocity(5.0, 0.016) < 5.0
+
+    // 3. OrbitRig drag -> coast -> spring OrbitReset converges cleanly to home angles.
+    let rig = OrbitRig {}
+    rig.begin_drag()
+    rig.drag_move(80.0, 40.0, 0.016)
+    rig.drag_move(160.0, 80.0, 0.016)
+    rig.end_drag(.Full)
+    assert rig.is_moving()
+    let yaw_before = rig.yaw
+    let _ = rig.step(0.016, .Full)
+    assert rig.yaw > yaw_before
+
+    rig.reset(.Full)
+    assert rig.resetting
+    for _ in 0..80u64 {
+        let _ = rig.step(0.016, .Full)
+    }
+    assert !rig.resetting
+    assert (rig.yaw - HOME_YAW).abs() < 0.002
+    assert (rig.pitch - HOME_PITCH).abs() < 0.002
+
+    // Instant reset under MotionMode.Reduced.
+    rig.begin_drag()
+    rig.drag_move(120.0, -60.0, 0.016)
+    rig.cancel_drag()
+    rig.reset(.Reduced)
+    assert !rig.resetting && rig.yaw == HOME_YAW && rig.pitch == HOME_PITCH
+
+    // 4. Seamless Revealing -> Solve handoff ends exact at (HOME_YAW, HOME_PITCH).
+    let (ry0, rp0, rd0) = reveal_camera_pose(HOME_YAW, HOME_PITCH, 0.0, .Full)
+    assert !rd0 && (wrap_angle_near(ry0, HOME_YAW) - HOME_YAW).abs() < 0.001
+    assert (rp0 - HOME_PITCH).abs() < 0.001
+    let (ry1, rp1, rd1) = reveal_camera_pose(HOME_YAW, HOME_PITCH, REVEAL_DURATION_S, .Full)
+    assert rd1 && ry1 == HOME_YAW && rp1 == HOME_PITCH
+    let (ryr, rpr, rdr) = reveal_camera_pose(1.2, -0.3, REVEAL_REDUCED_S, .Reduced)
+    assert rdr && ryr == HOME_YAW && rpr == HOME_PITCH
+
+    // 5. ArrowMotion smooth fade-in/out & zero pulse under MotionMode.Reduced.
+    let am = ArrowMotion {}
+    let (op_mid, _) = am.step(true, 0.05, .Full)
+    assert op_mid > 0.05 && op_mid < 1.0
+    assert am.is_animating(true, .Full)
+    let (op_red, pulse_red) = am.step(true, 0.016, .Reduced)
+    assert op_red == 1.0 && pulse_red == 0.0 && !am.is_animating(true, .Reduced)
+}
+
+pub fn bench_cube3d_rest(mut b: std.perf.Bencher) -> u64 {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U' F2 L' D B2"))
+    let buf: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(8192u64)
+    let params = Cube3dParams { active_move: bloodcube.cube.MV_U, arrow_opacity: 1.0 }
+    let acc: u64 = 0u64
+    while b.step() {
+        build_cube_tris_into(fc, 480.0, 480.0, params, mut buf)
+        acc = acc.wrapping_add(buf.len())
+    }
+    acc
+}
+
+pub fn bench_cube3d_anim_slice(mut b: std.perf.Bencher) -> u64 {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U' F2 L' D B2"))
+    let buf: Vec<ui.engine.TriInst> = Vec.with_capacity<ui.engine.TriInst>(8192u64)
+    let params = Cube3dParams {
+        yaw: -0.62
+        pitch: 0.41
+        active_move: bloodcube.cube.MV_R2
+        anim_angle_rad: 0.785398
+        anim_active: true
+        arrow_opacity: 0.85
+        arrow_pulse: 0.35
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        build_cube_tris_into(fc, 480.0, 480.0, params, mut buf)
+        acc = acc.wrapping_add(buf.len())
+    }
+    acc
 }

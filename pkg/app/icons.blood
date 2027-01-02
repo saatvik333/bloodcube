@@ -1,6 +1,8 @@
 namespace bloodcube.app
 
 // OFFICIAL LUCIDE ICON ATLAS (Pure Blood `pkg/svg` -> 2x Retina GPU Textures)
+// Supports both desktop `ui.Window` upload (`sync_icon_atlas`) and Android
+// `ui.WindowHost` raw handle upload (`sync_icon_atlas_handle`).
 
 pub const IC_CAMERA: u64 = 0u64
 pub const IC_BOX: u64 = 1u64
@@ -26,7 +28,15 @@ pub const IC_WAND: u64 = 20u64
 pub const IC_LAYERS: u64 = 21u64
 pub const IC_SLIDERS: u64 = 22u64
 pub const IC_X: u64 = 23u64
-pub const IC_COUNT: u64 = 24u64
+pub const IC_MONITOR: u64 = 24u64
+pub const IC_ZAP: u64 = 25u64
+pub const IC_ZAP_OFF: u64 = 26u64
+pub const IC_SWITCH_CAMERA: u64 = 27u64
+pub const IC_LIST: u64 = 28u64
+pub const IC_COUNT: u64 = 29u64
+
+const TONE_COUNT: u64 = 5u64
+const ATLAS_SLOTS: u64 = 145u64 // IC_COUNT * TONE_COUNT
 
 @derive(Copy, Eq)
 pub enum IconTone {
@@ -34,12 +44,13 @@ pub enum IconTone {
     Muted
     OnAccent
     Success
+    OnLight // High-contrast dark ink (#101216) for Yellow/White sticker badges
 }
 
 pub struct IconAtlas {
     pub dark: bool = true
     pub loaded: bool = false
-    pub ids: [ui.ImageId; 96] = [ui.ImageId.none(); 96] // IC_COUNT * 4 tones
+    pub ids: [ui.ImageId; 145] = [ui.ImageId.none(); 145] // IC_COUNT * 5 tones
 }
 
 pub fn IconAtlas.get(a: IconAtlas, icon: u64, tone: IconTone) -> ui.ImageId {
@@ -49,6 +60,7 @@ pub fn IconAtlas.get(a: IconAtlas, icon: u64, tone: IconTone) -> ui.ImageId {
         .Muted => 1u64
         .OnAccent => 2u64
         .Success => 3u64
+        .OnLight => 4u64
     }
     a.ids[t * IC_COUNT + icon]
 }
@@ -78,7 +90,12 @@ priv fn lucide_body(icon: u64) -> str {
         20u64 => r#"<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.21 1.21 0 0 0 1.72 0L21.64 5.36a1.21 1.21 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/>"#
         21u64 => r#"<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/>"#
         22u64 => r#"<path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/>"#
-        _     => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
+        23u64 => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
+        24u64 => r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
+        25u64 => r#"<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>"#
+        26u64 => r#"<path d="M10.513 4.856 13.12 2.17a.5.5 0 0 1 .86.46l-1.377 4.317"/><path d="M15.656 10H20a1 1 0 0 1 .78 1.63l-1.72 1.773"/><path d="M16.273 16.273 10.88 21.83a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14H4a1 1 0 0 1-.78-1.63l4.507-4.643"/><path d="m2 2 20 20"/>"#
+        27u64 => r#"<path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/>"#
+        _     => r#"<path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/>"#
     }
 }
 
@@ -87,27 +104,56 @@ priv fn build_svg_doc(icon: u64, stroke_hex: str) -> str {
     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"${stroke_hex}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${body}</svg>"
 }
 
+priv fn tone_hexes(dark: bool) -> [str; 5] {
+    if dark {
+        ["#F7F7F8", "#8E8E8E", "#FFFFFF", "#4ADE80", "#101216"]
+    } else {
+        ["#0A0A0A", "#525252", "#FFFFFF", "#127636", "#101216"]
+    }
+}
+
+priv fn render_icon_svg(icon: u64, hex: str) -> Option<svg.Surface> {
+    let doc = build_svg_doc(icon, hex)
+    let bytes = std.bytes.of_str(doc)
+    try {
+        let surf = svg.render(bytes, 44u64, 44u64)?
+        .Some(move surf)
+    } catch {
+        svg.Error.LimitExceeded | svg.Error.InvalidDimension | svg.Error.CanvasTooLarge { .. } => .None
+    }
+}
+
 pub fn sync_icon_atlas(mut atlas: IconAtlas, mut win: ui.Window, dark: bool) needs { ui.WindowHost } {
     if atlas.loaded && atlas.dark == dark { return }
-    let hexes: [str; 4] = if dark {
-        ["#F7F7F8", "#8E8E8E", "#FFFFFF", "#4ADE80"]
-    } else {
-        ["#0A0A0A", "#525252", "#FFFFFF", "#15803D"]
-    }
-    for t in 0..4u64 {
+    let hexes = tone_hexes(dark)
+    for t in 0..TONE_COUNT {
         let hex = hexes[t]
         for i in 0..IC_COUNT {
             let slot = t * IC_COUNT + i
-            let doc = build_svg_doc(i, hex)
-            let bytes = std.bytes.of_str(doc)
-            let rendered: Option<svg.Surface> = try {
-                let surf = svg.render(bytes, 44u64, 44u64)?
-                .Some(move surf)
-            } catch {
-                svg.Error.LimitExceeded | svg.Error.InvalidDimension | svg.Error.CanvasTooLarge { .. } => .None
-            }
-            if rendered is .Some(surf) {
+            if slot >= ATLAS_SLOTS { continue }
+            if render_icon_svg(i, hex) is .Some(surf) {
                 atlas.ids[slot] = win.replace_image(atlas.ids[slot], surf.pixels, surf.width, surf.height)
+            }
+        }
+    }
+    atlas.dark = dark
+    atlas.loaded = true
+}
+
+/// Upload or re-tint the Lucide icon atlas directly against a raw `ui.WindowHost` handle.
+/// Required on Android where `ui.android.Surface.inner.shell` is headless (`host_handle() == 0`).
+pub fn sync_icon_atlas_handle(mut atlas: IconAtlas, host: u64, dark: bool) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    if atlas.loaded && atlas.dark == dark { return }
+    let hexes = tone_hexes(dark)
+    for t in 0..TONE_COUNT {
+        let hex = hexes[t]
+        for i in 0..IC_COUNT {
+            let slot = t * IC_COUNT + i
+            if slot >= ATLAS_SLOTS { continue }
+            if render_icon_svg(i, hex) is .Some(surf) {
+                let raw = ui.WindowHost.image(host, atlas.ids[slot].raw.to_u64(), surf.pixels, surf.width, surf.height)
+                atlas.ids[slot] = ui.ImageId { raw: raw.to_u32() }
             }
         }
     }
@@ -119,6 +165,7 @@ pub fn draw_icon(mut v: ui.View<Msg>, key: str, atlas: IconAtlas, icon: u64, ton
     let id = atlas.get(icon, tone)
     if !id.is_none() {
         v.image(key, ui.Size { w: size_pt, h: size_pt }, id)
+        v.decorative()
     } else {
         v.spacer(key, .Fixed { pt: size_pt }, .Fixed { pt: size_pt })
     }

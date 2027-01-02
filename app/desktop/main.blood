@@ -4,6 +4,8 @@ namespace bloodcube
 
 pub const APP_VERSION: str = "0.1.0"
 
+const THEME_PROBE_TIMEOUT_NS: u64 = 200_000_000u64
+
 priv fn platform_font_names() -> (str, str) {
     let os_id = std.os.target_os()
     if os_id == 1u8 {
@@ -25,14 +27,157 @@ priv fn register_fonts(mut r: ui.app.Runner<app.WinId, app.Msg>) needs { ui.Wind
     r.font(ui.FACE_TABULAR_MONO, mono, 1u8)
 }
 
+priv fn run_stdout_short(prog: str, args: [str], timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .None => .None
+        .Some(child) => {
+            let buf = std.bytes.Bytes.new()
+            let _ = try {
+                let _ = child.read_stdout_within(mut buf, timeout_ns)?
+                0u64
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            let _ = try {
+                child.wait_within(timeout_ns)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            child.abort()
+            if buf.len() == 0u64 {
+                .None
+            } else {
+                try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+            }
+        }
+    }
+}
+
+priv fn parse_portal_color_scheme(txt: str) -> Option<bool> {
+    if txt.contains("uint32 1") { .Some(true) }
+    else if txt.contains("uint32 2") { .Some(false) }
+    else { .None }
+}
+
+priv fn parse_gtk_prefer_dark(ini: str) -> Option<bool> {
+    let start: u64 = 0u64
+    let n = ini.len()
+    while start < n {
+        let end = ini.find_from("\n", start) catch { NotFound => n }
+        let line = ini[start..end]
+        start = if end < n { end + 1u64 } else { n }
+        if line.contains("gtk-application-prefer-dark-theme") {
+            let eq = line.find("=") catch { NotFound => n }
+            if eq + 1u64 < line.len() {
+                let val = line[(eq + 1u64)..line.len()]
+                if val.contains("1") || val.contains("true") || val.contains("TRUE") {
+                    return .Some(true)
+                }
+                if val.contains("0") || val.contains("false") || val.contains("FALSE") {
+                    return .Some(false)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_colorfgbg_dark(val: str) -> Option<bool> {
+    let sep = val.find(";") catch { NotFound => val.len() }
+    if sep + 1u64 >= val.len() { return .None }
+    let bg = val[(sep + 1u64)..val.len()]
+    if bg == "7" || bg == "15" { .Some(false) }
+    else if bg == "0" || bg == "1" || bg == "2" || bg == "3" || bg == "4" || bg == "5" || bg == "6" || bg == "8" { .Some(true) }
+    else { .None }
+}
+
+priv fn detect_gtk_settings_dark() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let base: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(dir) => if !dir.is_empty() { dir } else { "" }
+        .None => ""
+    }
+    let cfg_root = if !base.is_empty() {
+        base
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(home) => if !home.is_empty() { std.path.join(home, ".config") } else { return .None }
+            .None => return .None
+        }
+    }
+    let gtk4 = std.path.join(cfg_root, std.path.join("gtk-4.0", "settings.ini"))
+    let gtk4_txt: Option<str> = try { .Some(std.sys.Fs.read_text(gtk4)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if gtk4_txt is .Some(txt) {
+        if parse_gtk_prefer_dark(txt) is .Some(d) { return .Some(d) }
+    }
+    let gtk3 = std.path.join(cfg_root, std.path.join("gtk-3.0", "settings.ini"))
+    let gtk3_txt: Option<str> = try { .Some(std.sys.Fs.read_text(gtk3)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if gtk3_txt is .Some(txt) {
+        if parse_gtk_prefer_dark(txt) is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+/// Detect system dark/light preference on startup without blocking hangs.
+priv fn detect_system_dark() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target_os() != 0u8 { return true }
+    let has_dbus = match std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") {
+        .Some(addr) => !addr.is_empty()
+        .None => false
+    }
+    if has_dbus {
+        let portal_out = run_stdout_short(
+            "dbus-send",
+            [
+                "--session",
+                "--print-reply=literal",
+                "--dest=org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings.Read",
+                "string:org.freedesktop.appearance",
+                "string:color-scheme",
+            ],
+            THEME_PROBE_TIMEOUT_NS,
+        )
+        if portal_out is .Some(txt) {
+            if parse_portal_color_scheme(txt) is .Some(d) { return d }
+        }
+    }
+    let gs_out = run_stdout_short(
+        "gsettings",
+        ["get", "org.gnome.desktop.interface", "color-scheme"],
+        THEME_PROBE_TIMEOUT_NS,
+    )
+    if gs_out is .Some(txt) {
+        if txt.contains("prefer-dark") { return true }
+        if txt.contains("prefer-light") { return false }
+    }
+    if detect_gtk_settings_dark() is .Some(d) { return d }
+    if std.sys.Env.var("COLORFGBG") is .Some(v) {
+        if parse_colorfgbg_dark(v) is .Some(d) { return d }
+    }
+    true
+}
+
 priv fn open_camera_index(move prev_cam: camera.CameraStream, mut s: app.AppState, idx: u64) -> camera.CameraStream needs { camera.V4l2Libc, std.sys.Process } {
     prev_cam.destroy()
     s.cam_streaming = false
-    if idx >= s.cam_paths.len() {
+    if idx >= s.cameras.len() {
         s.cam_error = "No camera found."
         return camera.CameraStream.empty()
     }
-    let opened = camera.CameraStream.open(s.cam_paths[idx], s.cam_names[idx])
+    let opened = camera.CameraStream.open(s.cameras[idx].id, s.cameras[idx].label)
     if opened.is_streaming() {
         s.cam_streaming = true
         s.cam_w = opened.out_w
@@ -54,16 +199,41 @@ priv fn update_live_detection(mut det: vision.CubeDetector, mut st: app.AppState
     st.detected = det.detect(rgba, w, h, refs, cal, prev)
 }
 
-/// Headless Retina screenshot renderer: `bloodcube --shot <out.png> <scan|fix|solve|drawer|learn> [light|wide|narrow]`
+/// Headless Retina screenshot renderer:
+/// `bloodcube --shot <out.png> <mode> [variant]`
+/// - Desktop modes: `scan`, `fix`, `solve`, `drawer`, `learn` with variant `""` (`1240x800` dark), `"light"`, `"wide"` (`1920x1080`), `"narrow"` (`720x560`).
+/// - Mobile simulation: `mobile-scan`, `mobile-fix`, `mobile-solve`, `mobile-drawer`, `mobile-learn` (`412x915`, portrait safe-area insets)
+///   and `mobile-land-solve` (`915x412`, landscape safe-area insets).
 priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 needs { ui.WindowHost } {
     let light = mode_flag == "light"
-    let (win_w, win_h): (f32, f32) = if mode_flag == "wide" {
+    let is_mobile_land = tab_name.starts_with("mobile-land-")
+    let is_mobile = is_mobile_land || tab_name.starts_with("mobile-")
+    let view_name = if is_mobile_land {
+        tab_name[12u64..tab_name.len()]
+    } else if is_mobile {
+        tab_name[7u64..tab_name.len()]
+    } else {
+        tab_name
+    }
+    let (win_w, win_h): (f32, f32) = if is_mobile_land {
+        (915.0, 412.0)
+    } else if is_mobile {
+        (412.0, 915.0)
+    } else if mode_flag == "wide" {
         (1920.0, 1080.0)
     } else if mode_flag == "narrow" {
         (720.0, 560.0)
     } else {
         (1240.0, 800.0)
     }
+    let edges = if is_mobile_land {
+        app.EdgeInsets { left: 36.0, right: 24.0, bottom: 20.0 }
+    } else if is_mobile {
+        app.EdgeInsets { top: 32.0, bottom: 24.0 }
+    } else {
+        app.EdgeInsets {}
+    }
+
     let theme: ui.tokens.Theme = if light { .Light } else { .Dark }
     let sh = ui.Window.open(win_w, win_h, "BloodCube", theme, .Headless { scale: .Retina2x })
     if !sh.is_open() { return 2u8 }
@@ -76,27 +246,33 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
     let _ = sh.font(ui.FACE_MONO, mono, 0u8)
     let _ = sh.font(ui.FACE_TABULAR_MONO, mono, 1u8)
 
-    let mock_names: Vec<str> = ["USB Webcam", "Integrated Camera"]
-    let mock_paths: Vec<str> = ["/dev/video0", "/dev/video2"]
-    let st = app.AppState.init(move mock_names, move mock_paths)
+    let mock_cams: Vec<app.CameraInfo> = [
+        app.CameraInfo { id: "/dev/video0", label: "USB Webcam", facing: .External },
+        app.CameraInfo { id: "/dev/video2", label: "Integrated Camera", facing: .External },
+    ]
+    let st = app.AppState.init(move mock_cams, is_mobile)
+    st.theme_mode = if light { .Light } else { .Dark }
+    st.system_dark = !light
     st.dark = !light
-    app.sync_icon_atlas(mut st.icons, mut sh, st.dark)
+    st.edges = edges
+    st.cam_permission = .Granted
+    app.sync_icon_atlas(mut st.icons, mut sh, st.is_dark())
 
     let scr = cube.generate_scramble(2026u64, 18u64)
     st.facelets = cube.FaceletCube.solved().apply_seq(scr)
     app.recompute_solutions(mut st)
-    if tab_name == "solve" {
+    if view_name == "solve" {
         st.tab = .Solve
         st.step_idx = 3u64
-    } else if tab_name == "drawer" {
+    } else if view_name == "drawer" {
         st.tab = .Solve
         st.step_idx = 3u64
         st.stage_drawer_open = true
-    } else if tab_name == "fix" {
+    } else if view_name == "fix" {
         st.tab = .Scan
         st.scan_phase = .ReviewFix
         st.facelets.s[0u64] = 3u8
-    } else if tab_name == "learn" {
+    } else if view_name == "learn" {
         st.tab = .Learn
         st.selected_lesson = 1u64
         st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
@@ -132,7 +308,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
             }
         }
         if a0 == "--help" || a0 == "-h" {
-            let help = "BloodCube ${APP_VERSION} - Native Rubik's cube scanner, solver, and 3D voice coach\n\nUsage:\n  bloodcube                      Launch the desktop application\n  bloodcube --version | -V       Print version and exit\n  bloodcube --help    | -h       Print this help text\n"
+            let help = "BloodCube ${APP_VERSION} - Native Rubik's cube scanner, solver, and 3D voice coach\n\nUsage:\n  bloodcube                                Launch the desktop application\n  bloodcube --version | -V                 Print version and exit\n  bloodcube --help    | -h                 Print this help text\n  bloodcube --shot <out> <mode> [variant]  Render headless screenshot\n"
             return try {
                 std.os.print(help)?
                 0u8
@@ -148,19 +324,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
 
     provide { camera.V4l2Libc, ui.WindowHost } {
         let devs = camera.enumerate_cameras()
-        let cam_names = [d.name.clone() for d in devs]
-        let cam_paths = [d.path.clone() for d in devs]
-        let st = app.AppState.init(move cam_names, move cam_paths)
+        let cameras: Vec<app.CameraInfo> = [
+            app.CameraInfo { id: d.path.clone(), label: d.name.clone(), facing: .External }
+            for d in devs
+        ]
+        let has_cameras = cameras.len() > 0u64
+        let st = app.AppState.init(move cameras, false)
+        let sys_dark = detect_system_dark()
+        let init_cmds = ui.Cmds.new<app.Msg>()
+        app.update(mut st, .SetSystemDark(sys_dark), mut init_cmds)
+        app.update(mut st, .SetCamPermission(if has_cameras { .Granted } else { .Unavailable }), mut init_cmds)
+
         let cam = camera.CameraStream.empty()
         let detector = vision.CubeDetector {}
         let voice = audio.VoicePlayer.init()
-        st.voice_available = voice.available()
+        app.update(mut st, .SetVoiceAvailable(voice.available()), mut init_cmds)
         defer cam.destroy()
         defer voice.destroy()
 
-        if st.cam_paths.len() > 0u64 {
+        if st.cameras.len() > 0u64 {
             cam = open_camera_index(move cam, mut st, 0u64)
-            if !st.cam_streaming && st.cam_paths.len() > 1u64 {
+            if !st.cam_streaming && st.cameras.len() > 1u64 {
                 st.active_cam = 1u64
                 cam = open_camera_index(move cam, mut st, 1u64)
             }
@@ -170,10 +354,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
         defer runner.close()
         register_fonts(mut runner)
 
+        let last_tick_ns: u64 = std.perf.now_ns()
         let running = true
         while running {
-            if !st.icons.loaded || st.icons.dark != st.dark {
-                let want_dark = st.dark
+            let want_dark = st.is_dark()
+            if !st.icons.loaded || st.icons.dark != want_dark {
                 let atlas = st.icons
                 let synced = runner.with_window(.Main) { mut w =>
                     app.sync_icon_atlas(mut atlas, mut w, want_dark)
@@ -182,17 +367,40 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
                 if synced { runner.invalidate(.Main) }
             }
 
-            if st.want_cam_switch is .Some(next_idx) {
-                st.want_cam_switch = .None
-                cam = open_camera_index(move cam, mut st, next_idx)
-                runner.invalidate(.Main)
+            let pending = st.drain_host_cmds()
+            for cmd in pending {
+                match cmd {
+                    .SelectCamera { index } => {
+                        cam = open_camera_index(move cam, mut st, index)
+                        runner.invalidate(.Main)
+                    }
+                    .RetryCamera => {
+                        cam = open_camera_index(move cam, mut st, st.active_cam)
+                        runner.invalidate(.Main)
+                    }
+                    .SetMirror { on } => {
+                        st.mirror_cam = on
+                    }
+                    .Speak { code } => {
+                        voice.speak(code)
+                    }
+                    .SetTheme { dark: _ } => {
+                        runner.invalidate(.Main)
+                    }
+                    .SetTorch { .. }
+                    | .Haptic { .. }
+                    | .RequestCameraPermission
+                    | .OpenAppSettings
+                    | .KeepScreenOn { .. }
+                    | .ExitApp => {}
+                }
             }
 
-            if st.want_speak is .Some(code) {
-                st.want_speak = .None
-                voice.speak(code)
+            let busy_now = voice.poll_playing()
+            if busy_now != st.voice_busy {
+                let voice_cmds = ui.Cmds.new<app.Msg>()
+                app.update(mut st, .SetVoiceBusy(busy_now), mut voice_cmds)
             }
-            st.voice_busy = voice.poll_playing()
 
             if st.tab == .Scan && cam.is_streaming() {
                 if cam.poll_frame(st.mirror_cam) {
@@ -221,18 +429,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
                             visible: true
                             tabbed: false
                         }
-                        theme: if s.dark { .Dark } else { .Light }
-                        motion: .Full
+                        theme: if s.is_dark() { .Dark } else { .Light }
+                        motion: if s.reduce_motion { .Reduced } else { .Full }
                         screen_share_private: false
                         capacity: 2048u64
                     }
                     sh.window_with(.Main, "BloodCube", spec)
-                    let need_fast = !s.icons.loaded || s.anim_active || s.playing || s.demo_anim_active || s.demo_playing || s.reveal_ticks > 0u64 || s.tab == .Scan || s.voice_busy || (s.tab == .Solve && s.idle_spin_phase > 0.0)
-                    let interval = if need_fast { std.time.millis(16i64) } else { std.time.millis(120i64) }
-                    sh.every("tick", interval, .Tick)
+                    let interval = if s.wants_high_refresh() { std.time.millis(16i64) } else { std.time.millis(120i64) }
+                    sh.every("tick", interval, .Tick(0.0))
                 },
                 app.draw_root,
-                app.update,
+                { mut s, move msg, mut cmds =>
+                    match msg {
+                        .Tick(_) => {
+                            let now_ns = std.perf.now_ns()
+                            let raw_dt_ns = if now_ns > last_tick_ns { now_ns - last_tick_ns } else { 0u64 }
+                            last_tick_ns = now_ns
+                            let raw_dt_s = raw_dt_ns.to_f32() / 1_000_000_000.0
+                            let dt_s = if raw_dt_s < 0.0 { 0.0 } else if raw_dt_s > 0.05 { 0.05 } else { raw_dt_s }
+                            app.update(mut s, .Tick(dt_s), mut cmds)
+                        }
+                        _ => app.update(mut s, move msg, mut cmds)
+                    }
+                },
             )
             if !step_ok {
                 running = false

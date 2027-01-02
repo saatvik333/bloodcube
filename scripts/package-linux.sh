@@ -52,6 +52,11 @@ else
     printf 'warning: patchelf not installed; skipping RUNPATH embedding\n' >&2
 fi
 
+VOICE_COUNT="$(find assets/voice -maxdepth 1 -name '*.wav' | wc -l | tr -d ' ')"
+if [ "$VOICE_COUNT" -ne 19 ]; then
+    printf 'error: expected 19 voice WAV clips in assets/voice, found %s\n' "$VOICE_COUNT" >&2
+    exit 1
+fi
 cp assets/voice/*.wav "$STAGE/share/bloodcube/voice/"
 chmod 0644 "$STAGE/share/bloodcube/voice/"*.wav
 cp packaging/linux/bloodcube.desktop "$STAGE/share/applications/bloodcube.desktop"
@@ -88,6 +93,14 @@ if [ "$GOT_VER" != "bloodcube ${VERSION}" ]; then
     printf 'error: smoke test expected "bloodcube %s", got "%s"\n' "$VERSION" "$GOT_VER" >&2
     exit 1
 fi
+GOT_HELP="$("$VERIFY_DIR/$PKG_STEM/bin/bloodcube" --help)"
+case "$GOT_HELP" in
+    *"BloodCube ${VERSION}"*) ;;
+    *)
+        printf 'error: --help smoke test missing expected header for %s\n' "$VERSION" >&2
+        exit 1
+        ;;
+esac
 if command -v patchelf >/dev/null 2>&1; then
     RESOLVED_WGPU="$(ldd "$VERIFY_DIR/$PKG_STEM/bin/bloodcube" | awk '/libwgpu_native\.so/ {print $3}')"
     case "$RESOLVED_WGPU" in

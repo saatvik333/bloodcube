@@ -1,0 +1,433 @@
+namespace bloodcube.render
+
+// SPEED-CUBE MOTION PHYSICS & CAMERA KINEMATICS (Pure Blood `pkg/motion`, Real `dt_s`)
+// Frame-rate-independent closed-form springs, magnetic-detent slice turns (1.35x for 180°),
+// exponential orbit momentum damping, shortest-angle yaw wrap for spring resets,
+// seamless `Revealing -> Solve` camera handoff, and `MotionMode.Reduced` support.
+
+pub const HOME_YAW: f32 = -0.56
+pub const HOME_PITCH: f32 = 0.44
+pub const MAX_PITCH: f32 = 1.35
+pub const MAX_DT_S: f32 = 0.05
+pub const MAX_ORBIT_VEL: f32 = 12.0
+pub const ORBIT_DAMPING: f32 = 6.5
+pub const ORBIT_VEL_EPS: f32 = 0.015
+pub const ORBIT_SENSITIVITY: f32 = 0.009
+pub const DOUBLE_TURN_SCALE: f32 = 1.35
+pub const REVEAL_DURATION_S: f32 = 0.85
+pub const REVEAL_REDUCED_S: f32 = 0.15
+
+const TURN_SETTLE_POS_EPS: f32 = 0.004
+const TURN_SETTLE_VEL_EPS: f32 = 0.08
+const ARROW_PULSE_HZ: f32 = 0.55
+
+/// Motion preference for 3D cube physics (`Reduced` suppresses bounce, inertia, spin, and pulse).
+@derive(Copy, Eq, Show)
+pub enum MotionMode {
+    Full
+    Reduced
+}
+
+/// Convert a host `reduce_motion` boolean flag into a strongly typed `MotionMode`.
+@inline
+pub fn motion_mode(reduce_motion: bool) -> MotionMode {
+    if reduce_motion { .Reduced } else { .Full }
+}
+
+/// Clamp host frame delta to `[0.0, MAX_DT_S]` seconds so suspend/GC spikes never leap.
+@inline
+pub fn clamp_dt(dt_s: f32) -> f32 {
+    if !std.f32.is_finite(dt_s) || !(dt_s > 0.0) {
+        0.0
+    } else if dt_s > MAX_DT_S {
+        MAX_DT_S
+    } else {
+        dt_s
+    }
+}
+
+/// Clamp orbit pitch to `[-MAX_PITCH, +MAX_PITCH]` radians.
+@inline
+pub fn clamp_pitch(pitch: f32) -> f32 {
+    if !std.f32.is_finite(pitch) {
+        HOME_PITCH
+    } else if pitch < -MAX_PITCH {
+        -MAX_PITCH
+    } else if pitch > MAX_PITCH {
+        MAX_PITCH
+    } else {
+        pitch
+    }
+}
+
+/// Wrap `angle` by multiples of `2π` so `|result - target| <= π` (shortest spring travel).
+pub fn wrap_angle_near(angle: f32, target: f32) -> f32 {
+    if !std.f32.is_finite(angle) || !std.f32.is_finite(target) {
+        return target
+    }
+    let tau: f64 = 6.283185307179586
+    let half: f64 = 3.141592653589793
+    let diff = (angle.to_f64() - target.to_f64()) % tau
+    let wrapped = if diff > half {
+        diff - tau
+    } else if diff < -half {
+        diff + tau
+    } else {
+        diff
+    }
+    (target.to_f64() + wrapped).to_f32()
+}
+
+/// Whether WCA move `0..17` is a 180° half-turn (`U2`, `R2`, `F2`, `D2`, `L2`, `B2`).
+@inline
+pub fn is_double_turn(mv: u8) -> bool {
+    mv < 18u8 && (mv % 3u8) == 1u8
+}
+
+/// Target clockwise slice rotation angle in radians for move `0..17`.
+@inline
+pub fn move_target_rad(mv: u8) -> f32 {
+    if mv >= 18u8 { return 0.0 }
+    match mv % 3u8 {
+        0u8 => PI * 0.5
+        1u8 => PI
+        _   => -PI * 0.5
+    }
+}
+
+/// Per-move duration in seconds from playback speed percent (`15..=200` -> `0.15x..2.00x`).
+/// 180° half-turns scale cleanly by `DOUBLE_TURN_SCALE` (`1.35x`).
+pub fn turn_duration_s(mv: u8, speed_pct: u64) -> f32 {
+    let clamped = if speed_pct < 15u64 { 15u64 } else if speed_pct > 200u64 { 200u64 } else { speed_pct }
+    let sp = clamped.to_f32() / 100.0
+    let raw = 0.44 / sp
+    let base = if raw < 0.18 { 0.18 } else if raw > 2.20 { 2.20 } else { raw }
+    if is_double_turn(mv) { base * DOUBLE_TURN_SCALE } else { base }
+}
+
+/// Breathing pause between consecutive auto-played moves in seconds.
+pub fn pause_duration_s(speed_pct: u64) -> f32 {
+    let clamped = if speed_pct < 15u64 { 15u64 } else if speed_pct > 200u64 { 200u64 } else { speed_pct }
+    let sp = clamped.to_f32() / 100.0
+    let raw = 0.56 / sp
+    if raw < 0.16 { 0.16 } else if raw > 2.80 { 2.80 } else { raw }
+}
+
+/// Snappy Sandbox move duration in seconds (adapts faster when taps are queued).
+pub fn sandbox_turn_duration_s(mv: u8, queued_count: u64) -> f32 {
+    let base: f32 = if queued_count >= 4u64 {
+        0.13
+    } else if queued_count >= 2u64 {
+        0.17
+    } else {
+        0.22
+    }
+    if is_double_turn(mv) { base * DOUBLE_TURN_SCALE } else { base }
+}
+
+/// Magnetic-detent speedcube spring (`bounce = 0.11` for 90°, `0.08` for 180°, `0.0` under `Reduced`).
+pub fn turn_spring(mv: u8, duration_s: f32, mode: MotionMode) -> motion.Spring {
+    let dur = if !std.f32.is_finite(duration_s) || duration_s < 0.05 { 0.05 } else { duration_s }
+    let bounce: f32 = if mode == .Reduced {
+        0.0
+    } else if is_double_turn(mv) {
+        0.08
+    } else {
+        0.11
+    }
+    motion.Spring { duration: dur, bounce }
+}
+
+/// Closed-form spring-driven slice rotation state for a single move `0..17`.
+@derive(Copy)
+pub struct SliceTurn {
+    pub mv: u8 = 255u8
+    pub seg: motion.Segment = motion.Segment { target: 0.0, x0: 0.0, v0: 0.0, form: .Rest }
+    pub elapsed_s: f32 = 0.0
+    pub settle_s: f32 = 0.0
+    pub active: bool = false
+}
+
+/// Start a magnetic-detent slice turn for move `0..17`.
+pub fn SliceTurn.start(mv: u8, duration_s: f32, mode: MotionMode) -> SliceTurn {
+    if mv >= 18u8 { return SliceTurn {} }
+    let target = move_target_rad(mv)
+    let spring = turn_spring(mv, duration_s, mode)
+    // Brisk finger-flick initial torque when full motion is active; strictly monotonic under Reduced.
+    let v0: f32 = if mode == .Reduced { 0.0 } else { (target * 1.15) / spring.duration }
+    let seg = motion.segment(spring, 0.0, v0, target)
+    let settle_raw = motion.settle_within(seg, TURN_SETTLE_POS_EPS, TURN_SETTLE_VEL_EPS)
+    let settle_s = if settle_raw > 0.02 { settle_raw } else { spring.duration }
+    SliceTurn {
+        mv
+        seg
+        elapsed_s: 0.0
+        settle_s
+        active: true
+    }
+}
+
+/// Current physical slice rotation angle in radians (includes subtle magnetic-detent overshoot).
+pub fn SliceTurn.angle(t: SliceTurn) -> f32 {
+    if !t.active { return 0.0 }
+    motion.pose(t.seg, t.elapsed_s).x
+}
+
+/// Normalized linear elapsed progress `[0.0, 1.0]`.
+pub fn SliceTurn.progress(t: SliceTurn) -> f32 {
+    if !t.active || !(t.settle_s > 0.0) { return 0.0 }
+    clamp01(t.elapsed_s / t.settle_s)
+}
+
+/// Advance the slice turn by `dt_s` seconds. Returns `true` on the frame the turn completes.
+pub fn SliceTurn.advance(mut t: SliceTurn, dt_s: f32) -> bool {
+    if !t.active { return false }
+    let dt = clamp_dt(dt_s)
+    t.elapsed_s += dt
+    if t.elapsed_s >= t.settle_s {
+        t.elapsed_s = t.settle_s
+        t.active = false
+        true
+    } else {
+        false
+    }
+}
+
+/// Exponentially damp angular velocity `vel` over `dt_s` seconds (`exp(-6.5 * dt_s)`).
+pub fn damp_velocity(vel: f32, dt_s: f32) -> f32 {
+    if !std.f32.is_finite(vel) { return 0.0 }
+    let dt = clamp_dt(dt_s)
+    let decay = (-(ORBIT_DAMPING * dt)).exp()
+    let next = vel * decay
+    if next.abs() < ORBIT_VEL_EPS { 0.0 } else { next }
+}
+
+/// Frame-rate-independent analytic exponential inertia step for orbit `(yaw, pitch, yaw_vel, pitch_vel)`.
+pub fn step_orbit_inertia(
+    yaw: f32,
+    pitch: f32,
+    yaw_vel: f32,
+    pitch_vel: f32,
+    dt_s: f32,
+    mode: MotionMode,
+) -> (f32, f32, f32, f32) {
+    if mode == .Reduced {
+        return (yaw, clamp_pitch(pitch), 0.0, 0.0)
+    }
+    let dt = clamp_dt(dt_s)
+    if dt <= 0.0 {
+        return (yaw, clamp_pitch(pitch), yaw_vel, pitch_vel)
+    }
+    let decay = (-(ORBIT_DAMPING * dt)).exp()
+    // Exact integral of `v0 * exp(-k * t)` over `[0, dt]` -> frame-rate invariant!
+    let integral = (1.0 - decay) / ORBIT_DAMPING
+    let ny = yaw + yaw_vel * integral
+    let raw_p = pitch + pitch_vel * integral
+    let np = clamp_pitch(raw_p)
+    let nyv_raw = yaw_vel * decay
+    let npv_raw = if raw_p != np { 0.0 } else { pitch_vel * decay }
+    let nyv = if nyv_raw.abs() < ORBIT_VEL_EPS { 0.0 } else { nyv_raw }
+    let npv = if npv_raw.abs() < ORBIT_VEL_EPS { 0.0 } else { npv_raw }
+    (ny, np, nyv, npv)
+}
+
+priv fn clamp_vel(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        0.0
+    } else if v < -MAX_ORBIT_VEL {
+        -MAX_ORBIT_VEL
+    } else if v > MAX_ORBIT_VEL {
+        MAX_ORBIT_VEL
+    } else {
+        v
+    }
+}
+
+/// Full 3D orbit rig combining pointer drag, exponential coast inertia, and spring-interpolated reset.
+@derive(Copy)
+pub struct OrbitRig {
+    pub yaw: f32 = HOME_YAW
+    pub pitch: f32 = HOME_PITCH
+    pub yaw_vel: f32 = 0.0
+    pub pitch_vel: f32 = 0.0
+    pub drag_yaw0: f32 = HOME_YAW
+    pub drag_pitch0: f32 = HOME_PITCH
+    pub last_dx: f32 = 0.0
+    pub last_dy: f32 = 0.0
+    pub dragging: bool = false
+    pub resetting: bool = false
+    pub yaw_spring: motion.Value = motion.Value { x: HOME_YAW, v: 0.0, to: HOME_YAW }
+    pub pitch_spring: motion.Value = motion.Value { x: HOME_PITCH, v: 0.0, to: HOME_PITCH }
+}
+
+/// Snap the orbit rig immediately to `(yaw, pitch)` with zero velocity.
+pub fn OrbitRig.snap_to(mut r: OrbitRig, yaw: f32, pitch: f32) {
+    let cp = clamp_pitch(pitch)
+    r.yaw = yaw
+    r.pitch = cp
+    r.yaw_vel = 0.0
+    r.pitch_vel = 0.0
+    r.dragging = false
+    r.resetting = false
+    r.yaw_spring = motion.rest(yaw)
+    r.pitch_spring = motion.rest(cp)
+}
+
+/// Begin pointer drag: cancels active inertia and reset spring immediately.
+pub fn OrbitRig.begin_drag(mut r: OrbitRig) {
+    r.dragging = true
+    r.resetting = false
+    r.drag_yaw0 = r.yaw
+    r.drag_pitch0 = r.pitch
+    r.last_dx = 0.0
+    r.last_dy = 0.0
+    r.yaw_vel = 0.0
+    r.pitch_vel = 0.0
+}
+
+/// Update orbit during active pointer drag using cumulative drag offset `(dx, dy)` and frame `dt_s`.
+pub fn OrbitRig.drag_move(mut r: OrbitRig, dx: f32, dy: f32, dt_s: f32) {
+    if !r.dragging {
+        r.begin_drag()
+    }
+    let step_dx = dx - r.last_dx
+    let step_dy = dy - r.last_dy
+    r.last_dx = dx
+    r.last_dy = dy
+
+    let next_yaw = r.drag_yaw0 + dx * ORBIT_SENSITIVITY
+    let next_pitch = clamp_pitch(r.drag_pitch0 + dy * ORBIT_SENSITIVITY)
+    let dt = clamp_dt(dt_s)
+    let eff_dt = if dt > 0.004 { dt } else { 0.016 }
+    let inst_yv = clamp_vel((step_dx * ORBIT_SENSITIVITY) / eff_dt)
+    let inst_pv = clamp_vel((step_dy * ORBIT_SENSITIVITY) / eff_dt)
+    r.yaw_vel = clamp_vel(r.yaw_vel * 0.45 + inst_yv * 0.55)
+    r.pitch_vel = clamp_vel(r.pitch_vel * 0.45 + inst_pv * 0.55)
+    r.yaw = next_yaw
+    r.pitch = next_pitch
+}
+
+/// Release pointer drag into momentum coast (or stop cleanly under `MotionMode.Reduced`).
+pub fn OrbitRig.end_drag(mut r: OrbitRig, mode: MotionMode) {
+    r.dragging = false
+    if mode == .Reduced {
+        r.yaw_vel = 0.0
+        r.pitch_vel = 0.0
+    }
+}
+
+/// Cancel pointer drag immediately with zero coast velocity.
+pub fn OrbitRig.cancel_drag(mut r: OrbitRig) {
+    r.dragging = false
+    r.yaw_vel = 0.0
+    r.pitch_vel = 0.0
+}
+
+/// Trigger spring-interpolated camera reset along shortest `yaw` delta mod `2π` (instant under `Reduced`).
+pub fn OrbitRig.reset(mut r: OrbitRig, mode: MotionMode) {
+    r.dragging = false
+    if mode == .Reduced {
+        r.snap_to(HOME_YAW, HOME_PITCH)
+        return
+    }
+    let wrapped_yaw = wrap_angle_near(r.yaw, HOME_YAW)
+    r.yaw = wrapped_yaw
+    r.yaw_spring = motion.Value { x: wrapped_yaw, v: r.yaw_vel, to: HOME_YAW }
+    r.pitch_spring = motion.Value { x: r.pitch, v: r.pitch_vel, to: HOME_PITCH }
+    r.yaw_vel = 0.0
+    r.pitch_vel = 0.0
+    r.resetting = true
+}
+
+/// Whether the rig needs high-refresh frame updates (coasting or spring-resetting).
+pub fn OrbitRig.is_moving(r: OrbitRig) -> bool {
+    r.resetting || r.yaw_vel.abs() >= ORBIT_VEL_EPS || r.pitch_vel.abs() >= ORBIT_VEL_EPS
+}
+
+/// Advance orbit inertia or reset spring by `dt_s` seconds. Returns `true` if still moving.
+pub fn OrbitRig.step(mut r: OrbitRig, dt_s: f32, mode: MotionMode) -> bool {
+    if r.dragging { return false }
+    let dt = clamp_dt(dt_s)
+    if r.resetting {
+        if mode == .Reduced {
+            r.snap_to(HOME_YAW, HOME_PITCH)
+            return false
+        }
+        let sp = motion.Spring { duration: 0.35, bounce: 0.0 }
+        let ym = motion.advance(mut r.yaw_spring, sp, dt, 0.001)
+        let pm = motion.advance(mut r.pitch_spring, sp, dt, 0.001)
+        r.yaw = r.yaw_spring.x
+        r.pitch = clamp_pitch(r.pitch_spring.x)
+        r.resetting = ym || pm
+        return r.resetting
+    }
+    if r.yaw_vel != 0.0 || r.pitch_vel != 0.0 {
+        let (ny, np, nyv, npv) = step_orbit_inertia(r.yaw, r.pitch, r.yaw_vel, r.pitch_vel, dt, mode)
+        r.yaw = ny
+        r.pitch = np
+        r.yaw_vel = nyv
+        r.pitch_vel = npv
+        return nyv != 0.0 || npv != 0.0
+    }
+    false
+}
+
+/// Smooth `Revealing -> Solve` camera handoff curve ending EXACTLY at `(HOME_YAW, HOME_PITCH)`
+/// with zero angular discontinuity on both entry and exit. Returns `(yaw, pitch, finished)`.
+pub fn reveal_camera_pose(
+    start_yaw: f32,
+    start_pitch: f32,
+    elapsed_s: f32,
+    mode: MotionMode,
+) -> (f32, f32, bool) {
+    let t = if !std.f32.is_finite(elapsed_s) || elapsed_s < 0.0 { 0.0 } else { elapsed_s }
+    if mode == .Reduced {
+        return (HOME_YAW, HOME_PITCH, t >= REVEAL_REDUCED_S)
+    }
+    let u = clamp01(t / REVEAL_DURATION_S)
+    let k = motion.ease_at(motion.Ease.snap(), u)
+    // Start at the angle congruent to `start_yaw (mod 2π)` one full revolution behind `HOME_YAW`.
+    let y_start = wrap_angle_near(start_yaw, HOME_YAW) - motion.TAU
+    let yaw = if u >= 1.0 { HOME_YAW } else { y_start + (HOME_YAW - y_start) * k }
+    let sp = clamp_pitch(start_pitch)
+    let pitch = if u >= 1.0 { HOME_PITCH } else { sp + (HOME_PITCH - sp) * k }
+    (yaw, pitch, u >= 1.0)
+}
+
+/// Smooth turn-arrow fade-in/out (`0.18s` in, `0.12s` out) and subtle breathing pulse (`0.55 Hz`).
+@derive(Copy)
+pub struct ArrowMotion {
+    pub opacity: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub phase_s: f32 = 0.0
+}
+
+/// Advance arrow choreography and return `(arrow_opacity, arrow_pulse)`.
+pub fn ArrowMotion.step(mut a: ArrowMotion, visible: bool, dt_s: f32, mode: MotionMode) -> (f32, f32) {
+    let target: f32 = if visible { 1.0 } else { 0.0 }
+    if mode == .Reduced {
+        a.opacity = motion.rest(target)
+        a.phase_s = 0.0
+        return (target, 0.0)
+    }
+    let dt = clamp_dt(dt_s)
+    motion.retarget(mut a.opacity, target)
+    let sp = motion.Spring { duration: if visible { 0.18 } else { 0.12 }, bounce: 0.0 }
+    let _ = motion.advance(mut a.opacity, sp, dt, 0.005)
+    let op = clamp01(a.opacity.x)
+    if op > 0.01 {
+        let period = 1.0 / ARROW_PULSE_HZ
+        a.phase_s = (a.phase_s + dt) % period
+        let pulse = sin_f32(a.phase_s * ARROW_PULSE_HZ * motion.TAU)
+        (op, pulse)
+    } else {
+        a.phase_s = 0.0
+        (0.0, 0.0)
+    }
+}
+
+/// Whether the arrow fade or pulse currently requires active frame updates.
+pub fn ArrowMotion.is_animating(a: ArrowMotion, visible: bool, mode: MotionMode) -> bool {
+    if mode == .Reduced { return false }
+    let target: f32 = if visible { 1.0 } else { 0.0 }
+    motion.moving(a.opacity) || a.opacity.to != target || a.opacity.x > 0.01
+}

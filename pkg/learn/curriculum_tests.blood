@@ -1,11 +1,58 @@
 namespace bloodcube.learn
 
-test "every curriculum lesson setup + demo solution mathematically solves cleanly" {
+test "all 27 curriculum lessons parse cleanly, have unique IDs and non-empty copy, and solve to identity" {
     let lessons = all_lessons()
-    assert lessons.len() >= 25u64
-    for l in lessons {
+    assert lessons.len() == 27u64
+
+    let c_beg: u64 = 0u64
+    let c_int: u64 = 0u64
+    let c_adv: u64 = 0u64
+    let c_mas: u64 = 0u64
+
+    for i in 0..lessons.len() {
+        let l = lessons[i]
+        assert !l.id.is_empty()
+        assert !l.category.is_empty()
+        assert !l.title.is_empty()
+        assert !l.notation.is_empty()
+        assert !l.recognition.is_empty()
+        assert !l.explanation.is_empty()
+        assert !l.fingertrick.is_empty()
+        assert !l.explanation.contains("Pro (Optimal)")
+        assert l.repeats_to_identity >= 1u64
+
+        // Ensure every lesson ID is unique.
+        for j in (i + 1u64)..lessons.len() {
+            assert l.id != lessons[j].id
+        }
+
+        match l.tier {
+            .Beginner => c_beg += 1u64
+            .Intermediate => c_int += 1u64
+            .Advanced => c_adv += 1u64
+            .Master => c_mas += 1u64
+        }
+
+        // Notation parses into valid WCA moves 0..17, setup_cube + moves reaches Solved,
+        // and to_demo_solution verifies cleanly step-by-step.
+        let moves = bloodcube.cube.parse_moves(l.notation)
+        assert moves.len() > 0u64
+        for m in moves {
+            assert m < 18u8
+        }
+
+        let setup = l.setup_cube()
+        let end_cube = setup.apply_seq(moves)
+        assert end_cube.is_solved()
+
         let sol = l.to_demo_solution()
-        assert sol.move_count() > 0u64
+        assert sol.move_count() == moves.len()
+        assert sol.stages.len() == 1u64
         assert sol.verifies_solved()
     }
+
+    assert c_beg == 9u64
+    assert c_int == 8u64
+    assert c_adv == 7u64
+    assert c_mas == 3u64
 }

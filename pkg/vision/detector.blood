@@ -1,14 +1,12 @@
 namespace bloodcube.vision
 
 // ZERO-ALLOC NATIVE-RESOLUTION PERSPECTIVE AR CUBE DETECTOR (100% Pure Blood)
-// Optimized to the core:
-// - Single unified generation-stamped `visited: Vec<u32>` buffer (replaces both
-//   mask & visited -> half L2 bandwidth, zero per-frame memset, ZERO heap allocs!).
-// - Zero-division packed-(x, y) L1-hot LIFO DFS flood: drains large uniform
-//   background walls without touching RGBA -> strictly O(N) & zero fake wall shards!
-// - Native camera resolution (640x480 / 640x360) for sharp arm's-length cubes!
-// - Sorted-Y spatial lookup + first-quadrant pair symmetry + early-abort lattice
-//   counting + geometric frontalness scoring (always locks true frontal face!).
+// - Unified generation-stamped `visited: Vec<u32>` buffer (zero per-frame memset, zero heap allocs!).
+// - Intensity-relative plastic segmentation + 1D dark-valley stickerless groove erosion.
+// - Rotation-invariant 2nd-moment PCA bar splitting (handles 2-bars & 3-bars at any 0..360 deg tilt!).
+// - Fast sorted-Y affine lattice search followed by normalized 8-DOF planar homography DLT
+//   refinement (stack-allocated 8x8 solver, zero heap allocs) eliminating perspective drift!
+// - Explicit `is_coasted`, `motion_px`, `tilt_ratio`, `glare_detected`, and `homography` outputs.
 
 @derive(Copy)
 pub struct StickerBlob {
@@ -37,6 +35,11 @@ pub struct DetectedFace {
     pub matched_blobs: u64 = 0u64
     pub quality: f32 = 0.0
     pub reading: FaceReading = FaceReading {}
+    pub homography: Homography = Homography {}
+    pub is_coasted: bool = false
+    pub motion_px: f32 = 0.0
+    pub tilt_ratio: f32 = 1.0
+    pub glare_detected: bool = false
 }
 
 /// Reusable scratch workspace so real-time 30fps detection performs ZERO heap allocations per frame!
@@ -53,29 +56,60 @@ pub struct CubeDetector {
     pub pending_cy: f32 = 0.0
 }
 
+priv struct QuadGeometry {
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    ux: f32 = 0.0
+    uy: f32 = 0.0
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    c00x: f32 = 0.0
+    c00y: f32 = 0.0
+    c01x: f32 = 0.0
+    c01y: f32 = 0.0
+    c11x: f32 = 0.0
+    c11y: f32 = 0.0
+    c10x: f32 = 0.0
+    c10y: f32 = 0.0
+    hm: Homography = Homography {}
+    matched_blobs: u64 = 0u64
+    motion_px: f32 = 0.0
+    tilt_ratio: f32 = 1.0
+    is_coasted: bool = false
+}
+
 @inline
 priv fn abs_f32(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
 
+@inline
+priv fn abs_f64_d(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
 priv fn sqrt_f32(v: f32) -> f32 {
     if v <= 0.0 { 0.0 } else { std.f64.sqrt(v.to_f64()).to_f32() }
+}
+
+priv fn sqrt_f64_d(v: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else { std.f64.sqrt(v) }
 }
 
 @inline
 @overflow(wrap)
 priv fn iabs(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
 
-/// True if `(r, g, b)` is a plausible physical cube plastic color (vivid pigment OR clean white).
+/// True if `(r, g, b)` is a plausible physical cube plastic color:
+/// handles dim-light red/blue (down to `mx >= 46`, `diff >= 22`) AND shadowed/warm white
+/// (`mx >= 92`, `diff <= 38%`) with zero luminance dead zone!
 @inline
 @overflow(wrap)
 priv fn is_plastic_color(r: u8, g: u8, b: u8) -> bool {
     let mx = if r >= g && r >= b { r } else if g >= b { g } else { b }
-    if mx < 64u8 { return false }
+    if mx < 46u8 { return false }
     let mn = if r <= g && r <= b { r } else if g <= b { g } else { b }
     let diff = mx - mn
-    if diff >= 32u8 && (diff.to_u32() * 100u32 >= mx.to_u32() * 24u32) {
+    if diff >= 22u8 && (diff.to_u32() * 100u32 >= mx.to_u32() * 25u32) {
         return true
     }
-    if mx >= 118u8 && (diff.to_u32() * 100u32 <= mx.to_u32() * 36u32) {
+    if mx >= 92u8 && (diff.to_u32() * 100u32 <= mx.to_u32() * 38u32) {
         return true
     }
     false
@@ -116,6 +150,52 @@ priv fn solve3x3(a_in: [f32; 9], rhs_in: [f32; 3]) -> Option<(f32, f32, f32)> {
     .Some((x0, x1, x2))
 }
 
+/// Stack-allocated 8x8 linear solver (`A * x = rhs`, Gaussian elimination with partial pivoting).
+/// Zero heap allocations; used for normalized 8-DOF planar homography DLT least squares.
+priv fn solve8x8(a_in: [f64; 64], rhs_in: [f64; 8]) -> Option<[f64; 8]> {
+    let a = a_in
+    let rhs = rhs_in
+    for col in 0..8u64 {
+        let piv = col
+        let best_v = abs_f64_d(a[col * 8u64 + col])
+        for row in (col + 1u64)..8u64 {
+            let v = abs_f64_d(a[row * 8u64 + col])
+            if v > best_v { best_v = v; piv = row }
+        }
+        if best_v < 1e-9 { return .None }
+        if piv != col {
+            for k in col..8u64 {
+                let tmp = a[col * 8u64 + k]
+                a[col * 8u64 + k] = a[piv * 8u64 + k]
+                a[piv * 8u64 + k] = tmp
+            }
+            let rt = rhs[col]; rhs[col] = rhs[piv]; rhs[piv] = rt
+        }
+        let diag = a[col * 8u64 + col]
+        for row in (col + 1u64)..8u64 {
+            let f = a[row * 8u64 + col] / diag
+            if f == 0.0 { continue }
+            for k in col..8u64 {
+                a[row * 8u64 + k] -= f * a[col * 8u64 + k]
+            }
+            rhs[row] -= f * rhs[col]
+        }
+    }
+    let x: [f64; 8] = [0.0; 8]
+    let r: u64 = 8u64
+    while r > 0u64 {
+        r -= 1u64
+        let s = rhs[r]
+        for k in (r + 1u64)..8u64 {
+            s -= a[r * 8u64 + k] * x[k]
+        }
+        let d = a[r * 8u64 + r]
+        if abs_f64_d(d) < 1e-9 { return .None }
+        x[r] = s / d
+    }
+    .Some(x)
+}
+
 /// First index in `cy`-sorted `blobs` where `blobs[i].cy >= target_y`.
 @inline
 priv fn lower_bound_y(blobs: [StickerBlob], target_y: f32) -> u64 {
@@ -151,10 +231,10 @@ priv fn refine_affine_lattice(
     vx0: f32, vy0: f32,
     step_len: f32,
 ) -> (f32, f32, f32, f32, f32, f32, u64, f32, bool) {
-    let tol = step_len * 0.36
+    let tol = step_len * 0.38
     let tol2 = tol * tol
-    let lo_sz = step_len * 0.35
-    let hi_sz = step_len * 1.42
+    let lo_sz = step_len * 0.32
+    let hi_sz = step_len * 1.48
     let s1: f32 = 0.0; let sc: f32 = 0.0; let sr: f32 = 0.0
     let scc: f32 = 0.0; let scr: f32 = 0.0; let srr: f32 = 0.0
     let sx: f32 = 0.0; let scx: f32 = 0.0; let srx: f32 = 0.0
@@ -211,7 +291,7 @@ priv fn refine_affine_lattice(
             let u_l = sqrt_f32(nux * nux + nuy * nuy)
             let v_l = sqrt_f32(nvx * nvx + nvy * nvy)
             let cross = abs_f32(nux * nvy - nuy * nvx)
-            if u_l > 9.0 && v_l > 9.0 && u_l / v_l > 0.54 && u_l / v_l < 1.85 && cross > 0.56 * u_l * v_l {
+            if u_l > 9.0 && v_l > 9.0 && u_l / v_l > 0.50 && u_l / v_l < 2.00 && cross > 0.52 * u_l * v_l {
                 fx = nox; fy = noy; fux = nux; fuy = nuy; fvx = nvx; fvy = nvy
             }
         }
@@ -250,7 +330,7 @@ priv fn refine_affine_lattice(
     let sz_mean = sz_sum / matched.to_f32()
     let sz_spread = if sz_mean > 1.0 { (sz_max - sz_min) / sz_mean } else { 1.0 }
 
-    let score = matched.to_f32() * 12.0 + aspect * 7.0 + ortho * 6.0 - rms_norm * 30.0 - sz_spread * 6.0
+    let score = matched.to_f32() * 12.0 + aspect * 7.0 + ortho * 6.0 - rms_norm * 26.0 - sz_spread * 5.0
     let frontal_lock = matched == 9u64 && aspect > 0.88 && ortho > 0.94 && rms_norm < 0.055
     (fx, fy, fux, fuy, fvx, fvy, matched, score, frontal_lock)
 }
@@ -291,34 +371,287 @@ priv fn canonicalize_lattice_near(
     (mx - fu_x - fv_x, my - fu_y - fv_y, fu_x, fu_y, fv_x, fv_y)
 }
 
-/// Verify and sample a detected 3x3 cube lattice directly on the full-res RGBA8 webcam frame.
-priv fn evaluate_lattice_fullres(
+/// Fit an exact 8-DOF planar homography from matched sticker blob centroids (normalized DLT normal
+/// equations solved via stack-allocated `solve8x8`), plus 1 blob re-association pass to recover
+/// perspective-displaced corner stickers! Falls back gracefully to affine when < 6 blobs or ill-conditioned.
+priv fn fit_homography_from_blobs(
+    blobs: [StickerBlob],
+    cox: f32, coy: f32,
+    cux: f32, cuy: f32,
+    cvx: f32, cvy: f32,
+    w: u64, h: u64,
+) -> (Homography, u64) {
+    let a00x = cox - 0.5 * cux - 0.5 * cvx; let a00y = coy - 0.5 * cuy - 0.5 * cvy
+    let a01x = cox + 2.5 * cux - 0.5 * cvx; let a01y = coy + 2.5 * cuy - 0.5 * cvy
+    let a10x = cox - 0.5 * cux + 2.5 * cvx; let a10y = coy - 0.5 * cuy + 2.5 * cvy
+    let a11x = cox + 2.5 * cux + 2.5 * cvx; let a11y = coy + 2.5 * cuy + 2.5 * cvy
+    let aff = Homography.from_quad(a00x, a00y, a01x, a01y, a11x, a11y, a10x, a10y)
+
+    let u_l = sqrt_f32(cux * cux + cuy * cuy)
+    let v_l = sqrt_f32(cvx * cvx + cvy * cvy)
+    let avg_step = (u_l + v_l) * 0.5
+    if avg_step < 9.0 { return (aff, 0u64) }
+
+    let cur_hm = aff
+    let best_matched: u64 = 0u64
+    let nb = blobs.len
+    let wf = w.to_f32(); let hf = h.to_f32(); let margin: f32 = 3.0
+
+    // Pass 0: seed from affine; Pass 1: re-associate with fitted H to recover keystone corners!
+    for pass in 0..2u64 {
+        let tol = avg_step * (if pass == 0u64 { 0.42 } else { 0.34 })
+        let tol2 = tol * tol
+        let lo_sz = avg_step * 0.30
+        let hi_sz = avg_step * 1.55
+
+        let us: [f64; 9] = [0.0; 9]
+        let vs: [f64; 9] = [0.0; 9]
+        let xs: [f64; 9] = [0.0; 9]
+        let ys: [f64; 9] = [0.0; 9]
+        let cnt: u64 = 0u64
+        let row_mask: u8 = 0u8
+        let col_mask: u8 = 0u8
+
+        for r in 0..3u64 {
+            let vc = (r.to_f32() + 0.5) / 3.0
+            for c in 0..3u64 {
+                let uc = (c.to_f32() + 0.5) / 3.0
+                let (gx, gy) = cur_hm.project(uc, vc)
+                let best_d2 = tol2
+                let best_i: u64 = 999999u64
+                let i = lower_bound_y(blobs, gy - tol)
+                let y_hi = gy + tol
+                while i < nb {
+                    let b = blobs[i]
+                    if b.cy > y_hi { break }
+                    if b.sz >= lo_sz && b.sz <= hi_sz {
+                        let dx = b.cx - gx
+                        if dx > -tol && dx < tol {
+                            let dy = b.cy - gy
+                            let d2 = dx * dx + dy * dy
+                            if d2 < best_d2 { best_d2 = d2; best_i = i }
+                        }
+                    }
+                    i += 1u64
+                }
+                if best_i < nb {
+                    us[cnt] = uc.to_f64()
+                    vs[cnt] = vc.to_f64()
+                    xs[cnt] = blobs[best_i].cx.to_f64()
+                    ys[cnt] = blobs[best_i].cy.to_f64()
+                    cnt += 1u64
+                    row_mask = row_mask | (1u8 << r.to_u8())
+                    col_mask = col_mask | (1u8 << c.to_u8())
+                }
+            }
+        }
+        if cnt > best_matched { best_matched = cnt }
+        let row_cnt = ((row_mask & 1u8) + ((row_mask >> 1u8) & 1u8) + ((row_mask >> 2u8) & 1u8))
+        let col_cnt = ((col_mask & 1u8) + ((col_mask >> 1u8) & 1u8) + ((col_mask >> 2u8) & 1u8))
+        if cnt < 6u64 || row_cnt < 2u8 || col_cnt < 2u8 {
+            return (cur_hm, best_matched)
+        }
+
+        // Normalize image coordinates around center for tight 8x8 conditioning
+        let mx = (cox + cux + cvx).to_f64()
+        let my = (coy + cuy + cvy).to_f64()
+        let scale = (avg_step * 3.0).to_f64()
+        let inv_s = 1.0 / scale
+
+        let ata: [f64; 64] = [0.0; 64]
+        let atb: [f64; 8] = [0.0; 8]
+        for k in 0..cnt {
+            let u = us[k]; let v = vs[k]
+            let xn = (xs[k] - mx) * inv_s
+            let yn = (ys[k] - my) * inv_s
+            let r1: [f64; 8] = [u, v, 1.0, 0.0, 0.0, 0.0, -u * xn, -v * xn]
+            let r2: [f64; 8] = [0.0, 0.0, 0.0, u, v, 1.0, -u * yn, -v * yn]
+            for p in 0..8u64 {
+                atb[p] += r1[p] * xn + r2[p] * yn
+                for q in p..8u64 {
+                    ata[p * 8u64 + q] += r1[p] * r1[q] + r2[p] * r2[q]
+                }
+            }
+        }
+        // Symmetrize + tiny Tikhonov ridge on projective terms (h6, h7) for noise stability
+        for p in 0..8u64 {
+            for q in 0..p { ata[p * 8u64 + q] = ata[q * 8u64 + p] }
+        }
+        ata[6u64 * 8u64 + 6u64] += 1e-4
+        ata[7u64 * 8u64 + 7u64] += 1e-4
+
+        let sol_opt = solve8x8(ata, atb)
+        let sol = match sol_opt {
+            .Some(s) => s
+            .None => return (cur_hm, best_matched)
+        }
+        let g = sol[6u64]; let hh = sol[7u64]
+        if abs_f64_d(g) + abs_f64_d(hh) > 0.48 { return (cur_hm, best_matched) }
+        if (1.0 + g) <= 0.35 || (1.0 + hh) <= 0.35 || (1.0 + g + hh) <= 0.35 {
+            return (cur_hm, best_matched)
+        }
+
+        // Un-normalize H = T_inv * H_norm
+        let cand_hm = Homography {
+            h: [
+                (scale * sol[0u64] + mx * g).to_f32(),
+                (scale * sol[1u64] + mx * hh).to_f32(),
+                (scale * sol[2u64] + mx).to_f32(),
+                (scale * sol[3u64] + my * g).to_f32(),
+                (scale * sol[4u64] + my * hh).to_f32(),
+                (scale * sol[5u64] + my).to_f32(),
+                g.to_f32(),
+                hh.to_f32(),
+                1.0,
+            ]
+            is_projective: (abs_f64_d(g) + abs_f64_d(hh)) > 0.004
+        }
+
+        // Verify strict quad convexity, bounds, edge aspect, and improved reprojection residual!
+        let (q00x, q00y) = cand_hm.project(0.0, 0.0)
+        let (q01x, q01y) = cand_hm.project(1.0, 0.0)
+        let (q11x, q11y) = cand_hm.project(1.0, 1.0)
+        let (q10x, q10y) = cand_hm.project(0.0, 1.0)
+        if q00x < margin || q00y < margin || q00x > wf - margin || q00y > hf - margin { return (cur_hm, best_matched) }
+        if q01x < margin || q01y < margin || q01x > wf - margin || q01y > hf - margin { return (cur_hm, best_matched) }
+        if q11x < margin || q11y < margin || q11x > wf - margin || q11y > hf - margin { return (cur_hm, best_matched) }
+        if q10x < margin || q10y < margin || q10x > wf - margin || q10y > hf - margin { return (cur_hm, best_matched) }
+
+        let cr0 = (q01x - q00x) * (q10y - q00y) - (q01y - q00y) * (q10x - q00x)
+        let cr1 = (q11x - q01x) * (q00y - q01y) - (q11y - q01y) * (q00x - q01x)
+        let cr2 = (q10x - q11x) * (q01y - q11y) - (q10y - q11y) * (q01x - q11x)
+        let cr3 = (q00x - q10x) * (q11y - q10y) - (q00y - q10y) * (q11x - q10x)
+        if cr0 <= 10.0 || cr1 <= 10.0 || cr2 <= 10.0 || cr3 <= 10.0 {
+            return (cur_hm, best_matched)
+        }
+
+        let err_h: f64 = 0.0
+        let err_a: f64 = 0.0
+        for k in 0..cnt {
+            let (hx, hy) = cand_hm.project(us[k].to_f32(), vs[k].to_f32())
+            let (ax, ay) = aff.project(us[k].to_f32(), vs[k].to_f32())
+            let dhx = hx.to_f64() - xs[k]; let dhy = hy.to_f64() - ys[k]
+            let dax = ax.to_f64() - xs[k]; let day = ay.to_f64() - ys[k]
+            err_h += dhx * dhx + dhy * dhy
+            err_a += dax * dax + day * day
+        }
+        if err_h <= err_a * 1.05 + 1.0 {
+            cur_hm = cand_hm
+        } else {
+            return (cur_hm, best_matched)
+        }
+    }
+    (cur_hm, best_matched)
+}
+
+priv fn compute_tilt_ratio(c00x: f32, c00y: f32, c01x: f32, c01y: f32, c11x: f32, c11y: f32, c10x: f32, c10y: f32) -> f32 {
+    let top = sqrt_f32((c01x - c00x) * (c01x - c00x) + (c01y - c00y) * (c01y - c00y))
+    let bot = sqrt_f32((c11x - c10x) * (c11x - c10x) + (c11y - c10y) * (c11y - c10y))
+    let lft = sqrt_f32((c10x - c00x) * (c10x - c00x) + (c10y - c00y) * (c10y - c00y))
+    let rgt = sqrt_f32((c11x - c01x) * (c11x - c01x) + (c11y - c01y) * (c11y - c01y))
+    let mn = top
+    if bot < mn { mn = bot }
+    if lft < mn { mn = lft }
+    if rgt < mn { mn = rgt }
+    let mx = top
+    if bot > mx { mx = bot }
+    if lft > mx { mx = lft }
+    if rgt > mx { mx = rgt }
+    if mx < 1.0 { return 0.0 }
+    let ex = (c01x - c00x + c11x - c10x) * 0.5
+    let ey = (c01y - c00y + c11y - c10y) * 0.5
+    let fx = (c10x - c00x + c11x - c01x) * 0.5
+    let fy = (c10y - c00y + c11y - c01y) * 0.5
+    let el = sqrt_f32(ex * ex + ey * ey)
+    let fl = sqrt_f32(fx * fx + fy * fy)
+    let ortho = if el > 1.0 && fl > 1.0 { abs_f32(ex * fy - ey * fx) / (el * fl) } else { 0.0 }
+    let ratio = (mn / mx) * ortho
+    if ratio > 1.0 { 1.0 } else if ratio < 0.0 { 0.0 } else { ratio }
+}
+
+/// Build smoothed `QuadGeometry` from canonicalized lattice + fitted 8-DOF homography.
+priv fn build_quad_geometry(
+    hm: Homography,
+    matched_blobs: u64,
+    prev: DetectedFace,
+) -> QuadGeometry {
+    let (c00x, c00y) = hm.project(0.0, 0.0)
+    let (c01x, c01y) = hm.project(1.0, 0.0)
+    let (c11x, c11y) = hm.project(1.0, 1.0)
+    let (c10x, c10y) = hm.project(0.0, 1.0)
+
+    let motion_px: f32 = 0.0
+    if prev.found {
+        let d00 = sqrt_f32((c00x - prev.c00x) * (c00x - prev.c00x) + (c00y - prev.c00y) * (c00y - prev.c00y))
+        let d01 = sqrt_f32((c01x - prev.c01x) * (c01x - prev.c01x) + (c01y - prev.c01y) * (c01y - prev.c01y))
+        let d11 = sqrt_f32((c11x - prev.c11x) * (c11x - prev.c11x) + (c11y - prev.c11y) * (c11y - prev.c11y))
+        let d10 = sqrt_f32((c10x - prev.c10x) * (c10x - prev.c10x) + (c10y - prev.c10y) * (c10y - prev.c10y))
+        motion_px = (d00 + d01 + d11 + d10) * 0.25
+
+        let cur_mx = (c00x + c01x + c11x + c10x) * 0.25
+        let cur_my = (c00y + c01y + c11y + c10y) * 0.25
+        let prv_mx = (prev.c00x + prev.c01x + prev.c11x + prev.c10x) * 0.25
+        let prv_my = (prev.c00y + prev.c01y + prev.c11y + prev.c10y) * 0.25
+        let d_pos = sqrt_f32((cur_mx - prv_mx) * (cur_mx - prv_mx) + (cur_my - prv_my) * (cur_my - prv_my))
+        let step_l = sqrt_f32((c01x - c00x) * (c01x - c00x) + (c01y - c00y) * (c01y - c00y)) / 3.0
+
+        if d_pos < step_l * 0.85 {
+            // Velocity-adaptive One-Euro deadband: pin-still when steady (<1.25px), snappy when moving!
+            let alpha: f32 = if motion_px < 1.25 {
+                0.14
+            } else if motion_px < 8.0 {
+                0.18 + ((motion_px - 1.25) / 6.75) * 0.54
+            } else {
+                0.86
+            }
+            let beta = 1.0 - alpha
+            c00x = c00x * alpha + prev.c00x * beta; c00y = c00y * alpha + prev.c00y * beta
+            c01x = c01x * alpha + prev.c01x * beta; c01y = c01y * alpha + prev.c01y * beta
+            c11x = c11x * alpha + prev.c11x * beta; c11y = c11y * alpha + prev.c11y * beta
+            c10x = c10x * alpha + prev.c10x * beta; c10y = c10y * alpha + prev.c10y * beta
+        }
+    }
+
+    let smooth_hm = Homography.from_quad(c00x, c00y, c01x, c01y, c11x, c11y, c10x, c10y)
+    let (p_tlx, p_tly) = smooth_hm.project(1.0 / 6.0, 1.0 / 6.0)
+    let (p_trx, p_try) = smooth_hm.project(5.0 / 6.0, 1.0 / 6.0)
+    let (p_blx, p_bly) = smooth_hm.project(1.0 / 6.0, 5.0 / 6.0)
+    let (p_cx, p_cy) = smooth_hm.project(0.5, 0.5)
+    let ux = (p_trx - p_tlx) * 0.5
+    let uy = (p_try - p_tly) * 0.5
+    let vx = (p_blx - p_tlx) * 0.5
+    let vy = (p_bly - p_tly) * 0.5
+
+    QuadGeometry {
+        ox: p_cx - ux - vx
+        oy: p_cy - uy - vy
+        ux, uy, vx, vy
+        c00x, c00y, c01x, c01y, c11x, c11y, c10x, c10y
+        hm: smooth_hm
+        matched_blobs
+        motion_px
+        tilt_ratio: compute_tilt_ratio(c00x, c00y, c01x, c01y, c11x, c11y, c10x, c10y)
+        is_coasted: false
+    }
+}
+
+/// Verify and sample a detected 3x3 cube quad directly on the full-res RGBA8 webcam frame.
+priv fn evaluate_quad_fullres(
     rgba: [u8],
     w: u64,
     h: u64,
-    ox: f32, oy: f32,
-    ux: f32, uy: f32,
-    vx: f32, vy: f32,
-    matched_blobs: u64,
+    geom: QuadGeometry,
     anchors: [Lab; 6],
     calibrated: [bool; 6],
-    prev: DetectedFace,
 ) -> DetectedFace {
     let out = DetectedFace {}
-    let (cox, coy, cux, cuy, cvx, cvy) = canonicalize_lattice_near(ox, oy, ux, uy, vx, vy, prev)
-
-    let c00x = cox - 0.5 * cux - 0.5 * cvx; let c00y = coy - 0.5 * cuy - 0.5 * cvy
-    let c01x = cox + 2.5 * cux - 0.5 * cvx; let c01y = coy + 2.5 * cuy - 0.5 * cvy
-    let c10x = cox - 0.5 * cux + 2.5 * cvx; let c10y = coy - 0.5 * cuy + 2.5 * cvy
-    let c11x = cox + 2.5 * cux + 2.5 * cvx; let c11y = coy + 2.5 * cuy + 2.5 * cvy
-
     let wf = w.to_f32(); let hf = h.to_f32(); let margin: f32 = 3.0
-    if c00x < margin || c00y < margin || c00x > wf - margin || c00y > hf - margin { return out }
-    if c01x < margin || c01y < margin || c01x > wf - margin || c01y > hf - margin { return out }
-    if c10x < margin || c10y < margin || c10x > wf - margin || c10y > hf - margin { return out }
-    if c11x < margin || c11y < margin || c11x > wf - margin || c11y > hf - margin { return out }
+    if geom.c00x < margin || geom.c00y < margin || geom.c00x > wf - margin || geom.c00y > hf - margin { return out }
+    if geom.c01x < margin || geom.c01y < margin || geom.c01x > wf - margin || geom.c01y > hf - margin { return out }
+    if geom.c10x < margin || geom.c10y < margin || geom.c10x > wf - margin || geom.c10y > hf - margin { return out }
+    if geom.c11x < margin || geom.c11y < margin || geom.c11x > wf - margin || geom.c11y > hf - margin { return out }
 
-    let q = sample_quad_reticle(rgba, w, h, c00x, c00y, c01x, c01y, c10x, c10y, anchors, calibrated)
+    let q = sample_homography_reticle(rgba, w, h, geom.hm, anchors, calibrated, WhiteBalance {})
     if !q.is_cube_face { return out }
 
     let valid_tiles: u64 = 0u64
@@ -329,17 +662,48 @@ priv fn evaluate_lattice_fullres(
     if valid_tiles < 7u64 { return out }
 
     out.found = true
-    out.ox = cox; out.oy = coy
-    out.ux = cux; out.uy = cuy
-    out.vx = cvx; out.vy = cvy
-    out.c00x = c00x; out.c00y = c00y
-    out.c01x = c01x; out.c01y = c01y
-    out.c11x = c11x; out.c11y = c11y
-    out.c10x = c10x; out.c10y = c10y
-    out.matched_blobs = matched_blobs
-    out.quality = q.quality * 0.65 + (matched_blobs.to_f32() / 9.0) * 0.35
+    out.ox = geom.ox; out.oy = geom.oy
+    out.ux = geom.ux; out.uy = geom.uy
+    out.vx = geom.vx; out.vy = geom.vy
+    out.c00x = geom.c00x; out.c00y = geom.c00y
+    out.c01x = geom.c01x; out.c01y = geom.c01y
+    out.c11x = geom.c11x; out.c11y = geom.c11y
+    out.c10x = geom.c10x; out.c10y = geom.c10y
+    out.matched_blobs = geom.matched_blobs
+    out.quality = q.quality * 0.65 + (geom.matched_blobs.to_f32() / 9.0) * 0.35
     out.reading = q.reading
+    out.homography = geom.hm
+    out.is_coasted = geom.is_coasted
+    out.motion_px = geom.motion_px
+    out.tilt_ratio = geom.tilt_ratio
+    out.glare_detected = out.reading.glare_mask != 0u16
     out
+}
+
+priv fn coast_from_prev(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    prev: DetectedFace,
+    anchors: [Lab; 6],
+    calibrated: [bool; 6],
+) -> DetectedFace {
+    let hm = Homography.from_quad(prev.c00x, prev.c00y, prev.c01x, prev.c01y, prev.c11x, prev.c11y, prev.c10x, prev.c10y)
+    let geom = QuadGeometry {
+        ox: prev.ox, oy: prev.oy
+        ux: prev.ux, uy: prev.uy
+        vx: prev.vx, vy: prev.vy
+        c00x: prev.c00x, c00y: prev.c00y
+        c01x: prev.c01x, c01y: prev.c01y
+        c11x: prev.c11x, c11y: prev.c11y
+        c10x: prev.c10x, c10y: prev.c10y
+        hm
+        matched_blobs: 4u64
+        motion_px: prev.motion_px
+        tilt_ratio: prev.tilt_ratio
+        is_coasted: true
+    }
+    evaluate_quad_fullres(rgba, w, h, geom, anchors, calibrated)
 }
 
 /// Fast sorted-Y lattice hit counter with early-abort pruning!
@@ -351,10 +715,10 @@ priv fn count_lattice_hits(
     step_len: f32,
     min_hits: u64,
 ) -> u64 {
-    let tol = step_len * 0.35
+    let tol = step_len * 0.38
     let tol2 = tol * tol
-    let lo_sz = step_len * 0.35
-    let hi_sz = step_len * 1.42
+    let lo_sz = step_len * 0.32
+    let hi_sz = step_len * 1.48
     let hits: u64 = 0u64
     let checked: u64 = 0u64
     let nb = blobs.len
@@ -389,7 +753,8 @@ priv fn count_lattice_hits(
 }
 
 /// Step 1: Mark plastic low-gradient pixels with `open_mark` inside unified `visited` buffer!
-/// Hot path uses `@overflow(wrap)` and writes ONLY matching pixels (zero writes on dark/edge background!).
+/// Uses intensity-relative gradient limits + zero-extra-load 1D dark-valley groove erosion
+/// so dim red/blue stickers stay solid while faint stickerless seams cleanly split adjacent tiles!
 @overflow(wrap)
 priv fn mark_plastic_interiors(
     mut visited: [u32],
@@ -403,7 +768,6 @@ priv fn mark_plastic_interiors(
     let row_bytes = w * 4u64
     let step_bytes = ds * 4u64
     let v_off = row_bytes * ds
-    let grad_lim: i32 = 50i32
     for gy in 1..(gh - 1u64) {
         let m_row = gy * gw
         let p = (gy * ds) * row_bytes + step_bytes
@@ -411,15 +775,31 @@ priv fn mark_plastic_interiors(
             let cr = rgba[p]; let cg = rgba[p + 1u64]; let cb = rgba[p + 2u64]
             if is_plastic_color(cr, cg, cb) {
                 let ci_r = cr.to_i32(); let ci_g = cg.to_i32(); let ci_b = cb.to_i32()
+                let lum_sum = ci_r + ci_g + ci_b
+                let raw_g = (lum_sum >> 3i32) + 22i32
+                let grad_lim = if raw_g < 34i32 { 34i32 } else if raw_g > 54i32 { 54i32 } else { raw_g }
                 let pl = p - step_bytes
-                if iabs(ci_r - rgba[pl].to_i32()) + iabs(ci_g - rgba[pl + 1u64].to_i32()) + iabs(ci_b - rgba[pl + 2u64].to_i32()) < grad_lim {
+                let lr = rgba[pl].to_i32(); let lg = rgba[pl + 1u64].to_i32(); let lb = rgba[pl + 2u64].to_i32()
+                if iabs(ci_r - lr) + iabs(ci_g - lg) + iabs(ci_b - lb) < grad_lim {
                     let pr = p + step_bytes
-                    if iabs(ci_r - rgba[pr].to_i32()) + iabs(ci_g - rgba[pr + 1u64].to_i32()) + iabs(ci_b - rgba[pr + 2u64].to_i32()) < grad_lim {
+                    let rr = rgba[pr].to_i32(); let rg = rgba[pr + 1u64].to_i32(); let rb = rgba[pr + 2u64].to_i32()
+                    if iabs(ci_r - rr) + iabs(ci_g - rg) + iabs(ci_b - rb) < grad_lim {
                         let pu = p - v_off
-                        if iabs(ci_r - rgba[pu].to_i32()) + iabs(ci_g - rgba[pu + 1u64].to_i32()) + iabs(ci_b - rgba[pu + 2u64].to_i32()) < grad_lim {
+                        let ur = rgba[pu].to_i32(); let ug = rgba[pu + 1u64].to_i32(); let ub = rgba[pu + 2u64].to_i32()
+                        if iabs(ci_r - ur) + iabs(ci_g - ug) + iabs(ci_b - ub) < grad_lim {
                             let pd = p + v_off
-                            if iabs(ci_r - rgba[pd].to_i32()) + iabs(ci_g - rgba[pd + 1u64].to_i32()) + iabs(ci_b - rgba[pd + 2u64].to_i32()) < grad_lim {
-                                visited[m_row + gx] = open_mark
+                            let dr = rgba[pd].to_i32(); let dg = rgba[pd + 1u64].to_i32(); let db = rgba[pd + 2u64].to_i32()
+                            if iabs(ci_r - dr) + iabs(ci_g - dg) + iabs(ci_b - db) < grad_lim {
+                                // 1D dark-valley groove filter: splits stickerless seams while immune to ISO grain!
+                                let sl = lr + lg + lb; let sr = rr + rg + rb
+                                let su = ur + ug + ub; let sd = dr + dg + db
+                                let v_lim = if (lum_sum >> 2i32) > 60i32 { lum_sum >> 2i32 } else { 60i32 }
+                                let two_l = lum_sum << 1i32
+                                let h_groove = sl > lum_sum + 24i32 && sr > lum_sum + 24i32 && (sl + sr) - two_l > v_lim
+                                let v_groove = su > lum_sum + 24i32 && sd > lum_sum + 24i32 && (su + sd) - two_l > v_lim
+                                if !h_groove && !v_groove {
+                                    visited[m_row + gx] = open_mark
+                                }
                             }
                         }
                     }
@@ -430,9 +810,8 @@ priv fn mark_plastic_interiors(
     }
 }
 
-/// Step 2: Zero-alloc, ZERO-DIVISION L1-cache-hot LIFO DFS component extractor!
-/// - When a component exceeds `max_area` (e.g. a bright white wall), switches immediately to
-///   a blazing-fast RGBA-free flood drain that marks the wall done in ONE pass with zero fake blobs!
+/// Step 2: Zero-alloc, ZERO-DIVISION L1-cache-hot LIFO DFS component extractor with
+/// intensity-relative color tolerance and rotation-invariant 2nd-moment PCA bar splitting!
 @overflow(wrap)
 priv fn extract_sticker_blobs(
     mut visited: [u32],
@@ -447,13 +826,12 @@ priv fn extract_sticker_blobs(
     done_mark: u32,
 ) {
     let n_pix = gw * gh
-    let min_area: u64 = if ds == 1u64 { 20u64 } else { 6u64 }
+    let min_area: u64 = if ds == 1u64 { 24u64 } else { 6u64 }
     let max_area: u64 = n_pix / 22u64
     let dsf = ds.to_f32()
     let erode_comp = dsf * 2.5
     let row_bytes = w * 4u64
     let step_bytes = ds * 4u64
-    let cd_lim: i32 = 72i32
     let unit_stride = (ds == 1u64 && gw == w)
 
     for sy0 in 1..(gh - 1u64) {
@@ -470,10 +848,13 @@ priv fn extract_sticker_blobs(
             let sr_seed = rgba[sp].to_i32()
             let sg_seed = rgba[sp + 1u64].to_i32()
             let sb_seed = rgba[sp + 2u64].to_i32()
+            let seed_sum = sr_seed + sg_seed + sb_seed
+            let raw_cd = (seed_sum >> 3i32) + 22i32
+            let cd_lim = if raw_cd < 40i32 { 40i32 } else if raw_cd > 72i32 { 72i32 } else { raw_cd }
 
-            let min_x = sx0; let max_x = sx0
-            let min_y = sy0; let max_y = sy0
-            let sum_x: u64 = 0u64; let sum_y: u64 = 0u64
+            let sx0_i = sx0.to_i64(); let sy0_i = sy0.to_i64()
+            let sum_dx: i64 = 0i64; let sum_dy: i64 = 0i64
+            let sum_xx: i64 = 0i64; let sum_yy: i64 = 0i64; let sum_xy: i64 = 0i64
             let area: u64 = 0u64
             let oversized = false
 
@@ -487,7 +868,6 @@ priv fn extract_sticker_blobs(
                 let cur = cy * gw + cx
 
                 if oversized {
-                    // Ultra-fast RGBA-free wall drain (stays 100% L1-hot in LIFO stack!)
                     let n0 = cur - 1u64
                     if visited[n0] == open_mark { visited[n0] = done_mark; stack.push(packed - 1u32) }
                     let n1 = cur + 1u64
@@ -500,11 +880,10 @@ priv fn extract_sticker_blobs(
                 }
 
                 area += 1u64
-                if cx < min_x { min_x = cx }
-                if cx > max_x { max_x = cx }
-                if cy < min_y { min_y = cy }
-                if cy > max_y { max_y = cy }
-                sum_x += cx; sum_y += cy
+                let rdx = cx.to_i64() - sx0_i
+                let rdy = cy.to_i64() - sy0_i
+                sum_dx += rdx; sum_dy += rdy
+                sum_xx += rdx * rdx; sum_yy += rdy * rdy; sum_xy += rdx * rdy
                 if area > max_area {
                     oversized = true
                     let n0 = cur - 1u64
@@ -554,43 +933,59 @@ priv fn extract_sticker_blobs(
 
             if oversized || area < min_area || area > max_area { continue }
 
-            let bw = (max_x - min_x + 1u64).to_f32()
-            let bh = (max_y - min_y + 1u64).to_f32()
-            let aspect = bw / bh
-            let fill = area.to_f32() / (bw * bh)
-            if fill < 0.42 { continue }
+            // Rotation-invariant 2x2 PCA moments: accurately splits stickerless bars at ANY 0..360 deg tilt!
+            let af = area.to_f64()
+            let mdx = sum_dx.to_f64() / af
+            let mdy = sum_dy.to_f64() / af
+            let cxx = sum_xx.to_f64() / af - mdx * mdx
+            let cyy = sum_yy.to_f64() / af - mdy * mdy
+            let cxy = sum_xy.to_f64() / af - mdx * mdy
 
-            if aspect >= 0.54 && aspect <= 1.85 {
+            let tr = cxx + cyy
+            let d_c = cxx - cyy
+            let disc = sqrt_f64_d(d_c * d_c + 4.0 * cxy * cxy)
+            let lam_max = 0.5 * (tr + disc)
+            let lam_min = 0.5 * (tr - disc)
+            if lam_max < 0.25 || lam_min < 0.25 { continue }
+
+            let olen = sqrt_f64_d(12.0 * lam_max)
+            let owid = sqrt_f64_d(12.0 * lam_min)
+            let o_aspect = olen / owid
+            let o_fill = af / (olen * owid)
+            if o_fill < 0.44 || o_fill > 1.45 { continue }
+
+            let mcx = (sx0_i.to_f64() + mdx).to_f32() * dsf
+            let mcy = (sy0_i.to_f64() + mdy).to_f32() * dsf
+
+            if o_aspect <= 1.75 {
                 let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
-                blobs.push(StickerBlob {
-                    cx: (sum_x.to_f32() / area.to_f32()) * dsf
-                    cy: (sum_y.to_f32() / area.to_f32()) * dsf
-                    sz
-                })
-            } else if aspect > 1.85 && aspect <= 2.55 && fill >= 0.56 {
-                let sz = bh * dsf + erode_comp
-                let cy = (min_y.to_f32() + bh * 0.5) * dsf
-                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.25) * dsf, cy, sz })
-                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.75) * dsf, cy, sz })
-            } else if aspect > 2.55 && aspect <= 3.65 && fill >= 0.54 {
-                let sz = bh * dsf + erode_comp
-                let cy = (min_y.to_f32() + bh * 0.5) * dsf
-                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.1667) * dsf, cy, sz })
-                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.5000) * dsf, cy, sz })
-                blobs.push(StickerBlob { cx: (min_x.to_f32() + bw * 0.8333) * dsf, cy, sz })
-            } else if aspect >= 0.39 && aspect < 0.54 && fill >= 0.56 {
-                let sz = bw * dsf + erode_comp
-                let cx = (min_x.to_f32() + bw * 0.5) * dsf
-                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.25) * dsf, sz })
-                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.75) * dsf, sz })
-            } else if aspect >= 0.27 && aspect < 0.39 && fill >= 0.54 {
-                let sz = bw * dsf + erode_comp
-                let cx = (min_x.to_f32() + bw * 0.5) * dsf
-                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.1667) * dsf, sz })
-                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.5000) * dsf, sz })
-                blobs.push(StickerBlob { cx, cy: (min_y.to_f32() + bh * 0.8333) * dsf, sz })
+                blobs.push(StickerBlob { cx: mcx, cy: mcy, sz })
+            } else {
+                // Principal unit axis (ex, ey) along major eigenvalue `lam_max`
+                let (ex, ey): (f32, f32) = if abs_f64_d(cxy) > 1e-5 {
+                    let vx = lam_max - cyy
+                    let vy = cxy
+                    let vl = sqrt_f64_d(vx * vx + vy * vy)
+                    if vl > 1e-6 { ((vx / vl).to_f32(), (vy / vl).to_f32()) } else { (1.0, 0.0) }
+                } else if cxx >= cyy {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                }
+
+                let sz = owid.to_f32() * dsf + erode_comp
+                if o_aspect <= 2.55 && o_fill >= 0.50 {
+                    let step = (olen * 0.25).to_f32() * dsf
+                    blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz })
+                    blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz })
+                } else if o_aspect <= 3.90 && o_fill >= 0.46 {
+                    let step = (olen * 0.333333).to_f32() * dsf
+                    blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz })
+                    blobs.push(StickerBlob { cx: mcx, cy: mcy, sz })
+                    blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz })
+                }
             }
-            if blobs.len() >= 224u64 { return }
+            if blobs.len() >= 384u64 { return }
         }
     }
 }
@@ -604,7 +999,7 @@ priv fn ensure_scratch(mut det: CubeDetector, gw: u64, gh: u64) -> (u32, u32) {
         det.visited = Vec.filled<u32>(n, 0u32)
         det.stamp = 1u32
         det.stack = Vec.with_capacity<u32>(16384u64)
-        det.blobs = Vec.with_capacity<StickerBlob>(224u64)
+        det.blobs = Vec.with_capacity<StickerBlob>(384u64)
     } else {
         if det.stamp >= 4294967290u32 {
             for i in 0..n { det.visited[i] = 0u32 }
@@ -618,8 +1013,7 @@ priv fn ensure_scratch(mut det: CubeDetector, gw: u64, gh: u64) -> (u32, u32) {
 }
 
 /// Detect and track a Rubik's cube face ANYWHERE in the RGBA8 frame at NATIVE resolution (<= 720px)!
-/// Zero per-frame heap allocations; handles arm's-length cubes, 3D angled two-face views,
-/// bright white walls, cluttered rooms, stickerless 3-in-a-row bars, optical blur, and ISO noise.
+/// Zero per-frame heap allocations; performs 8-DOF homography refinement after affine lattice search.
 pub fn CubeDetector.detect(
     mut d: CubeDetector,
     rgba: [u8],
@@ -674,34 +1068,33 @@ pub fn CubeDetector.detect(
                 let b = d.blobs[j]
                 let dy = b.cy - a.cy
                 if dy > max_step { break }
-                // Every rotated 3x3 square has an axis in the first quadrant (dx >= 0, dy >= 0) -> 2x fewer pairs!
                 let dx = b.cx - a.cx
                 if dx < -2.0 || dx > max_step { continue }
                 let sr = a.sz / b.sz
-                if sr < 0.65 || sr > 1.54 { continue }
+                if sr < 0.62 || sr > 1.62 { continue }
                 let dist = sqrt_f32(dx * dx + dy * dy)
                 if dist < min_step || dist > max_step { continue }
                 let avg_sz = (a.sz + b.sz) * 0.5
-                if dist < avg_sz * 0.80 || dist > avg_sz * 2.05 { continue }
+                if dist < avg_sz * 0.78 || dist > avg_sz * 2.10 { continue }
 
                 // Find real 3rd perpendicular blob C within sorted Y-window (handles 3D tilt/shear!)
                 let vx = -dy
                 let vy = dx
                 let best_c_err: f32 = 1e30
-                let c_y_hi = a.cy + dist * 1.58
-                let ci = lower_bound_y(d.blobs, a.cy - dist * 1.58)
+                let c_y_hi = a.cy + dist * 1.62
+                let ci = lower_bound_y(d.blobs, a.cy - dist * 1.62)
                 while ci < nb {
                     let bc = d.blobs[ci]
                     if bc.cy > c_y_hi { break }
                     if ci != i && ci != j {
                         let csr = a.sz / bc.sz
-                        if csr >= 0.62 && csr <= 1.62 {
+                        if csr >= 0.58 && csr <= 1.72 {
                             let cvx = bc.cx - a.cx
                             let cvy = bc.cy - a.cy
                             let vlen = sqrt_f32(cvx * cvx + cvy * cvy)
-                            if vlen >= dist * 0.58 && vlen <= dist * 1.55 {
+                            if vlen >= dist * 0.54 && vlen <= dist * 1.65 {
                                 let cos_t = abs_f32(dx * cvx + dy * cvy) / (dist * vlen)
-                                if cos_t < 0.46 {
+                                if cos_t < 0.48 {
                                     let err = cos_t + abs_f32(vlen / dist - 1.0) * 0.5
                                     if err < best_c_err {
                                         best_c_err = err
@@ -742,7 +1135,7 @@ pub fn CubeDetector.detect(
 
     if best_matched < 5u64 {
         if prev.found && d.miss_frames < 3u64 {
-            let p_eval = evaluate_lattice_fullres(rgba, w, h, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, 4u64, anchors, calibrated, prev)
+            let p_eval = coast_from_prev(rgba, w, h, prev, anchors, calibrated)
             if p_eval.found && p_eval.quality > 0.48 {
                 d.miss_frames += 1u64
                 return p_eval
@@ -753,39 +1146,16 @@ pub fn CubeDetector.detect(
         return empty
     }
 
-    // Align continuously to `prev` orientation (eliminates 45-deg flip-flop jank!), then apply
-    // velocity-adaptive deadband smoothing BEFORE sampling colors so AR quad & stickers stay 100% synced!
-    let (sox, soy, sux, suy, svx, svy) = canonicalize_lattice_near(best_ox, best_oy, best_ux, best_uy, best_vx, best_vy, prev)
-    if prev.found {
-        let cur_mx = sox + sux + svx; let cur_my = soy + suy + svy
-        let prv_mx = prev.ox + prev.ux + prev.vx; let prv_my = prev.oy + prev.uy + prev.vy
-        let step_l = sqrt_f32(sux * sux + suy * suy)
-        let d_pos = sqrt_f32((cur_mx - prv_mx) * (cur_mx - prv_mx) + (cur_my - prv_my) * (cur_my - prv_my))
-        let d_vec = abs_f32(sux - prev.ux) + abs_f32(suy - prev.uy) + abs_f32(svx - prev.vx) + abs_f32(svy - prev.vy)
-        let motion = if d_pos > d_vec * 0.5 { d_pos } else { d_vec * 0.5 }
-        if d_pos < step_l * 0.85 {
-            // Velocity-adaptive One-Euro deadband: pin-still when steady (<1.25px), snappy when hand moves!
-            let alpha: f32 = if motion < 1.25 {
-                0.14
-            } else if motion < 8.0 {
-                0.18 + ((motion - 1.25) / 6.75) * 0.54
-            } else {
-                0.86
-            }
-            let beta: f32 = 1.0 - alpha
-            sox = sox * alpha + prev.ox * beta
-            soy = soy * alpha + prev.oy * beta
-            sux = sux * alpha + prev.ux * beta
-            suy = suy * alpha + prev.uy * beta
-            svx = svx * alpha + prev.vx * beta
-            svy = svy * alpha + prev.vy * beta
-        }
-    }
+    // 4. Canonicalize orientation, fit exact 8-DOF planar homography, then smooth 4 corners!
+    let (cox, coy, cux, cuy, cvx, cvy) = canonicalize_lattice_near(best_ox, best_oy, best_ux, best_uy, best_vx, best_vy, prev)
+    let (hm, hm_matched) = fit_homography_from_blobs(d.blobs, cox, coy, cux, cuy, cvx, cvy, w, h)
+    let final_matched = if hm_matched > best_matched { hm_matched } else { best_matched }
+    let geom = build_quad_geometry(hm, final_matched, prev)
 
-    let det = evaluate_lattice_fullres(rgba, w, h, sox, soy, sux, suy, svx, svy, best_matched, anchors, calibrated, prev)
+    let det = evaluate_quad_fullres(rgba, w, h, geom, anchors, calibrated)
     if !det.found {
         if prev.found && d.miss_frames < 3u64 {
-            let p_eval = evaluate_lattice_fullres(rgba, w, h, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, 4u64, anchors, calibrated, prev)
+            let p_eval = coast_from_prev(rgba, w, h, prev, anchors, calibrated)
             if p_eval.found && p_eval.quality > 0.48 {
                 d.miss_frames += 1u64
                 return p_eval
@@ -798,7 +1168,7 @@ pub fn CubeDetector.detect(
 
     // Acquire hysteresis: lock instantly on high-confidence 6+ blob detections, require 2 consistent frames
     // for marginal 5-blob detections so random clutter never blinks an AR box for 1 frame!
-    if !prev.found && (best_matched < 6u64 || det.quality < 0.55) {
+    if !prev.found && (final_matched < 6u64 || det.quality < 0.55) {
         let mx = det.ox + det.ux + det.vx
         let my = det.oy + det.uy + det.vy
         let step_l = sqrt_f32(det.ux * det.ux + det.uy * det.uy)

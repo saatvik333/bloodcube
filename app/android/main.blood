@@ -1,40 +1,568 @@
 namespace bloodcube.android
 
-// Minimal Android BloodView cdylib entry stub (Wave 1 toolchain smoke test; Wave 2 expands full mobile shell).
+// Native Android Vulkan BloodView surface driver for BloodCube (`me.saatvik.bloodcube`).
+// Built against Blood 0.0.30 `ui.android` + Wave 2 frozen Shared Interface Contract (#10).
+//
+// Threading & lifecycle invariants:
+// - All `blood_android_*` callbacks are serialized on BloodView's dedicated render HandlerThread.
+// - Fonts (`ui.android.font`) are registered once on the first `blood_android_event` when `handle`
+//   is actively borrowed (never inside `blood_android_open`).
+// - Lucide icon atlas and camera RGBA frames upload via `ui.WindowHost.image(handle, ...)` directly
+//   because `Surface.inner.shell` is headless (`host_handle() == 0`).
+// - Camera2 stops and releases `cam_image` whenever leaving live Scan or backgrounding the app so
+//   Solve/Learn runs at 120 Hz with zero background camera upload or battery overhead.
+
+// `EV_EXTERNAL` (`kind = 265`) app codes sent from Java via `BloodView.postEvent(code, bytes)`.
+priv const EXT_SYSTEM_THEME: i32 = 1i32
+priv const EXT_CAM_PERMISSION: i32 = 2i32
+priv const EXT_CAM_STATE: i32 = 3i32
+priv const EXT_CAM_FRAME: i32 = 4i32
+priv const EXT_VOICE_DONE: i32 = 5i32
+priv const EXT_APP_LIFECYCLE: i32 = 6i32
+
+// Host command codes dispatched to C23 `bloodcube_host_cmd` -> Java `MainActivity.onHostCommand`.
+priv const CMD_CAM_START: u32 = 1u32
+priv const CMD_CAM_STOP: u32 = 2u32
+priv const CMD_CAM_SET_TORCH: u32 = 4u32
+priv const CMD_CAM_SET_MIRROR: u32 = 5u32
+priv const CMD_CAM_REQUEST_PERM: u32 = 6u32
+priv const CMD_VOICE_PLAY: u32 = 10u32
+priv const CMD_VOICE_STOP: u32 = 11u32
+priv const CMD_HAPTIC: u32 = 20u32
+priv const CMD_SYSTEM_BARS: u32 = 30u32
+priv const CMD_KEEP_SCREEN_ON: u32 = 31u32
+priv const CMD_EXIT_APP: u32 = 32u32
+
+// Predefined Android haptic presets (matching `camera_jni.h` and `MainActivity.performHaptic`).
+priv const HAPTIC_TICK: u32 = 1u32
+priv const HAPTIC_FACE_LOCK: u32 = 3u32
+priv const HAPTIC_CUBE_VERIFIED: u32 = 4u32
+priv const HAPTIC_SOLVE_DONE: u32 = 5u32
+priv const HAPTIC_WARNING: u32 = 6u32
+
+priv const CAM_BUF_BYTES: u64 = 640u64 * 480u64 * 4u64
+priv const SNAP_MAGIC_0: u8 = 66u8 // 'B'
+priv const SNAP_MAGIC_1: u8 = 67u8 // 'C'
+priv const SNAP_MAGIC_2: u8 = 48u8 // '0'
+priv const SNAP_MAGIC_3: u8 = 49u8 // '1'
+priv const SNAP_HEADER_BYTES: u64 = 16u64
+priv const SNAP_FULL_BYTES: u64 = 70u64
 
 extern service ViewBridge {
-    fn register(vm: u64) -> i32 = "blood_android_register_view"
+    fn register_view(vm: u64) -> i32 = "blood_android_register_view"
+    fn init_bridge(vm: u64) -> i32 = "bloodcube_android_init_bridge"
+    fn take_camera_frame(
+        mut dst: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_seq: u64,
+    ) -> bool = "bloodcube_camera_take_frame"
+    fn host_cmd(cmd: u32, arg0: u32, arg1: u32) = "bloodcube_host_cmd"
+    fn mono_ns() -> u64 = "bloodcube_mono_ns"
 }
 
 priv struct HostSession {
     priv surface: ui.android.Surface<bloodcube.app.Msg>
     priv state: bloodcube.app.AppState
+    priv detector: bloodcube.vision.CubeDetector = bloodcube.vision.CubeDetector {}
+    priv cam_rgba: Vec<u8>
+    priv fonts_registered: bool = false
+    priv last_tick_ns: u64 = 0u64
+    priv last_reduce_motion: bool = false
+    priv reduce_motion_synced: bool = false
+    priv app_resumed: bool = true
+    priv cam_perm_granted: bool = false
+    priv cam_running: bool = false
+    priv active_facing: u32 = 0u32
+    priv last_cam_seq: u64 = 0u64
+    priv last_bars_dark: bool = true
+    priv bars_synced: bool = false
+    priv last_keep_screen: bool = false
+    priv reader_on: bool = false
+    priv reader_deferred: bool = false
+    priv reader_bytes: Vec<u8> = []
+    priv snap_fingerprint: u64 = 0u64
 }
 
 priv fn draw_android(s: bloodcube.app.AppState, mut v: ui.View<bloodcube.app.Msg>) {
     bloodcube.app.draw_root(.Main, s, mut v)
 }
 
-priv fn on_android(mut s: bloodcube.app.AppState, move msg: bloodcube.app.Msg, move cmds: ui.Cmds<bloodcube.app.Msg>) -> ui.Cmds<bloodcube.app.Msg> {
+priv fn on_android(
+    mut s: bloodcube.app.AppState,
+    move msg: bloodcube.app.Msg,
+    move cmds: ui.Cmds<bloodcube.app.Msg>,
+) -> ui.Cmds<bloodcube.app.Msg> {
     bloodcube.app.update(mut s, move msg, mut cmds)
     move cmds
+}
+
+priv fn dispatch_app_msg(mut session: HostSession, move msg: bloodcube.app.Msg) {
+    let cmds = ui.Cmds.new<bloodcube.app.Msg>()
+    bloodcube.app.update(mut session.state, move msg, mut cmds)
+    let budget: u64 = 0u64
+    while budget < 16u64 {
+        let .Some(eff) = cmds.pop() else { break }
+        match move eff {
+            .Send { msg: next_msg } => {
+                bloodcube.app.update(mut session.state, move next_msg, mut cmds)
+            }
+            _ => {}
+        }
+        budget += 1u64
+    }
+}
+
+priv fn default_android_cameras(can_switch: bool) -> Vec<bloodcube.app.CameraInfo> {
+    let cams: Vec<bloodcube.app.CameraInfo> = [
+        bloodcube.app.CameraInfo {
+            id: "rear"
+            label: "Rear Camera"
+            facing: .Back
+        }
+    ]
+    if can_switch {
+        cams.push(bloodcube.app.CameraInfo {
+            id: "front"
+            label: "Front Camera"
+            facing: .Front
+        })
+    }
+    cams
+}
+
+priv fn register_bundled_fonts(handle: u64) needs { ui.WindowHost } {
+    // Uncompressed APK assets staged by scripts/build-android.sh (`aapt2 link -0 ttf`).
+    let _ = ui.android.font(handle, ui.FACE_REGULAR, "fonts/GoogleSans-Regular.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_MEDIUM, "fonts/GoogleSans-Medium.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_SEMIBOLD, "fonts/GoogleSans-Bold.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_BOLD, "fonts/GoogleSans-Bold.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_MONO, "fonts/JetBrainsMonoNerdFont-Regular.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_LIGHT, "fonts/GoogleSans-Regular.ttf", 0u16, false)
+    let _ = ui.android.font(handle, ui.FACE_TABULAR_MONO, "fonts/JetBrainsMonoNerdFont-Medium.ttf", 0u16, false)
+}
+
+priv fn clamp_dt_s(prev_ns: u64, now_ns: u64) -> f32 {
+    if prev_ns == 0u64 || now_ns <= prev_ns { return 0.0 }
+    let dt = ((now_ns - prev_ns).to_f64() / 1_000_000_000.0).to_f32()
+    if !std.f32.is_finite(dt) || dt < 0.0 {
+        0.0
+    } else if dt > 0.05 {
+        0.05
+    } else {
+        dt
+    }
+}
+
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    if data.len() == 0u64 { return "" }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+priv fn parse_ascii_f32(data: [u8]) -> Option<f32> {
+    if data.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if data[0u64] == 45u8 {
+        neg = true
+        i = 1u64
+    } else if data[0u64] == 43u8 {
+        i = 1u64
+    }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 0.1
+    let seen_dot = false
+    let seen_digit = false
+    while i < data.len() {
+        let ch = data[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            seen_digit = true
+            let d = (ch - 48u8).to_f64()
+            if !seen_dot {
+                int_part = int_part * 10.0 + d
+            } else {
+                frac_part += d * frac_scale
+                frac_scale *= 0.1
+            }
+        } else if ch == 46u8 && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !seen_digit { return .None }
+    let val = (int_part + frac_part).to_f32()
+    if !std.f32.is_finite(val) { return .None }
+    .Some(if neg { -val } else { val })
+}
+
+priv fn haptic_code(ev: bloodcube.app.HapticEvent) -> u32 {
+    match ev {
+        .Tick => HAPTIC_TICK
+        .FaceLocked => HAPTIC_FACE_LOCK
+        .CubeVerified => HAPTIC_CUBE_VERIFIED
+        .Solved => HAPTIC_SOLVE_DONE
+        .Warning => HAPTIC_WARNING
+    }
+}
+
+priv fn sync_system_bars(mut session: HostSession) needs { ViewBridge } {
+    let dark = session.state.is_dark()
+    if !session.bars_synced || session.last_bars_dark != dark {
+        session.bars_synced = true
+        session.last_bars_dark = dark
+        ViewBridge.host_cmd(CMD_SYSTEM_BARS, if dark { 1u32 } else { 0u32 }, 0u32)
+    }
+}
+
+priv fn sync_camera_power(mut session: HostSession, handle: u64) needs { ui.WindowHost, ViewBridge } {
+    let want_run = session.app_resumed
+        && session.cam_perm_granted
+        && session.state.tab == .Scan
+        && session.state.scan_phase == .Capturing
+    if want_run && !session.cam_running {
+        session.cam_running = true
+        ViewBridge.host_cmd(
+            CMD_CAM_START,
+            session.active_facing,
+            if session.state.mirror_cam { 1u32 } else { 0u32 },
+        )
+    } else if !want_run && session.cam_running {
+        session.cam_running = false
+        ViewBridge.host_cmd(CMD_CAM_STOP, 0u32, 0u32)
+        if !session.state.cam_image.is_none() {
+            let _ = ui.WindowHost.release_image(handle, session.state.cam_image.raw.to_u64())
+            session.state.cam_image = ui.ImageId.none()
+        }
+        session.state.cam_streaming = false
+    }
+}
+
+priv fn drain_host_commands(mut session: HostSession, handle: u64) needs { ui.WindowHost, ViewBridge } {
+    let cmds = session.state.drain_host_cmds()
+    for cmd in cmds {
+        match cmd {
+            .SelectCamera { index } => {
+                let next_facing: u32 = if index == 1u64 { 1u32 } else { 0u32 }
+                session.active_facing = next_facing
+                session.state.active_cam = index
+                session.state.mirror_cam = next_facing == 1u32
+                if session.cam_perm_granted && session.app_resumed
+                    && session.state.tab == .Scan && session.state.scan_phase == .Capturing
+                {
+                    session.cam_running = true
+                    ViewBridge.host_cmd(
+                        CMD_CAM_START,
+                        next_facing,
+                        if session.state.mirror_cam { 1u32 } else { 0u32 },
+                    )
+                }
+            }
+            .RetryCamera => {
+                if session.cam_perm_granted && session.app_resumed {
+                    session.cam_running = true
+                    ViewBridge.host_cmd(
+                        CMD_CAM_START,
+                        session.active_facing,
+                        if session.state.mirror_cam { 1u32 } else { 0u32 },
+                    )
+                } else {
+                    ViewBridge.host_cmd(CMD_CAM_REQUEST_PERM, 0u32, 0u32)
+                }
+            }
+            .RequestCameraPermission => {
+                ViewBridge.host_cmd(CMD_CAM_REQUEST_PERM, 0u32, 0u32)
+            }
+            .OpenAppSettings => {
+                ViewBridge.host_cmd(CMD_CAM_REQUEST_PERM, 1u32, 0u32)
+            }
+            .SetTorch { on } => {
+                ViewBridge.host_cmd(CMD_CAM_SET_TORCH, if on { 1u32 } else { 0u32 }, 0u32)
+            }
+            .SetMirror { on } => {
+                ViewBridge.host_cmd(CMD_CAM_SET_MIRROR, if on { 1u32 } else { 0u32 }, 0u32)
+            }
+            .KeepScreenOn { on } => {
+                if session.last_keep_screen != on {
+                    session.last_keep_screen = on
+                    ViewBridge.host_cmd(CMD_KEEP_SCREEN_ON, if on { 1u32 } else { 0u32 }, 0u32)
+                }
+            }
+            .Speak { code } => {
+                if code == bloodcube.app.VOICE_STOP {
+                    ViewBridge.host_cmd(CMD_VOICE_STOP, 0u32, 0u32)
+                    dispatch_app_msg(mut session, .SetVoiceBusy(false))
+                } else {
+                    dispatch_app_msg(mut session, .SetVoiceBusy(true))
+                    ViewBridge.host_cmd(CMD_VOICE_PLAY, code.to_u32(), 0u32)
+                }
+            }
+            .Haptic { event } => {
+                ViewBridge.host_cmd(CMD_HAPTIC, haptic_code(event), 0u32)
+            }
+            .SetTheme { dark } => {
+                session.bars_synced = true
+                session.last_bars_dark = dark
+                ViewBridge.host_cmd(CMD_SYSTEM_BARS, if dark { 1u32 } else { 0u32 }, 0u32)
+            }
+            .ExitApp => {
+                ViewBridge.host_cmd(CMD_EXIT_APP, 0u32, 0u32)
+            }
+        }
+    }
+    sync_system_bars(mut session)
+    sync_camera_power(mut session, handle)
+}
+
+priv fn consume_camera_frame(mut session: HostSession, handle: u64) needs { ui.WindowHost, ViewBridge } {
+    if session.state.tab != .Scan || session.state.scan_phase != .Capturing {
+        return
+    }
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let out_seq: u64 = 0u64
+    let got = ViewBridge.take_camera_frame(mut session.cam_rgba, mut out_w, mut out_h, mut out_seq)
+    if !got || out_w == 0u32 || out_h == 0u32 || out_seq == session.last_cam_seq {
+        return
+    }
+    let w = out_w.to_u64()
+    let h = out_h.to_u64()
+    let nbytes = w * h * 4u64
+    if nbytes > session.cam_rgba.len() { return }
+
+    session.last_cam_seq = out_seq
+    session.state.cam_w = w
+    session.state.cam_h = h
+    session.state.cam_streaming = true
+    session.state.cam_error = ""
+
+    let frame_slice = session.cam_rgba.view_range(0u64, nbytes)
+    let (refs, cal) = session.state.pool.live_anchors()
+    let prev = session.state.detected
+    session.state.detected = session.detector.detect(frame_slice, w, h, refs, cal, prev)
+    session.state.cam_frame_seq += 1u64
+
+    let cur_id = session.state.cam_image.raw.to_u64()
+    let next_raw = ui.WindowHost.image(handle, cur_id, frame_slice, w, h).to_u32()
+    if next_raw != 0u32 {
+        session.state.cam_image = ui.ImageId { raw: next_raw }
+    }
+    session.surface.inner.window.invalidate()
+}
+
+priv fn handle_external_event(
+    mut session: HostSession,
+    handle: u64,
+    code: i32,
+    text: [u8],
+) needs { ui.WindowHost, ViewBridge } {
+    if code == EXT_SYSTEM_THEME {
+        if text.len() >= 1u64 {
+            let dark = text[0u64] != 0u8
+            dispatch_app_msg(mut session, .SetSystemDark(dark))
+            session.surface.inner.window.invalidate()
+        }
+        return
+    }
+    if code == EXT_CAM_PERMISSION {
+        if text.len() >= 1u64 {
+            let perm: bloodcube.app.CamPermission = match text[0u64] {
+                1u8 => .Granted
+                2u8 => .PermanentlyDenied
+                3u8 => .Unavailable
+                _ => .Denied
+            }
+            session.cam_perm_granted = perm == .Granted
+            dispatch_app_msg(mut session, .SetCamPermission(perm))
+            session.surface.inner.window.invalidate()
+        }
+        return
+    }
+    if code == EXT_CAM_STATE {
+        if text.len() >= 8u64 {
+            let streaming = text[0u64] != 0u8
+            let facing = text[1u64].to_u32()
+            let can_switch = text[2u64] != 0u8
+            let can_torch = text[3u64] != 0u8
+            let torch_on = text[4u64] != 0u8
+            let mirror_active = text[5u64] != 0u8
+            let err_str = if text.len() > 8u64 { decode_utf8_lossy(text[8u64..text.len()]) } else { "" }
+
+            session.active_facing = facing
+            let want_cam_count: u64 = if can_switch { 2u64 } else { 1u64 }
+            if session.state.cameras.len() != want_cam_count {
+                session.state.cameras = default_android_cameras(can_switch)
+            }
+            session.state.active_cam = if can_switch && facing == 1u32 { 1u64 } else { 0u64 }
+            session.state.cam_streaming = streaming
+            session.state.mirror_cam = mirror_active
+            session.state.cam_error = err_str
+            dispatch_app_msg(mut session, .SetCanTorch(can_torch))
+            dispatch_app_msg(mut session, .SetTorchState(torch_on))
+            session.surface.inner.window.invalidate()
+        }
+        return
+    }
+    if code == EXT_CAM_FRAME {
+        consume_camera_frame(mut session, handle)
+        return
+    }
+    if code == EXT_VOICE_DONE {
+        dispatch_app_msg(mut session, .SetVoiceBusy(false))
+        session.surface.inner.window.invalidate()
+        return
+    }
+    if code == EXT_APP_LIFECYCLE {
+        if text.len() >= 1u64 {
+            let resumed = text[0u64] != 0u8
+            session.app_resumed = resumed
+            if resumed {
+                session.last_tick_ns = 0u64
+                session.surface.inner.window.invalidate()
+            } else {
+                if session.state.playing {
+                    dispatch_app_msg(mut session, .TogglePlay)
+                }
+                dispatch_app_msg(mut session, .SetVoiceBusy(false))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn state_fingerprint(s: bloodcube.app.AppState) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let tab_b: u64 = match s.tab { .Scan => 0u64, .Solve => 1u64, .Learn => 2u64 }
+    let tm_b: u64 = match s.theme_mode { .System => 0u64, .Dark => 1u64, .Light => 2u64 }
+    let m_b: u64 = match s.method { .Beginner => 0u64, .Cfop => 1u64, .Optimal => 2u64 }
+    h = (h ^ tab_b) * 1099511628211u64
+    h = (h ^ tm_b) * 1099511628211u64
+    h = (h ^ m_b) * 1099511628211u64
+    h = (h ^ s.speed_pct) * 1099511628211u64
+    h = (h ^ (if s.voice_enabled { 1u64 } else { 0u64 })) * 1099511628211u64
+    h = (h ^ (if s.show_hints { 1u64 } else { 0u64 })) * 1099511628211u64
+    h = (h ^ s.step_idx) * 1099511628211u64
+    h = (h ^ s.selected_lesson) * 1099511628211u64
+    for i in 0..54u64 {
+        h = (h ^ s.facelets.s[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn restore_snapshot(mut session: HostSession, snapshot: [u8]) {
+    if snapshot.len() < SNAP_HEADER_BYTES { return }
+    if snapshot[0u64] != SNAP_MAGIC_0
+        || snapshot[1u64] != SNAP_MAGIC_1
+        || snapshot[2u64] != SNAP_MAGIC_2
+        || snapshot[3u64] != SNAP_MAGIC_3
+    {
+        return
+    }
+    session.state.tab = match snapshot[4u64] {
+        1u8 => .Solve
+        2u8 => .Learn
+        _ => .Scan
+    }
+    session.state.theme_mode = match snapshot[5u64] {
+        1u8 => .Dark
+        2u8 => .Light
+        _ => .System
+    }
+    session.state.dark = session.state.is_dark()
+    session.state.method = match snapshot[6u64] {
+        1u8 => .Cfop
+        2u8 => .Optimal
+        _ => .Beginner
+    }
+    let sp = snapshot[7u64].to_u64()
+    if sp >= 15u64 && sp <= 200u64 {
+        session.state.speed_pct = sp
+    }
+    session.state.voice_enabled = snapshot[8u64] != 0u8
+    session.state.show_hints = snapshot[9u64] != 0u8
+    let has_cube = snapshot[10u64] != 0u8
+    session.active_facing = if snapshot[11u64] == 1u8 { 1u32 } else { 0u32 }
+    let step_lo = snapshot[12u64].to_u64()
+    let step_hi = snapshot[13u64].to_u64()
+    let restored_step = step_lo | (step_hi << 8u64)
+    let lesson_lo = snapshot[14u64].to_u64()
+    let lesson_hi = snapshot[15u64].to_u64()
+    let restored_lesson = lesson_lo | (lesson_hi << 8u64)
+    if restored_lesson < session.state.lessons.len() {
+        session.state.selected_lesson = restored_lesson
+    }
+    if has_cube && snapshot.len() >= SNAP_FULL_BYTES {
+        let fc = bloodcube.cube.FaceletCube.solved()
+        let ok_colors = true
+        for i in 0..54u64 {
+            let c = snapshot[SNAP_HEADER_BYTES + i]
+            if c > 5u8 { ok_colors = false }
+            fc.s[i] = c
+        }
+        if ok_colors && (bloodcube.cube.validate_facelets(fc) is .Valid { .. }) {
+            session.state.facelets = fc
+            bloodcube.app.recompute_solutions(mut session.state)
+            session.state.step_idx = restored_step
+        }
+    }
+}
+
+priv fn write_snapshot_bytes(session: HostSession, mut out: [u8]) -> u64 {
+    let has_cube = bloodcube.cube.validate_facelets(session.state.facelets) is .Valid { .. }
+    let need = if has_cube { SNAP_FULL_BYTES } else { SNAP_HEADER_BYTES }
+    if out.len() < need { return need }
+
+    out[0u64] = SNAP_MAGIC_0
+    out[1u64] = SNAP_MAGIC_1
+    out[2u64] = SNAP_MAGIC_2
+    out[3u64] = SNAP_MAGIC_3
+    out[4u64] = match session.state.tab { .Scan => 0u8, .Solve => 1u8, .Learn => 2u8 }
+    out[5u64] = match session.state.theme_mode { .System => 0u8, .Dark => 1u8, .Light => 2u8 }
+    out[6u64] = match session.state.method { .Beginner => 0u8, .Cfop => 1u8, .Optimal => 2u8 }
+    out[7u64] = session.state.speed_pct.to_u8()
+    out[8u64] = if session.state.voice_enabled { 1u8 } else { 0u8 }
+    out[9u64] = if session.state.show_hints { 1u8 } else { 0u8 }
+    out[10u64] = if has_cube { 1u8 } else { 0u8 }
+    out[11u64] = session.active_facing.to_u8()
+    let step = session.state.step_idx
+    out[12u64] = (step & 255u64).to_u8()
+    out[13u64] = ((step >> 8u64) & 255u64).to_u8()
+    let lesson = session.state.selected_lesson
+    out[14u64] = (lesson & 255u64).to_u8()
+    out[15u64] = ((lesson >> 8u64) & 255u64).to_u8()
+    if has_cube {
+        for i in 0..54u64 {
+            out[SNAP_HEADER_BYTES + i] = session.state.facelets.s[i]
+        }
+    }
+    need
 }
 
 @export("JNI_OnLoad")
 pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { ViewBridge } {
     let _ = reserved
-    ViewBridge.register(vm)
+    let v_rc = ViewBridge.register_view(vm)
+    if v_rc < 0i32 { return v_rc }
+    ViewBridge.init_bridge(vm)
 }
 
 @export("blood_android_open")
 pub fn android_open(snapshot: [u8]) -> u64 {
-    let _ = snapshot
-    let names: Vec<str> = []
-    let paths: Vec<str> = []
+    let cams = default_android_cameras(true)
+    let state = bloodcube.app.AppState.init(move cams, true)
+    state.voice_available = true
+    state.mirror_cam = false
     let session = HostSession {
         surface: ui.android.Surface.new<bloodcube.app.Msg>(2048u64, .Dark)
-        state: bloodcube.app.AppState.init(move names, move paths)
+        state: move state
+        cam_rgba: Vec.filled<u8>(CAM_BUF_BYTES, 255u8)
     }
+    restore_snapshot(mut session, snapshot)
+    session.snap_fingerprint = state_fingerprint(session.state)
     match std.hot.try_box_new(move session) {
         .Ok(handle) => handle
         .Err(_) => 0u64
@@ -43,6 +571,15 @@ pub fn android_open(snapshot: [u8]) -> u64 {
 
 @export("blood_android_close")
 pub fn android_close(handle: u64) -> bool {
+    if std.hot.try_box_take<HostSession>(handle) is .Some(session) {
+        provide { ViewBridge } {
+            if session.cam_running {
+                ViewBridge.host_cmd(CMD_CAM_STOP, 0u32, 0u32)
+            }
+            ViewBridge.host_cmd(CMD_VOICE_STOP, 0u32, 0u32)
+        }
+        let _ = std.hot.try_box_put(handle, move session)
+    }
     std.hot.try_box_drop<HostSession>(handle)
 }
 
@@ -57,26 +594,172 @@ pub fn android_event(
     reduce_motion: bool,
     text: [u8],
 ) -> u32 {
-    let _ = text
     let .Some(session) = std.hot.try_box_take<HostSession>(handle) else { return 0u32 }
-    let _ = reduce_motion
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
-    let flags = provide { ui.WindowHost, ui.AndroidViewHost } {
-        ui.android.route_with(mut session.surface.inner.window, mut session.state, ev, draw_android, on_android)
-        if kind == ui.engine.EV_TICK {
-            session.surface.frame_with(session.state, handle, draw_android)
+
+    let flags = provide { ui.WindowHost, ui.AndroidViewHost, ViewBridge } {
+        // 1. Register uncompressed bundled TTF fonts on the first active event.
+        if !session.fonts_registered {
+            register_bundled_fonts(handle)
+            session.fonts_registered = true
+            session.surface.inner.window.invalidate()
         }
-        session.surface.view_requests(handle, 0u32, false)
+
+        // 2. Keep reduce_motion synchronized with Android system setting.
+        if !session.reduce_motion_synced || session.last_reduce_motion != reduce_motion {
+            session.reduce_motion_synced = true
+            session.last_reduce_motion = reduce_motion
+            session.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+            dispatch_app_msg(mut session, .SetReduceMotion(reduce_motion))
+        }
+
+        // 3. Handle Android View side-channel events BEFORE ordinary UI routing.
+        if kind == ui.android.EV_EDGES {
+            if ui.android.Edges.decode(text) is .Some(edges) {
+                let comb = edges.combined()
+                let _ = session.surface.set_insets(comb)
+                dispatch_app_msg(
+                    mut session,
+                    .SetEdges(bloodcube.app.EdgeInsets {
+                        top: comb.top
+                        right: comb.right
+                        bottom: comb.bottom
+                        left: comb.left
+                    }),
+                )
+                session.surface.inner.window.invalidate()
+            }
+        } else if kind == ui.android.EV_EXTERNAL {
+            handle_external_event(mut session, handle, a, text)
+        } else if kind == ui.android.EV_ACCESS {
+            session.reader_on = session.surface.reader_enabled(ev)
+            session.reader_deferred = !session.reader_on || b != 0i32
+            if !session.reader_on {
+                session.reader_bytes.clear()
+            } else if !session.reader_deferred && mods != 0u32 {
+                let empty_actions: Vec<ui.android.ReaderAction> = []
+                session.reader_bytes = session.surface.project_reader(empty_actions.view_of())
+            }
+        } else if kind == ui.android.EV_ACCESS_ACTION {
+            if mods == ui.android.SCROLL_FORWARD || mods == ui.android.SCROLL_BACKWARD {
+                if !session.surface.scroll_page(ev) {
+                    let delta: i64 = if mods == ui.android.SCROLL_FORWARD { 10i64 } else { -10i64 }
+                    dispatch_app_msg(mut session, .NudgeSpeed(delta))
+                    session.surface.inner.window.invalidate()
+                }
+            } else if mods == ui.android.SET_PROGRESS {
+                if parse_ascii_f32(text) is .Some(raw_v) {
+                    let clamped = if raw_v < 15.0 { 15.0 } else if raw_v > 200.0 { 200.0 } else { raw_v }
+                    dispatch_app_msg(mut session, .SetSpeedPct(std.f32.round(clamped).to_u64()))
+                    session.surface.inner.window.invalidate()
+                }
+            }
+        } else if kind == ui.android.EV_BACK {
+            if mods == ui.android.BACK_COMMIT {
+                dispatch_app_msg(mut session, .BackPressed)
+                session.surface.inner.window.invalidate()
+            }
+        } else if kind == ui.engine.EV_KEY && a == 27i32 && session.state.can_handle_back() {
+            // Back key / predictive back commit delivered as Escape while a sheet/phase can close.
+            dispatch_app_msg(mut session, .BackPressed)
+            session.surface.inner.window.invalidate()
+        } else if kind == ui.android.EV_TEXT_SCALE || kind == ui.android.EV_IME || kind == ui.android.EV_PINCH {
+            // No text inputs or pinch-zoom surface; keep layout responsive if scale changed.
+            if kind == ui.android.EV_TEXT_SCALE {
+                session.surface.inner.window.invalidate()
+            }
+        } else {
+            ui.android.route_with(
+                mut session.surface.inner.window,
+                mut session.state,
+                ev,
+                draw_android,
+                on_android,
+            )
+        }
+
+        // 4. Advance real monotonic dt_s, sync GPU icon atlas, and render ONLY on EV_TICK.
+        if kind == ui.engine.EV_TICK {
+            let t_ns = if now_ns > 0u64 { now_ns } else { ViewBridge.mono_ns() }
+            let dt_s = clamp_dt_s(session.last_tick_ns, t_ns)
+            session.last_tick_ns = t_ns
+
+            // Pull any freshest camera frame if scanning.
+            if session.cam_running {
+                consume_camera_frame(mut session, handle)
+            }
+
+            // Advance physics / spring animations / auto-play with monotonic dt_s.
+            let was_active = session.state.wants_high_refresh()
+            dispatch_app_msg(mut session, .Tick(dt_s))
+            if was_active || session.state.wants_high_refresh() {
+                session.surface.inner.window.invalidate()
+            }
+
+            // Keep Lucide SVG icon atlas synchronized with effective dark/light theme.
+            let want_dark = session.state.is_dark()
+            if !session.state.icons.loaded || session.state.icons.dark != want_dark {
+                bloodcube.app.sync_icon_atlas_handle(mut session.state.icons, handle, want_dark)
+                session.surface.inner.window.invalidate()
+            }
+
+            // Adaptive 120 Hz ARR frame-rate vote: High during motion, Normal idle/scan.
+            let high_rate = session.state.wants_high_refresh()
+            session.surface.inner.window.set_frame_rate(if high_rate { .High } else { .Normal })
+
+            session.surface.frame_with(session.state, handle, draw_android)
+
+            if session.reader_on && !session.reader_deferred {
+                let empty_actions: Vec<ui.android.ReaderAction> = []
+                session.reader_bytes = session.surface.project_reader(empty_actions.view_of())
+            }
+        }
+
+        // 5. Execute all queued host commands (camera, torch, voice, haptics, system bars, screen wake).
+        drain_host_commands(mut session, handle)
+
+        // 6. Compute snapshot dirty flag & packed BloodView request bits.
+        let fp = state_fingerprint(session.state)
+        let dirty = fp != session.snap_fingerprint
+        if dirty { session.snap_fingerprint = fp }
+
+        let req = session.surface.view_requests(handle, 0u32, dirty)
+        if session.state.wants_high_refresh() {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
+        if session.state.can_handle_back() {
+            req = req | ui.android.REQ_BACK
+        }
+        req
     }
+
     let _ = std.hot.try_box_put(handle, move session)
     flags
 }
 
 @export("blood_android_snapshot")
 pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
-    let _ = handle
-    let _ = out
-    0u64
+    let .Some(session) = std.hot.try_box_take<HostSession>(handle) else { return 0u64 }
+    let written = write_snapshot_bytes(session, mut out)
+    let _ = std.hot.try_box_put(handle, move session)
+    written
+}
+
+@export("blood_android_reader")
+pub fn android_reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(session) = std.hot.try_box_take<HostSession>(handle) else { return 0u64 }
+    if session.reader_on && session.reader_bytes.len() == 0u64 {
+        let empty_actions: Vec<ui.android.ReaderAction> = []
+        session.reader_bytes = session.surface.project_reader(empty_actions.view_of())
+    }
+    let n = session.reader_bytes.len()
+    if out.len() >= n && n > 0u64 {
+        for i in 0..n {
+            out[i] = session.reader_bytes[i]
+        }
+    }
+    let _ = std.hot.try_box_put(handle, move session)
+    n
 }
 
 pub fn main() -> u8 { 0u8 }

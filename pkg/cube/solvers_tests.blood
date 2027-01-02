@@ -66,3 +66,108 @@ test "all 3 solvers handle already-solved cube and classic patterns" {
     assert opt_sf.verifies_solved()
     assert opt_sf.move_count() <= 24u64
 }
+
+priv fn check_solution_structure(sol: Solution, expected_stages: u64) -> bool {
+    if !sol.verifies_solved() { return false }
+    if sol.start_cube.is_solved() { return sol.move_count() == 0u64 }
+    if sol.stages.len() != expected_stages { return false }
+    let cursor: u64 = 0u64
+    for si in 0..sol.stages.len() {
+        let st = sol.stages[si]
+        if st.start_step != cursor { return false }
+        for k in 0..st.move_count {
+            let idx = cursor + k
+            if idx >= sol.steps.len() { return false }
+            if sol.steps[idx].stage_idx != si { return false }
+            if sol.steps[idx].mv >= 18u8 { return false }
+        }
+        cursor += st.move_count
+    }
+    cursor == sol.steps.len()
+}
+
+test "CFOP handles twisted-in-slot F2L corner + flipped-in-slot edge stress cases" {
+    // Construct cubes where White Cross is solved and one or more F2L corners are twisted IN-SLOT
+    // alongside flipped middle edges (directly exercising F2L separation + Step-4 fallback!)
+    let twist_cases: [str; 4] = [
+        "R U R' U' R U R' U' F' U F U' F' U F",
+        "R U' R' U R U2 R' U R U' R' F' U2 F",
+        "R U R' U' F' U' F L' U' L B U B'",
+        "R U2 R' U' R U R' U' L' U2 L U L' U' L",
+    ]
+    for alg in twist_cases {
+        let c = CubieCube.solved().apply_seq(parse_moves(alg))
+        let sol = solve_cfop(c)
+        assert check_solution_structure(sol, 4u64)
+        let lbl = solve_beginner(c)
+        assert check_solution_structure(lbl, 7u64)
+    }
+}
+
+test "property: Beginner LBL and CFOP solve arbitrary scrambles with valid stage partitions" {
+    verify.property(verify.TrialOptions {
+        name: "lbl_cfop_solver_totality",
+        seed: 0x534F_4C56_0001u64,
+        trials: 250u64,
+    }) { mut t =>
+        let len = t.uint_span(1u64, 28u64)
+        let seq: Vec<u8> = []
+        for _ in 0..len { seq.push(t.pick(18u64).to_u8()) }
+        let c = CubieCube.solved().apply_seq(seq)
+        let b_sol = solve_beginner(c)
+        if !check_solution_structure(b_sol, 7u64) {
+            t.show("lbl_moves", b_sol.move_count())
+            return false
+        }
+        let c_sol = solve_cfop(c)
+        if !check_solution_structure(c_sol, 4u64) {
+            t.show("cfop_moves", c_sol.move_count())
+            return false
+        }
+        true
+    }
+}
+
+test "property: Two-Phase Optimal solves arbitrary + pure-G1 scrambles cleanly in <= 25 moves" {
+    let tbl = OptimalTables.build()
+    let p2_only: [u8; 10] = [MV_U, MV_U2, MV_UP, MV_D, MV_D2, MV_DP, MV_R2, MV_L2, MV_F2, MV_B2]
+
+    verify.property(verify.TrialOptions {
+        name: "optimal_kociemba_totality_and_g1",
+        seed: 0x534F_4C56_0002u64,
+        trials: 80u64,
+    }) { mut t =>
+        let pure_g1 = t.pick(3u64) == 0u64
+        let len = t.uint_span(1u64, 30u64)
+        let seq: Vec<u8> = []
+        for _ in 0..len {
+            if pure_g1 {
+                seq.push(p2_only[t.pick(10u64)])
+            } else {
+                seq.push(t.pick(18u64).to_u8())
+            }
+        }
+        let c = CubieCube.solved().apply_seq(seq)
+        let sol = solve_optimal(c, tbl)
+        if !check_solution_structure(sol, 2u64) {
+            t.show("pure_g1", pure_g1)
+            t.show("moves", sol.move_count())
+            return false
+        }
+        if sol.move_count() > 25u64 {
+            t.show("pure_g1", pure_g1)
+            t.show("moves", sol.move_count())
+            return false
+        }
+        // Verify ZERO adjacent same-face moves even across the Phase 1 -> Phase 2 boundary!
+        for i in 1..sol.steps.len() {
+            let f_prev = sol.steps[i - 1u64].mv / 3u8
+            let f_cur = sol.steps[i].mv / 3u8
+            if f_prev == f_cur {
+                t.show("redundant_at", i)
+                return false
+            }
+        }
+        true
+    }
+}

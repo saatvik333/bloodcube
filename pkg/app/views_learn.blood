@@ -1,72 +1,221 @@
 namespace bloodcube.app
 
-// MINIMAL INTERACTIVE LEARN STUDIO (Unified 300pt Rail / 48pt / Hero / 52pt Grid)
+// INTERACTIVE LEARN ACADEMY & ANIMATED SANDBOX (Desktop, Compact, MobilePortrait, MobileLandscape)
+// - Desktop: 300pt left lesson rail + hero 3D demo + concentric formula/sandbox dock.
+// - Compact & Mobile: modal bottom-sheet / right-side overlay drawer for Tiers + Lessons (`IC_LIST`).
+// - Sandbox: crisp `dock_chip` (`p.raised`, radius 10pt) keys in a non-overflowing 2x6 keypad with
+//   FIFO animated turn queue!
 
-pub fn draw_learn_view(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
-    let wide = vp_w >= 860.0
-    let rail_w: f32 = if wide { 300.0 } else { vp_w - 48.0 }
-    let stage_w: f32 = if wide { vp_w - rail_w - 24.0 } else { vp_w }
-    let cube_sz = if wide {
-        let mh = body_h - 156.0
-        let mw = stage_w - 64.0
-        let c = if mh < mw { mh } else { mw }
-        if c > 640.0 { 640.0 } else if c < 240.0 { 240.0 } else { c }
-    } else {
-        280.0
-    }
-
-    if wide {
+pub fn draw_learn_view(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    lc: LayoutClass,
+    vp_w: f32,
+    body_h: f32,
+    p: Palette,
+) {
+    if lc is .Desktop {
+        let rail_w: f32 = 300.0
+        let stage_w: f32 = vp_w - rail_w - 24.0
         v.row("learn_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             v.col("l_wrap", ui.Box { w: .Fixed { pt: rail_w + 24.0 }, h: .Fill, pad: ui.Insets { top: 16.0, right: 0.0, bottom: 16.0, left: 24.0 } }) { mut v =>
                 draw_learn_rail(mut v, s, rail_w, p)
             }
-            draw_learn_canvas(mut v, s, stage_w, cube_sz, p)
+            draw_learn_canvas(mut v, s, lc, stage_w, body_h, p)
         }
+    } else if lc is .MobileLandscape {
+        draw_learn_landscape(mut v, s, vp_w, body_h, p)
     } else {
-        v.scroll("learn_scr", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.xy(24.0, 16.0) }) { mut v =>
-            draw_learn_canvas(mut v, s, stage_w, cube_sz, p)
-            draw_learn_rail(mut v, s, rail_w, p)
-        }
+        draw_learn_canvas(mut v, s, lc, vp_w, body_h, p)
     }
 }
 
 priv fn draw_learn_rail(mut v: ui.View<Msg>, s: AppState, rail_w: f32, p: Palette) {
     let rail_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, clip_children: true })
     v.col("l_rail", ui.Box { w: .Fixed { pt: rail_w }, h: .Fill, gap: 0.0, style: rail_st }) { mut v =>
-        let top_st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
-        v.row("tiers", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: top_st }) { mut v =>
-            seg_tab_btn(mut v, "t0", s.icons, .None, "Basics", s.learn_tier == .Beginner, -1.0, 10.0, p, .SelectTier(.Beginner))
-            seg_tab_btn(mut v, "t1", s.icons, .None, "CFOP", s.learn_tier == .Intermediate, -1.0, 10.0, p, .SelectTier(.Intermediate))
-            seg_tab_btn(mut v, "t2", s.icons, .None, "PLL", s.learn_tier == .Advanced, -1.0, 10.0, p, .SelectTier(.Advanced))
-            seg_tab_btn(mut v, "t3", s.icons, .None, "Pro", s.learn_tier == .Master, -1.0, 10.0, p, .SelectTier(.Master))
-        }
-        h_divider(mut v, "tr", p)
+        draw_learn_list_body(mut v, s, false, p)
+    }
+}
 
-        v.scroll("llist", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(6.0) }) { mut v =>
-            for i in 0..s.lessons.len() {
-                let l = s.lessons[i]
-                if l.tier != s.learn_tier { continue }
-                let sel = i == s.selected_lesson && !s.show_sandbox
-                let row_st = v.style(ui.Style {
-                    bg: if sel { .Some(p.raised) } else { .None }
-                    hover_bg: .Some(p.raised)
-                    radius: 10.0
-                    pad: ui.Insets.xy(12.0, 10.0)
-                })
-                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: row_st }) { mut v =>
-                    v.on_click(.SelectLesson(i))
-                    let ts = st_text(mut v, if sel { p.text } else { p.muted }, 13.0, ui.FACE_MEDIUM)
-                    let ns = st_mono(mut v, p.subtle, 11.0)
-                    v.text("t", l.title.clone(), ts)
-                    v.text("n", l.notation.clone(), ns)
-                }
+/// Shared Tiers + Lesson list used by Desktop rail AND Compact/Mobile modal sheet.
+pub fn draw_learn_list_body(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palette) {
+    let tab_h: f32 = if touch { 48.0 } else { 36.0 }
+    let top_st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    v.row("tiers", ui.Box { w: .Fill, h: .Fixed { pt: tab_h + 12.0 }, align: .Center, gap: 4.0, style: top_st }) { mut v =>
+        seg_tab_btn(mut v, "t0", s.icons, .None, "Basics", s.learn_tier == .Beginner, -1.0, tab_h, 10.0, p, .SelectTier(.Beginner))
+        seg_tab_btn(mut v, "t1", s.icons, .None, "CFOP", s.learn_tier == .Intermediate, -1.0, tab_h, 10.0, p, .SelectTier(.Intermediate))
+        seg_tab_btn(mut v, "t2", s.icons, .None, "PLL", s.learn_tier == .Advanced, -1.0, tab_h, 10.0, p, .SelectTier(.Advanced))
+        seg_tab_btn(mut v, "t3", s.icons, .None, "Pro", s.learn_tier == .Master, -1.0, tab_h, 10.0, p, .SelectTier(.Master))
+    }
+    h_divider(mut v, "tr", p)
+
+    let scr_st = v.style(ui.Style {
+        scroll_fade_top: 20u8
+        overscroll: .Stretch
+        pad: ui.Insets.all(6.0)
+    })
+    v.scroll("llist", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: scr_st }) { mut v =>
+        for i in 0..s.lessons.len() {
+            let l = s.lessons[i]
+            if l.tier != s.learn_tier { continue }
+            let sel = i == s.selected_lesson && !s.show_sandbox
+            let row_st = v.style(ui.Style {
+                bg: if sel { .Some(p.raised) } else { .None }
+                hover_bg: .Some(p.raised)
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, if touch { 12.0 } else { 10.0 })
+            })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, min_h: if touch { 48.0 } else { 40.0 }, gap: 3.0, style: row_st }) { mut v =>
+                v.on_click(.SelectLesson(i))
+                v.describe_label("Lesson ${l.title}")
+                let ts = st_text(mut v, if sel { p.text } else { p.muted }, 13.0, ui.FACE_MEDIUM)
+                let ns = st_mono(mut v, p.subtle, 11.0)
+                v.text("t", l.title.clone(), ts)
+                v.text("n", l.notation.clone(), ns)
             }
         }
     }
 }
 
-priv fn draw_learn_canvas(mut v: ui.View<Msg>, s: AppState, stage_w: f32, cube_sz: f32, p: Palette) {
-    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(24.0, 16.0) })
+priv fn draw_sandbox_keypad(mut v: ui.View<Msg>, dock_w: f32, touch: bool, p: Palette) {
+    let r1: [u8; 6] = [bloodcube.cube.MV_U, bloodcube.cube.MV_R, bloodcube.cube.MV_F, bloodcube.cube.MV_D, bloodcube.cube.MV_L, bloodcube.cube.MV_B]
+    let r2: [u8; 6] = [bloodcube.cube.MV_UP, bloodcube.cube.MV_RP, bloodcube.cube.MV_FP, bloodcube.cube.MV_DP, bloodcube.cube.MV_LP, bloodcube.cube.MV_BP]
+    let key_h = ctl_size(touch)
+    let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
+    v.col("sb_dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, gap: 4.0, style: dock_st }) { mut v =>
+        v.row("k1", ui.Box { w: .Fill, h: .Fixed { pt: key_h }, align: .Center, gap: 4.0 }) { mut v =>
+            for m in r1 { dock_chip(mut v, "k_${m}", bloodcube.cube.move_notation(m), false, .Fill, key_h, p, .SandboxMove(m)) }
+        }
+        v.row("k2", ui.Box { w: .Fill, h: .Fixed { pt: key_h }, align: .Center, gap: 4.0 }) { mut v =>
+            for m in r2 { dock_chip(mut v, "k_${m}", bloodcube.cube.move_notation(m), false, .Fill, key_h, p, .SandboxMove(m)) }
+        }
+    }
+}
+
+priv fn learn_alg_needs_two_rows(l: bloodcube.learn.Lesson, dock_w: f32, touch: bool) -> bool {
+    touch || dock_w < 580.0 || (l.notation.len() > 22u64 && dock_w < 680.0)
+}
+
+priv fn draw_learn_alg_dock(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    l: bloodcube.learn.Lesson,
+    next_mv: u8,
+    demo_total: u64,
+    dock_w: f32,
+    touch: bool,
+    p: Palette,
+) {
+    let btn_sz = ctl_size(touch)
+    let cur_num = if demo_total == 0u64 { 0u64 } else if s.demo_step >= demo_total { demo_total } else { s.demo_step + 1u64 }
+    let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
+    let use_two_row = learn_alg_needs_two_rows(l, dock_w, touch)
+
+    if use_two_row {
+        v.col("alg_dock_2", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, gap: 6.0, style: dock_st }) { mut v =>
+            v.row("ad_top", ui.Box { w: .Fill, h: .Hug, min_h: btn_sz, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                if s.demo_sol is .Some(sol) && sol.steps.len() <= 6u64 && !touch {
+                    for k in 0..sol.steps.len() {
+                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == s.demo_step, .Hug, btn_sz, p, .JumpLessonStep(k))
+                    }
+                } else {
+                    if next_mv < 18u8 {
+                        let mb_st = v.style(ui.Style { bg: .Some(p.accent), radius: 10.0 })
+                        v.row("lmb", ui.Box { w: .Fixed { pt: btn_sz }, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Center, style: mb_st }) { mut v =>
+                            let ms = st_mono(mut v, p.accent_ink, 16.0)
+                            v.text("m", bloodcube.cube.move_notation(next_mv), ms)
+                        }
+                    }
+                    let ms = st_mono(mut v, p.muted, 12.5)
+                    v.text_box("alg", l.notation.clone(), .Fill, .Hug, ms)
+                }
+            }
+            v.row("ad_bot", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                let cs = st_mono(mut v, p.subtle, 13.0)
+                v.text("cnt", "${cur_num}/${demo_total}", cs)
+                v.row("ctrl", ui.Box { w: .Hug, h: .Fixed { pt: btn_sz }, align: .Center, gap: if touch { 8.0 } else { 4.0 } }) { mut v =>
+                    icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, btn_sz, "Restart demo", p, .ResetLessonDemo)
+                    icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, btn_sz, "Previous demo step", p, .StepLessonDemoBack)
+                    icon_circle_accent(mut v, "ply", s.icons, if s.demo_playing { IC_PAUSE } else { IC_PLAY }, btn_sz, if s.demo_playing { "Pause demo" } else { "Play demo" }, p, .WatchLessonDemo)
+                    icon_btn(mut v, "stp", s.icons, IC_SKIP_FWD, false, btn_sz, "Next demo step", p, .StepLessonDemo)
+                }
+            }
+        }
+    } else {
+        v.row("alg_dock", ui.Box { w: .Fixed { pt: dock_w }, h: .Fixed { pt: 52.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: dock_st }) { mut v =>
+            if s.demo_sol is .Some(sol) && sol.steps.len() <= 7u64 {
+                v.row("alg_toks", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                    for k in 0..sol.steps.len() {
+                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == s.demo_step, .Hug, 40.0, p, .JumpLessonStep(k))
+                    }
+                }
+            } else {
+                v.row("alg_txt_w", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    if next_mv < 18u8 {
+                        let mb_st = v.style(ui.Style { bg: .Some(p.accent), radius: 10.0 })
+                        v.row("lmb", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: mb_st }) { mut v =>
+                            let ms = st_mono(mut v, p.accent_ink, 16.0)
+                            v.text("m", bloodcube.cube.move_notation(next_mv), ms)
+                        }
+                    }
+                    let ms = st_mono(mut v, p.muted, 13.0)
+                    v.text_box("alg", l.notation.clone(), .Fill, .Hug, ms)
+                }
+            }
+            v.row("ctrl", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                let cs = st_mono(mut v, p.subtle, 13.0)
+                v.text("cnt", "${cur_num}/${demo_total}", cs)
+                v.spacer("csp", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, 40.0, "Restart demo", p, .ResetLessonDemo)
+                icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, 40.0, "Previous demo step", p, .StepLessonDemoBack)
+                icon_circle_accent(mut v, "ply", s.icons, if s.demo_playing { IC_PAUSE } else { IC_PLAY }, 40.0, if s.demo_playing { "Pause demo" } else { "Play demo" }, p, .WatchLessonDemo)
+                icon_btn(mut v, "stp", s.icons, IC_SKIP_FWD, false, 40.0, "Next demo step", p, .StepLessonDemo)
+            }
+        }
+    }
+}
+
+priv fn draw_learn_canvas(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    lc: LayoutClass,
+    stage_w: f32,
+    body_h: f32,
+    p: Palette,
+) {
+    let touch = s.is_touch_layout(lc)
+    let btn_sz = ctl_size(touch)
+    let eff_dark = s.is_dark()
+    let is_port = lc is .MobilePortrait
+    let pad_x: f32 = if is_port { 12.0 } else { 24.0 }
+    let pad_y: f32 = if is_port { 8.0 } else { 16.0 }
+    let usable_w = if stage_w > pad_x * 2.0 + 180.0 { stage_w - pad_x * 2.0 } else { 320.0 }
+    let dock_w = {
+        if is_port { usable_w }
+        else if usable_w > 700.0 { 700.0 }
+        else if usable_w < 320.0 { 320.0 }
+        else { usable_w }
+    }
+    let two_row_alg = if s.selected_lesson < s.lessons.len() {
+        learn_alg_needs_two_rows(s.lessons[s.selected_lesson], dock_w, touch)
+    } else {
+        touch || dock_w < 580.0
+    }
+    let dock_est_h: f32 = if s.show_sandbox {
+        btn_sz * 2.0 + 20.0
+    } else if two_row_alg {
+        btn_sz * 2.0 + 28.0
+    } else {
+        52.0
+    }
+    let cube_sz = {
+        let mh = body_h - (btn_sz + dock_est_h + pad_y * 2.0 + 28.0)
+        let mw = usable_w - 16.0
+        let c = if mh < mw { mh } else { mw }
+        if c > 640.0 { 640.0 } else if c < 180.0 { 180.0 } else { c }
+    }
+
+    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(pad_x, pad_y) })
     v.col("l_main", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill, align: .Center, justify: .SpaceBetween, style: pad_st }) { mut v =>
         if s.selected_lesson < s.lessons.len() {
             let l = s.lessons[s.selected_lesson]
@@ -78,96 +227,142 @@ priv fn draw_learn_canvas(mut v: ui.View<Msg>, s: AppState, stage_w: f32, cube_s
                 bloodcube.cube.FaceletCube.solved()
             }
             let demo_total = if s.demo_sol is .Some(sol) { sol.move_count() } else { 0u64 }
-            let next_mv: u8 = if s.show_sandbox {
-                255u8
+            let (next_mv, active_anim, angle_rad): (u8, bool, f32) = if s.show_sandbox {
+                (s.sandbox_anim_move, s.sandbox_anim_active, s.sandbox_angle_rad)
             } else if s.demo_anim_active {
-                s.demo_anim_move
+                (s.demo_anim_move, true, s.demo_angle_rad)
             } else if s.demo_sol is .Some(sol) {
-                if s.demo_step < sol.steps.len() { sol.steps[s.demo_step].mv } else { 255u8 }
+                if s.demo_step < sol.steps.len() { (sol.steps[s.demo_step].mv, false, 0.0) } else { (255u8, false, 0.0) }
             } else {
-                255u8
+                (255u8, false, 0.0)
             }
+            let arrow_op: f32 = if s.show_sandbox { 0.0 } else { s.arrow_opacity }
+            let arrow_pl: f32 = if s.show_sandbox { 0.0 } else { s.arrow_pulse }
 
-            // 1. Symmetric Zero-Shift 48pt Sub-Header (Equal .Fill Left | Centered Lesson Title | Equal .Fill Right!)
-            v.row("lh", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 12.0 }) { mut v =>
-                v.row("lh_l", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start }) { mut _v => }
+            // 1. Symmetric 48pt Sub-Header (Lessons sheet button on non-Desktop + centered heading + action icons)
+            v.row("lh", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, gap: 8.0 }) { mut v =>
+                v.row("lh_l", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Start, gap: 4.0 }) { mut v =>
+                    if !(lc is .Desktop) {
+                        icon_toggle_btn(mut v, "l_sh", s.icons, IC_LIST, s.lesson_sheet_open, btn_sz, "Browse lessons", p, .ToggleLessonSheet)
+                    }
+                    if s.show_sandbox {
+                        icon_btn(mut v, "sbr_hdr", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset sandbox cube", p, .ResetSolved)
+                    }
+                }
                 let ts = st_text(mut v, p.text, 15.0, ui.FACE_SEMIBOLD)
                 v.text("h", if s.show_sandbox { "Sandbox" } else { l.title.clone() }, ts)
-                v.row("li", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
-                    icon_btn(mut v, "lvox", s.icons, if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X }, false, p, .ToggleVoice)
-                    icon_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, p, .ToggleSandboxPad)
-                    icon_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, p, .ToggleHints)
+                v.describe_heading()
+                v.row("li", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                    if s.voice_available {
+                        icon_toggle_btn(
+                            mut v, "lvox", s.icons,
+                            if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
+                            s.voice_enabled, btn_sz,
+                            if s.voice_enabled { "Mute voice coach" } else { "Enable voice coach" },
+                            p, .ToggleVoice,
+                        )
+                    } else {
+                        icon_btn_disabled(mut v, "lvox_off", s.icons, IC_VOLUME_X, btn_sz, "Voice coach unavailable")
+                    }
+                    icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, btn_sz, "Toggle sandbox keypad", p, .ToggleSandboxPad)
+                    icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle recognition hint", p, .ToggleHints)
                 }
             }
 
-            // 2. Monumental Hero Floating 3D Demo Cube
-            draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, bloodcube.render.Cube3dParams {
-                yaw: s.yaw
-                pitch: s.pitch
-                active_move: next_mv
-                anim_t: if s.demo_anim_active { s.demo_anim_t } else { 0.0 }
-                show_arrow: next_mv < 18u8 && !s.demo_anim_active
-                dark_theme: s.dark
-            })
-
-            // 3. Unified 52pt Floating Formula Dock
-            let dock_w = {
-                let max_d = stage_w - 48.0
-                if max_d > 700.0 { 700.0 } else if max_d < 320.0 { 320.0 } else { max_d }
-            }
-            v.col("l_dock_wrap", ui.Box { w: .Fixed { pt: dock_w }, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            // 2. Hero 3D Cube + Non-Shifting Floating Hint Pill Overlay
+            v.stack("learn_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz }, align: .Center, justify: .Center }) { mut v =>
+                draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                    yaw: s.yaw
+                    pitch: s.pitch
+                    active_move: next_mv
+                    anim_angle_rad: angle_rad
+                    anim_active: active_anim
+                    arrow_opacity: arrow_op
+                    arrow_pulse: arrow_pl
+                    dark_theme: eff_dark
+                }))
                 if s.show_hints && !s.show_sandbox {
-                    let hs = st_text(mut v, p.subtle, 12.0, ui.FACE_REGULAR)
-                    v.text_box("tip", "${l.recognition}  ·  ${l.fingertrick}", .Fill, .Hug, hs)
+                    v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                        let h_max = if usable_w > 560.0 { 560.0 } else { usable_w }
+                        draw_hint_pill(mut v, "tip", "${l.recognition}  ·  ${l.fingertrick}", h_max, p)
+                    }
                 }
+            }
 
-                let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
-                if s.show_sandbox {
-                    let r1: [u8; 6] = [bloodcube.cube.MV_U, bloodcube.cube.MV_R, bloodcube.cube.MV_F, bloodcube.cube.MV_D, bloodcube.cube.MV_L, bloodcube.cube.MV_B]
-                    let r2: [u8; 6] = [bloodcube.cube.MV_UP, bloodcube.cube.MV_RP, bloodcube.cube.MV_FP, bloodcube.cube.MV_DP, bloodcube.cube.MV_LP, bloodcube.cube.MV_BP]
-                    v.row("sb_dock", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, justify: .SpaceBetween, style: dock_st }) { mut v =>
-                        v.row("k1", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                            for m in r1 { mono_chip(mut v, "k_${m}", bloodcube.cube.move_notation(m), false, p, .SandboxMove(m)) }
-                        }
-                        v.row("k2", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                            for m in r2 { mono_chip(mut v, "k_${m}", bloodcube.cube.move_notation(m), false, p, .SandboxMove(m)) }
-                        }
-                        icon_btn(mut v, "sbr", s.icons, IC_ROTATE_CCW, false, p, .ResetSolved)
-                    }
-                } else {
-                    let cur_num = if demo_total == 0u64 { 0u64 } else if s.demo_step >= demo_total { demo_total } else { s.demo_step + 1u64 }
-                    v.row("alg_dock", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: dock_st }) { mut v =>
-                        if s.demo_sol is .Some(sol) && sol.steps.len() <= 7u64 {
-                            v.row("alg_toks", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                                for k in 0..sol.steps.len() {
-                                    let is_cur = k == s.demo_step
-                                    dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), is_cur, p, .JumpLessonStep(k))
-                                }
-                            }
-                        } else {
-                            v.row("alg_txt_w", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0 }) { mut v =>
-                                if next_mv < 18u8 {
-                                    let mb_st = v.style(ui.Style { bg: .Some(p.accent), radius: 10.0 })
-                                    v.row("lmb", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: mb_st }) { mut v =>
-                                        let ms = st_mono(mut v, p.accent_ink, 16.0)
-                                        v.text("m", bloodcube.cube.move_notation(next_mv), ms)
-                                    }
-                                }
-                                let ms = st_mono(mut v, p.muted, 13.0)
-                                v.text("alg", l.notation.clone(), ms)
-                            }
-                        }
-                        v.row("ctrl", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
-                            let cs = st_mono(mut v, p.subtle, 13.0)
-                            v.text("cnt", "${cur_num}/${demo_total}", cs)
-                            v.spacer("csp", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-                            icon_btn(mut v, "rst", s.icons, IC_ROTATE_CCW, false, p, .ResetLessonDemo)
-                            icon_btn(mut v, "prv", s.icons, IC_SKIP_BACK, false, p, .StepLessonDemoBack)
-                            icon_circle_accent(mut v, "ply", s.icons, if s.demo_playing { IC_PAUSE } else { IC_PLAY }, p, .WatchLessonDemo)
-                            icon_btn(mut v, "stp", s.icons, IC_SKIP_FWD, false, p, .StepLessonDemo)
-                        }
-                    }
+            // 3. Concentric Formula or 2x6 Sandbox Dock
+            if s.show_sandbox {
+                draw_sandbox_keypad(mut v, dock_w, touch, p)
+            } else {
+                draw_learn_alg_dock(mut v, s, l, next_mv, demo_total, dock_w, touch, p)
+            }
+        }
+    }
+}
+
+/// Side-by-side MobileLandscape (`915x412`) Learn studio.
+priv fn draw_learn_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
+    if s.selected_lesson >= s.lessons.len() { return }
+    let eff_dark = s.is_dark()
+    let l = s.lessons[s.selected_lesson]
+    let show_fc = if s.show_sandbox {
+        s.sandbox_cube
+    } else if s.demo_sol is .Some(sol) {
+        sol.state_at(s.demo_step).to_facelets()
+    } else {
+        bloodcube.cube.FaceletCube.solved()
+    }
+    let demo_total = if s.demo_sol is .Some(sol) { sol.move_count() } else { 0u64 }
+    let (next_mv, active_anim, angle_rad): (u8, bool, f32) = if s.show_sandbox {
+        (s.sandbox_anim_move, s.sandbox_anim_active, s.sandbox_angle_rad)
+    } else if s.demo_anim_active {
+        (s.demo_anim_move, true, s.demo_angle_rad)
+    } else if s.demo_sol is .Some(sol) {
+        if s.demo_step < sol.steps.len() { (sol.steps[s.demo_step].mv, false, 0.0) } else { (255u8, false, 0.0) }
+    } else {
+        (255u8, false, 0.0)
+    }
+    let arrow_op: f32 = if s.show_sandbox { 0.0 } else { s.arrow_opacity }
+    let arrow_pl: f32 = if s.show_sandbox { 0.0 } else { s.arrow_pulse }
+
+    let panel_w: f32 = 344.0
+    let left_w = if vp_w > panel_w + 180.0 { vp_w - panel_w - 24.0 } else { 240.0 }
+    let cube_sz = {
+        let m = if left_w < body_h - 16.0 { left_w } else { body_h - 16.0 }
+        if m > 360.0 { 360.0 } else if m < 180.0 { 180.0 } else { m }
+    }
+    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
+    v.row("l_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
+        v.stack("ll_cube", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                yaw: s.yaw, pitch: s.pitch, active_move: next_mv, anim_angle_rad: angle_rad,
+                anim_active: active_anim, arrow_opacity: arrow_op, arrow_pulse: arrow_pl, dark_theme: eff_dark,
+            }))
+            if s.show_hints && !s.show_sandbox {
+                v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+                    draw_hint_pill(mut v, "tip", "${l.recognition}  ·  ${l.fingertrick}", left_w, p)
                 }
+            }
+        }
+        v.col("ll_ctrl", ui.Box { w: .Fixed { pt: panel_w }, h: .Fill, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("ll_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("ll_hl", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    icon_toggle_btn(mut v, "l_sh", s.icons, IC_LIST, s.lesson_sheet_open, 48.0, "Browse lessons", p, .ToggleLessonSheet)
+                    let ts = st_text(mut v, p.text, 15.0, ui.FACE_SEMIBOLD)
+                    v.text("h", if s.show_sandbox { "Sandbox" } else { l.title.clone() }, ts)
+                    v.describe_heading()
+                }
+                v.row("ll_hr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                    if s.show_sandbox {
+                        icon_btn(mut v, "sbr_l", s.icons, IC_ROTATE_CCW, false, 48.0, "Reset sandbox cube", p, .ResetSolved)
+                    }
+                    icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, 48.0, "Toggle sandbox keypad", p, .ToggleSandboxPad)
+                    icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, 48.0, "Toggle recognition hint", p, .ToggleHints)
+                }
+            }
+            if s.show_sandbox {
+                draw_sandbox_keypad(mut v, panel_w, true, p)
+            } else {
+                draw_learn_alg_dock(mut v, s, l, next_mv, demo_total, panel_w, true, p)
             }
         }
     }

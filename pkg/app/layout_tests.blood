@@ -1,0 +1,384 @@
+namespace bloodcube.app
+
+// AUTOMATED `ui.inspect` LAYOUT, WCAG CONTRAST, ZERO-SHIFT, A11Y & MOTION TESTS (Pure `caps: []`)
+
+priv fn make_test_state(dark: bool, touch: bool, edges: EdgeInsets) -> AppState {
+    let cams: Vec<CameraInfo> = if touch {
+        [
+            CameraInfo { id: "0", label: "Rear Camera", facing: .Back }
+            CameraInfo { id: "1", label: "Front Camera", facing: .Front }
+        ]
+    } else {
+        [
+            CameraInfo { id: "/dev/video0", label: "USB HD Webcam: Video (046d)", facing: .External }
+            CameraInfo { id: "/dev/video2", label: "Integrated Camera", facing: .External }
+        ]
+    }
+    let st = AppState.init(move cams, touch)
+    st.theme_mode = if dark { .Dark } else { .Light }
+    st.dark = dark
+    st.edges = edges
+    st.can_torch = touch
+    st.icons.loaded = true
+    st.icons.dark = dark
+    st.icons.ids = [ui.ImageId { raw: 1u32 }; 145]
+    let scr = bloodcube.cube.generate_scramble(2026u64, 18u64)
+    st.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
+    recompute_solutions(mut st)
+    st.step_idx = 3u64
+    let _ = st.drain_host_cmds()
+    st
+}
+
+priv fn step_scene(s: AppState, vw: f32, vh: f32) -> ui.Scene<Msg> {
+    let sc = ui.Scene.open<Msg>(2048u64, vw, vh)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(s, mut sh, txt, { st, mut v =>
+        draw_root(.Main, st, mut v)
+    })
+    sc
+}
+
+priv fn check_frame(s: AppState, vw: f32, vh: f32, min_hit: f32) -> u64 {
+    let theme: ui.tokens.Theme = if s.is_dark() { .Dark } else { .Light }
+    let sc = step_scene(s, vw, vh)
+    assert sc.a11y_count() > 0u64
+
+    let cfg = ui.LayoutLintConfig {
+        theme
+        check_viewport_read: true
+        check_text_below_6pt: true
+        flags: ui.LINT_CONCENTRIC_RADIUS | ui.LINT_REDUNDANT_OVERDRAW
+        min_hit_pt: min_hit
+    }
+    let findings = ui.lint_layout(sc, cfg)
+    let c_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(sc, ui.ContrastConfig { theme, min_text: 4.5, min_ui: 3.0 }, mut c_findings)
+    findings.len() + c_findings.len()
+}
+
+test "ui.inspect: 5 viewports x Dark/Light x all views pass layout, concentric, hit-target & WCAG contrast" {
+    let ports: [(str, f32, f32, bool, EdgeInsets, f32); 5] = [
+        ("desk_wide", 1920.0, 1080.0, false, EdgeInsets {}, 24.0)
+        ("desk_std", 1240.0, 800.0, false, EdgeInsets {}, 24.0)
+        ("desk_min", 720.0, 560.0, false, EdgeInsets {}, 24.0)
+        ("mob_port", 412.0, 915.0, true, EdgeInsets { top: 32.0, bottom: 24.0 }, 48.0)
+        ("mob_land", 915.0, 412.0, true, EdgeInsets { left: 36.0, right: 24.0, bottom: 20.0 }, 48.0)
+    ]
+
+    let total_errs: u64 = 0u64
+    // Build ONE solved AppState once (avoids rebuilding Kociemba tables 50x in dev mode!)
+    let st = make_test_state(true, false, EdgeInsets {})
+    let solved_fc = st.facelets
+    let yperm_idx: u64 = 1u64
+    for i in 0..st.lessons.len() {
+        if st.lessons[i].id == "a_yperm" { yperm_idx = i; break }
+    }
+
+    for vp in ports {
+        let (vname, vw, vh, touch, edges, min_hit) = vp
+        st.touch_host = touch
+        st.edges = edges
+        st.can_torch = touch
+        st.cameras = if touch {
+            [
+                CameraInfo { id: "0", label: "Rear Camera", facing: .Back }
+                CameraInfo { id: "1", label: "Front Camera", facing: .Front }
+            ]
+        } else {
+            [
+                CameraInfo { id: "/dev/video0", label: "USB HD Webcam: Video (046d)", facing: .External }
+                CameraInfo { id: "/dev/video2", label: "Integrated Camera", facing: .External }
+            ]
+        }
+
+        for dark in [true, false] {
+            st.theme_mode = if dark { .Dark } else { .Light }
+            st.dark = dark
+            st.icons.dark = dark
+
+            // 1. Scan Capturing (no-cam, denied, permanently denied, and live AR stream)
+            st.tab = .Scan
+            st.scan_phase = .Capturing
+            st.cam_streaming = false
+            st.cam_permission = .Unknown
+            st.stage_drawer_open = false
+            st.lesson_sheet_open = false
+            total_errs += check_frame(st, vw, vh, min_hit)
+
+            st.cam_permission = .Denied
+            total_errs += check_frame(st, vw, vh, min_hit)
+
+            st.cam_permission = .PermanentlyDenied
+            total_errs += check_frame(st, vw, vh, min_hit)
+
+            st.cam_permission = .Granted
+            st.cam_streaming = true
+            st.cam_image = ui.ImageId { raw: 2u32 }
+            st.detected = bloodcube.vision.DetectedFace {
+                found: true
+                c00x: 180.0, c00y: 80.0
+                c01x: 420.0, c01y: 80.0
+                c11x: 420.0, c11y: 320.0
+                c10x: 180.0, c10y: 320.0
+                ux: 80.0, uy: 0.0, vx: 0.0, vy: 80.0
+            }
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.cam_streaming = false
+            st.detected = bloodcube.vision.DetectedFace {}
+
+            // 2. Scan ReviewFix (valid + invalid)
+            st.scan_phase = .ReviewFix
+            st.facelets = solved_fc
+            let fix_hit: f32 = if vname == "mob_land" { 20.0 } else if !touch { 20.0 } else { 48.0 }
+            total_errs += check_frame(st, vw, vh, fix_hit)
+            st.facelets.s[0u64] = 3u8
+            total_errs += check_frame(st, vw, vh, fix_hit)
+            st.facelets = solved_fc
+
+            // 3. Scan Revealing
+            st.scan_phase = .Revealing
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.scan_phase = .Capturing
+
+            // 4. Solve (resting, hints open, stages drawer/sheet open, solved, empty invalid)
+            st.tab = .Solve
+            st.step_idx = 3u64
+            st.show_hints = false
+            st.stage_drawer_open = false
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.show_hints = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.show_hints = false
+            st.stage_drawer_open = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.stage_drawer_open = false
+            if st.active_solution() is .Some(sol) { st.step_idx = sol.move_count() }
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.facelets.s[0u64] = 3u8
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.facelets = solved_fc
+            st.step_idx = 3u64
+
+            // 5. Learn (short alg, long Y-Perm alg, Sandbox, Lessons sheet)
+            st.tab = .Learn
+            st.show_sandbox = false
+            st.lesson_sheet_open = false
+            st.selected_lesson = 1u64
+            st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.selected_lesson = yperm_idx
+            st.demo_sol = .Some(st.lessons[yperm_idx].to_demo_solution())
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.show_sandbox = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.show_sandbox = false
+            st.lesson_sheet_open = true
+            total_errs += check_frame(st, vw, vh, min_hit)
+            st.lesson_sheet_open = false
+        }
+    }
+    assert total_errs == 0u64
+}
+
+test "ui.inspect: zero layout shift on tab switches and hint toggle" {
+    let s = make_test_state(true, false, EdgeInsets {})
+    let ids: [ui.Id; 3] = [
+        ui.key("app_root").child("root").child("topbar").child("nav_seg").child("t_scan")
+        ui.key("app_root").child("root").child("topbar").child("nav_seg").child("t_solve")
+        ui.key("app_root").child("root").child("topbar").child("nav_seg").child("t_learn")
+    ]
+    s.tab = .Scan
+    let sc0 = step_scene(s, 1240.0, 800.0)
+    let snap0 = ui.snapshot_rects(sc0, ids)
+    assert snap0.len() == 3u64
+
+    s.tab = .Solve
+    let sc1 = step_scene(s, 1240.0, 800.0)
+    let snap1 = ui.snapshot_rects(sc1, ids)
+    let shifts: Vec<ui.LayoutFinding> = []
+    ui.lint_layout_invariance(snap0, snap1, 0.01, mut shifts)
+    assert shifts.len() == 0u64
+
+    // Hint overlay must NOT shift hero 3D cube!
+    let cube_ids: [ui.Id; 1] = [
+        ui.key("app_root").child("root").child("d_body").child("solve_wrap").child("solve_main").child("hero_stage").child("hero_3d")
+    ]
+    let c_before = ui.snapshot_rects(sc1, cube_ids)
+    assert c_before.len() == 1u64
+    s.show_hints = true
+    let sc2 = step_scene(s, 1240.0, 800.0)
+    let c_after = ui.snapshot_rects(sc2, cube_ids)
+    let c_shifts: Vec<ui.LayoutFinding> = []
+    ui.lint_layout_invariance(c_before, c_after, 0.01, mut c_shifts)
+    assert c_shifts.len() == 0u64
+}
+
+test "motion physics: dt_s frame-rate invariance and 180-deg 1.35x turn duration" {
+    let d90 = bloodcube.render.turn_duration_s(bloodcube.cube.MV_R, 100u64)
+    let d180 = bloodcube.render.turn_duration_s(bloodcube.cube.MV_R2, 100u64)
+    let ratio = d180 / d90
+    assert ratio > 1.34 && ratio < 1.36
+
+    // Step 10 x 16ms vs 20 x 8ms -> identical closed-form spring angle!
+    let a = make_test_state(true, false, EdgeInsets {})
+    let b = make_test_state(true, false, EdgeInsets {})
+    a.tab = .Solve; b.tab = .Solve
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut a, .StepForward, mut cmds)
+    update(mut b, .StepForward, mut cmds)
+    for _ in 0..10u64 { update(mut a, .Tick(0.016), mut cmds) }
+    for _ in 0..20u64 { update(mut b, .Tick(0.008), mut cmds) }
+    assert (a.anim_angle_rad - b.anim_angle_rad).abs() < 0.002
+}
+
+test "motion physics: orbit inertia, shortest-angle OrbitReset, seamless Revealing->Solve, reduce_motion" {
+    let s = make_test_state(true, false, EdgeInsets {})
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Orbit inertia coasts smoothly after release and decays
+    update(mut s, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut s, .Tick(0.016), mut cmds)
+    update(mut s, .OrbitMove(40.0, 0.0), mut cmds)
+    update(mut s, .OrbitEnd, mut cmds)
+    let yaw_at_release = s.yaw
+    assert s.yaw_vel > 1.0
+    update(mut s, .Tick(0.016), mut cmds)
+    assert s.yaw > yaw_at_release
+
+    // OrbitReset wraps multi-revolution yaw to shortest path & springs back to DEFAULT_YAW
+    s.yaw = DEFAULT_YAW + 6.28318530 * 2.0 + 0.4
+    s.pitch = 1.1
+    update(mut s, .OrbitReset, mut cmds)
+    assert s.orbit_reset_active
+    assert (s.yaw - (DEFAULT_YAW + 0.4)).abs() < 0.01
+    for _ in 0..40u64 { update(mut s, .Tick(0.02), mut cmds) }
+    assert !s.orbit_reset_active
+    assert (s.yaw - DEFAULT_YAW).abs() < 0.001
+    assert (s.pitch - DEFAULT_PITCH).abs() < 0.001
+
+    // Seamless Revealing -> Solve handoff lands exact on DEFAULT_YAW/DEFAULT_PITCH
+    s.tab = .Scan
+    s.scan_phase = .Revealing
+    s.reveal_t_s = 0.0
+    s.reveal_dur_s = 0.85
+    s.reveal_start_yaw = DEFAULT_YAW
+    s.reveal_start_pitch = 0.2
+    s.reveal_target_yaw = DEFAULT_YAW + 6.28318530
+    for _ in 0..45u64 { update(mut s, .Tick(0.02), mut cmds) }
+    assert s.tab == .Solve
+    assert (s.yaw - DEFAULT_YAW).abs() < 0.001
+    assert (s.pitch - DEFAULT_PITCH).abs() < 0.001
+
+    // reduce_motion suppresses idle spin, coasting, and spring bounce
+    update(mut s, .SetReduceMotion(true), mut cmds)
+    let sp_rm = bloodcube.render.turn_spring(bloodcube.cube.MV_R, 0.4, .Reduced)
+    assert sp_rm.bounce == 0.0
+    let spin0 = s.idle_spin_phase
+    update(mut s, .Tick(0.016), mut cmds)
+    assert s.idle_spin_phase == spin0
+    update(mut s, .OrbitStart(10.0, 10.0), mut cmds)
+    update(mut s, .OrbitMove(50.0, 0.0), mut cmds)
+    update(mut s, .OrbitEnd, mut cmds)
+    assert s.yaw_vel == 0.0
+}
+
+test "sandbox FIFO tap queue animates sequentially and converges to exact cube state" {
+    let s = make_test_state(true, false, EdgeInsets {})
+    s.tab = .Learn
+    let cmds = ui.Cmds.new<Msg>()
+    let seq = bloodcube.cube.parse_moves("R U R' U'")
+    for m in seq {
+        update(mut s, .SandboxMove(m), mut cmds)
+    }
+    assert s.sandbox_anim_active
+    assert s.sandbox_queue.len() == 3u64
+    for _ in 0..120u64 {
+        update(mut s, .Tick(0.016), mut cmds)
+    }
+    assert !s.sandbox_anim_active
+    assert s.sandbox_queue.len() == 0u64
+    let expected = bloodcube.cube.FaceletCube.solved().apply_seq(seq)
+    for i in 0..54u64 {
+        assert s.sandbox_cube.s[i] == expected.s[i]
+    }
+}
+
+test "host contract: ThemeMode cycle, StepBack voice silence, BackPressed stack, short_camera_label" {
+    let s = make_test_state(true, true, EdgeInsets {})
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Theme cycle System -> Dark -> Light -> System
+    s.theme_mode = .System
+    s.system_dark = true
+    s.dark = true
+    let _ = s.drain_host_cmds()
+    update(mut s, .CycleTheme, mut cmds)
+    assert s.theme_mode == .Dark && s.is_dark()
+    update(mut s, .CycleTheme, mut cmds)
+    assert s.theme_mode == .Light && !s.is_dark()
+    let hc = s.drain_host_cmds()
+    let saw_light = for c in hc { if c is .SetTheme { dark: false } { break true } } else { false }
+    assert saw_light
+    update(mut s, .CycleTheme, mut cmds)
+    assert s.theme_mode == .System && s.is_dark()
+
+    // StepBack silences voice instead of speaking forward move
+    s.tab = .Solve
+    s.step_idx = 2u64
+    let _ = s.drain_host_cmds()
+    update(mut s, .StepBack, mut cmds)
+    let hc_back = s.drain_host_cmds()
+    let spoke_stop = for c in hc_back { if c is .Speak { code } && code == VOICE_STOP { break true } } else { false }
+    assert spoke_stop
+
+    // Disabled voice ignores ToggleVoice
+    s.voice_available = false
+    let prev_v = s.voice_enabled
+    update(mut s, .ToggleVoice, mut cmds)
+    assert s.voice_enabled == prev_v
+
+    // BackPressed unwinds sheet -> Scan -> ExitApp
+    s.stage_drawer_open = true
+    assert s.can_handle_back()
+    update(mut s, .BackPressed, mut cmds)
+    assert !s.stage_drawer_open && s.tab == .Solve
+    update(mut s, .BackPressed, mut cmds)
+    assert s.tab == .Scan
+    assert !s.can_handle_back()
+    let _ = s.drain_host_cmds()
+    update(mut s, .BackPressed, mut cmds)
+    let hc_exit = s.drain_host_cmds()
+    let saw_exit = for c in hc_exit { if c is .ExitApp { break true } } else { false }
+    assert saw_exit
+
+    // Generic camera labels (no hardcoded personal webcam names)
+    assert short_camera_label(CameraInfo { id: "0", label: "Anything", facing: .Back }, 0u64, 2u64) == "Rear"
+    assert short_camera_label(CameraInfo { id: "1", label: "Anything", facing: .Front }, 1u64, 2u64) == "Front"
+    assert short_camera_label(CameraInfo { id: "v0", label: "USB HD Logitech C920: Video (046d)", facing: .External }, 0u64, 2u64) == "Logitech C92"
+
+    // KeepScreenOn emitted when Solve playback starts and stops
+    s.tab = .Solve
+    s.playing = false
+    s.last_keep_screen_on = false
+    let _ = s.drain_host_cmds()
+    update(mut s, .TogglePlay, mut cmds)
+    let hc_on = s.drain_host_cmds()
+    let saw_keep_on = for c in hc_on { if c is .KeepScreenOn { on: true } { break true } } else { false }
+    assert saw_keep_on
+    update(mut s, .TogglePlay, mut cmds)
+    let hc_off = s.drain_host_cmds()
+    let saw_keep_off = for c in hc_off { if c is .KeepScreenOn { on: false } { break true } } else { false }
+    assert saw_keep_off
+
+    // Torch toggle emits SetTorch only when can_torch is true
+    s.can_torch = true
+    s.torch_on = false
+    let _ = s.drain_host_cmds()
+    update(mut s, .ToggleTorch, mut cmds)
+    assert s.torch_on
+    let hc_t = s.drain_host_cmds()
+    let saw_torch = for c in hc_t { if c is .SetTorch { on: true } { break true } } else { false }
+    assert saw_torch
+}

@@ -132,11 +132,25 @@ pub fn VoicePlayer.poll_playing(mut vp: VoicePlayer) -> bool needs { std.sys.Pro
     playing
 }
 
+priv fn audio_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+    }
+}
+
+priv fn escape_ps_single_quoted(s: str) -> str {
+    std.text.replace(s, "'", "''")
+}
+
 priv fn spawn_player_cmd(prog: str, args: [str]) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let cmd = std.sys.command(prog)
     for a in args { std.sys.arg(mut cmd, a) }
     try {
-        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        .Some(std.sys.spawn_io(cmd, audio_spawn_options())?)
     } catch {
         std.sys.IoError { .. } => .None
     }
@@ -165,7 +179,8 @@ priv fn play_wav_path(mut vp: VoicePlayer, wav_path: str) needs { std.sys.Proces
     } else if os_id == 1u8 {
         spawn_player_cmd("afplay", [wav_path.clone()])
     } else {
-        let ps_cmd = "(New-Object Media.SoundPlayer '${wav_path}').PlaySync()"
+        let escaped = escape_ps_single_quoted(wav_path)
+        let ps_cmd = "(New-Object Media.SoundPlayer '${escaped}').PlaySync()"
         spawn_player_cmd("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd])
     }
     vp.active = move child

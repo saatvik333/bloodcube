@@ -6,7 +6,7 @@ test "all 19 voice WAV clips exist and VoicePlayer resolves them" {
         defer vp.destroy()
         assert vp.available()
         for mv in 0..18u8 {
-            let name = if mv < 10u8 { "mv_0${mv}.wav" } else { "mv_${mv}.wav" }
+            let name = move_clip_name(mv)
             let path = std.path.join(vp.voice_dir, name)
             assert std.sys.Fs.exists(path) ?? false
         }
@@ -14,7 +14,17 @@ test "all 19 voice WAV clips exist and VoicePlayer resolves them" {
     }
 }
 
-test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, and BLOODCUBE_VOICE_DIR" {
+test "voice constants match shared app contract and PowerShell quoting escapes apostrophes" {
+    assert SPEAK_SOLVED == 254u8
+    assert SPEAK_STOP == 255u8
+    assert move_clip_name(0u8) == "mv_00.wav"
+    assert move_clip_name(9u8) == "mv_09.wav"
+    assert move_clip_name(10u8) == "mv_10.wav"
+    assert move_clip_name(17u8) == "mv_17.wav"
+    assert escape_ps_single_quoted("C:\\Users\\O'Brien\\mv_00.wav") == "C:\\Users\\O''Brien\\mv_00.wav"
+}
+
+test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, BLOODCUBE_VOICE_DIR, and fallbacks" {
     provide { std.sys.MemFs } {
         let prefix_voice = "/opt/test/share/bloodcube/voice"
         std.sys.Fs.make_dir_all(prefix_voice)?
@@ -27,6 +37,17 @@ test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, and BLOODCUBE_V
         )
         assert got_prefix == prefix_voice
 
+        let mac_voice = "/Applications/BloodCube.app/Contents/Resources/assets/voice"
+        std.sys.Fs.make_dir_all(mac_voice)?
+        std.sys.write_text(std.path.join(mac_voice, "mv_00.wav"), "RIFF")?
+        let got_mac = resolve_voice_dir_from(
+            .Some("/Applications/BloodCube.app/Contents/MacOS/bloodcube"),
+            .None,
+            .None,
+            "/missing/assets/voice",
+        )
+        assert got_mac == mac_voice
+
         let xdg_voice = "/xdg/data/bloodcube/voice"
         std.sys.Fs.make_dir_all(xdg_voice)?
         std.sys.write_text(std.path.join(xdg_voice, "mv_00.wav"), "RIFF")?
@@ -38,6 +59,15 @@ test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, and BLOODCUBE_V
         )
         assert got_xdg == xdg_voice
 
+        // Invalid override dir falls through cleanly instead of returning a broken path.
+        let got_invalid_override = resolve_voice_dir_from(
+            .Some("/other/bin/bloodcube"),
+            .Some("/nonexistent/override"),
+            .Some("/xdg/data"),
+            "/missing/assets/voice",
+        )
+        assert got_invalid_override == xdg_voice
+
         let override_voice = "/custom/voice"
         std.sys.Fs.make_dir_all(override_voice)?
         std.sys.write_text(std.path.join(override_voice, "mv_00.wav"), "RIFF")?
@@ -48,5 +78,24 @@ test "resolve_voice_dir_from supports FHS prefix, XDG_DATA_HOME, and BLOODCUBE_V
             "/missing/assets/voice",
         )
         assert got_override == override_voice
+
+        let cwd_voice = "/repo/assets/voice"
+        std.sys.Fs.make_dir_all(cwd_voice)?
+        std.sys.write_text(std.path.join(cwd_voice, "mv_00.wav"), "RIFF")?
+        let got_cwd = resolve_voice_dir_from(
+            .Some("/other/bin/bloodcube"),
+            .None,
+            .None,
+            cwd_voice,
+        )
+        assert got_cwd == cwd_voice
+
+        let got_missing = resolve_voice_dir_from(
+            .Some("/other/bin/bloodcube"),
+            .None,
+            .None,
+            "/missing/assets/voice",
+        )
+        assert got_missing == ""
     }
 }

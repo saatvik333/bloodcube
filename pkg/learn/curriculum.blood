@@ -360,7 +360,7 @@ pub fn all_lessons() -> Vec<Lesson> {
             title: "Kociemba Subgroup G1"
             notation: "R2 U2 F2 D2 L2 B2"
             recognition: "Inside Kociemba's subgroup G1, every edge and corner is already oriented and the 4 middle edges sit in the belt."
-            explanation: "Every 3×3 Rubik's cube can be solved in ≤ 20 moves (God's Number). Switch this app to 'Pro (Optimal)' mode to inspect real ~20-move Two-Phase solutions on your own cube!"
+            explanation: "Every 3×3 Rubik's cube can be solved in ≤ 20 moves (God's Number). Switch this app to 'Optimal' mode to inspect real ~20-move Two-Phase solutions on your own cube!"
             fingertrick: "Study Optimal vs CFOP side-by-side in the Solve tab to discover short Cross and X-Cross shortcuts."
             repeats_to_identity: 2u64
         },

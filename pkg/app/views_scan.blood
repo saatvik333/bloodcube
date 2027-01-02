@@ -1,8 +1,40 @@
 namespace bloodcube.app
 
-// AUTOMATIC AR CUBE SCANNER (Zero Redundant Shutter, Rock-Solid AR Brackets)
+// AUTOMATIC AR CUBE SCANNER + RESPONSIVE DESKTOP & MOBILE STICKER EDITOR
 
-/// Borderless GPU-accelerated 3D Rubik's cube floating directly on pure canvas.
+@derive(Copy, Eq)
+priv enum DockAxis {
+    Horizontal
+    Vertical
+}
+
+@derive(Copy)
+pub struct CubeFrameArgs {
+    pub yaw: f32 = -0.56
+    pub pitch: f32 = 0.44
+    pub active_move: u8 = 255u8
+    pub anim_angle_rad: f32 = 0.0
+    pub anim_active: bool = false
+    pub arrow_opacity: f32 = 0.0
+    pub arrow_pulse: f32 = 0.0
+    pub dark_theme: bool = true
+}
+
+/// Build `pkg/render` Wave 2 `Cube3dParams` directly from `CubeFrameArgs` (#10 / #18 contract).
+pub fn cube3d_params(a: CubeFrameArgs) -> bloodcube.render.Cube3dParams {
+    bloodcube.render.Cube3dParams {
+        yaw: a.yaw
+        pitch: a.pitch
+        active_move: a.active_move
+        anim_angle_rad: a.anim_angle_rad
+        anim_active: a.anim_active
+        arrow_opacity: a.arrow_opacity
+        arrow_pulse: a.arrow_pulse
+        dark_theme: a.dark_theme
+    }
+}
+
+/// Borderless GPU-accelerated 3D Rubik's cube floating directly on pure canvas with orbit inertia.
 pub fn draw_cube3d_floating(
     mut v: ui.View<Msg>,
     key: str,
@@ -13,342 +45,569 @@ pub fn draw_cube3d_floating(
 ) {
     let tris = bloodcube.render.build_cube_tris(fc, w, h, params)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.describe_label("Interactive 3D Rubik's Cube. Drag to orbit.")
         v.on_drag { ev =>
             match ev.kind {
                 .Start => .Some(.OrbitStart(ev.x, ev.y))
                 .Move => .Some(.OrbitMove(ev.dx, ev.dy))
-                _ => .None
+                .End => .Some(.OrbitEnd)
+                .Cancel => .Some(.OrbitCancel)
             }
         }
         v.tris(tris)
     }
 }
 
-pub fn draw_scan_view(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
+pub fn draw_scan_view(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    lc: LayoutClass,
+    vp_w: f32,
+    body_h: f32,
+    p: Palette,
+) {
     match s.scan_phase {
-        .Capturing => draw_scan_capturing(mut v, s, vp_w, body_h, p)
-        .ReviewFix => draw_scan_review_fix(mut v, s, p)
-        .Revealing => draw_scan_revealing(mut v, s, body_h, p)
+        .Capturing => draw_scan_capturing(mut v, s, lc, vp_w, body_h, p)
+        .ReviewFix => draw_scan_review_fix(mut v, s, lc, vp_w, body_h, p)
+        .Revealing => draw_scan_revealing(mut v, s, vp_w, body_h, p)
     }
 }
 
 priv fn scan_overlay_cue(s: AppState, p: Palette) -> (ui.Color, str) {
-    if s.flash_ticks > 0u64 {
-        (p.ok_ink, "Side locked")
-    } else if s.detected.found && s.already_seen {
-        (p.subtle, "Turn to a new side")
-    } else if s.detected.found {
-        (p.ok_ink, "Hold steady")
-    } else if s.pool.suspect_slot < 6u64 {
-        let c = s.pool.canonical_color[s.pool.suspect_slot]
-        (p.warn_ink, "Show ${bloodcube.cube.color_name(c)} again")
-    } else {
-        (p.accent, "Show each side")
+    if s.flash_s > 0.0 {
+        return (p.ok_ink, "Side locked")
+    }
+    match s.pool.lock_state {
+        .Locked => (p.ok_ink, "Side locked")
+        .AlreadyCaptured => (p.subtle, "Turn to a new side")
+        .HoldSteady => (p.ok_ink, "Hold steady")
+        .TooFast => (p.warn_ink, "Hold cube steadier")
+        .Glare => (p.warn_ink, "Tilt away from glare")
+        .Tilted => (p.warn_ink, "Face cube straighter")
+        .LowLight => (p.warn_ink, "Need brighter light")
+        .PhysicalParityError => (p.warn_ink, "Impossible cube — check or re-scan")
+        .NeedsRescan => {
+            if s.pool.suspect_slot < 6u64 {
+                let c = s.pool.canonical_color[s.pool.suspect_slot]
+                (p.warn_ink, "Show ${bloodcube.cube.color_name(c)} again")
+            } else {
+                (p.warn_ink, "Show a side again")
+            }
+        }
+        .Searching => {
+            if s.pool.suspect_slot < 6u64 {
+                let c = s.pool.canonical_color[s.pool.suspect_slot]
+                (p.warn_ink, "Show ${bloodcube.cube.color_name(c)} again")
+            } else if s.detected.found && s.already_seen {
+                (p.subtle, "Turn to a new side")
+            } else if s.detected.found {
+                (p.ok_ink, "Hold steady")
+            } else {
+                (p.accent, "Show each side")
+            }
+        }
     }
 }
 
-priv fn draw_scan_capturing(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
-    // True 1:1 camera aspect ratio preservation at EVERY window size (zero stretching!)
-    let aspect = if s.cam_w > 0u64 && s.cam_h > 0u64 { s.cam_h.to_f32() / s.cam_w.to_f32() } else { 0.5625 }
-    let avail_w = if vp_w > 96.0 { vp_w - 48.0 } else { 320.0 }
-    let max_w = if avail_w > 1080.0 { 1080.0 } else { avail_w }
-    let avail_h = if body_h > 220.0 { body_h - 160.0 } else { 220.0 }
-    let (cam_w, cam_h) = if max_w * aspect <= avail_h {
-        (max_w, max_w * aspect)
+/// True perspective AR quad projection via `pkg/vision` Wave 2 `Homography.project` (#10 / #7).
+priv fn project_ar_uv(det: bloodcube.vision.DetectedFace, u: f32, v: f32, sx: f32, sy: f32) -> (f32, f32) {
+    if det.homography.is_projective {
+        let (px, py) = det.homography.project(u, v)
+        (px * sx, py * sy)
     } else {
-        let h_fit = if avail_h < 200.0 { 200.0 } else { avail_h }
-        let w_fit = h_fit / aspect
-        if w_fit > max_w { (max_w, max_w * aspect) } else { (w_fit, h_fit) }
+        let x = (det.c00x + (det.c01x - det.c00x) * u + (det.c10x - det.c00x) * v) * sx
+        let y = (det.c00y + (det.c01y - det.c00y) * u + (det.c10y - det.c00y) * v) * sy
+        (x, y)
     }
+}
 
+priv fn draw_scan_progress_strip(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palette) {
     let captured_n = s.pool.count
     let live_preview_cube = s.pool.preview_cube()
+    let eff_dark = s.is_dark()
+    let strip_h: f32 = if touch { 48.0 } else { 48.0 }
 
-    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(24.0, 16.0) })
-    v.col("scan_main", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: pad_st }) { mut v =>
-        // 1. Minimal 48pt Sub-Header: Live 3D Reconstruction Mini-Cube + 6 Quiet Progress Dots
-        v.row("scan_top", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
-            let mini_tris = bloodcube.render.build_cube_tris(
-                live_preview_cube,
-                48.0,
-                48.0,
-                bloodcube.render.Cube3dParams {
-                    yaw: -0.56 + s.idle_spin_phase
-                    pitch: 0.44
-                    dark_theme: s.dark
-                },
-            )
-            v.stack("live_mini", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
-                v.tris(mini_tris)
-            }
+    v.row("scan_top", ui.Box { w: .Fill, h: .Fixed { pt: strip_h }, align: .Center, justify: .Center, gap: if touch { 8.0 } else { 16.0 } }) { mut v =>
+        let mini_sz: f32 = if touch { 42.0 } else { 48.0 }
+        let mini_tris = bloodcube.render.build_cube_tris(
+            live_preview_cube,
+            mini_sz,
+            mini_sz,
+            cube3d_params(CubeFrameArgs { yaw: DEFAULT_YAW + s.idle_spin_phase, pitch: DEFAULT_PITCH, dark_theme: eff_dark }),
+        )
+        v.stack("live_mini", ui.Box { w: .Fixed { pt: mini_sz }, h: .Fixed { pt: mini_sz } }) { mut v =>
+            v.decorative()
+            v.tris(mini_tris)
+        }
 
-            v.row("dots", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                for i in 0..6u64 {
-                    let locked = i < captured_n
-                    let is_suspect = locked && i == s.pool.suspect_slot
-                    let col_id = if locked { s.pool.canonical_color[i] } else { 255u8 }
+        v.row("dots", ui.Box { w: .Hug, h: .Fixed { pt: strip_h }, align: .Center, gap: if touch { 2.0 } else { 8.0 } }) { mut v =>
+            for i in 0..6u64 {
+                let locked = i < captured_n
+                let is_suspect = locked && i == s.pool.suspect_slot
+                let col_id = if locked { s.pool.canonical_color[i] } else { 255u8 }
+                let hit_sz: f32 = if touch { 48.0 } else { 28.0 }
+                let dot_sz: f32 = if touch { 26.0 } else { 24.0 }
+                let cname = if locked { bloodcube.cube.color_name(col_id) } else { "unscanned" }
+                let hit_st = v.style(ui.Style { bg: .None, hover_bg: if locked { .Some(p.raised) } else { .None }, corners: .Circle })
+
+                v.row_ix(i, ui.Box { w: .Fixed { pt: hit_sz }, h: .Fixed { pt: hit_sz }, align: .Center, justify: .Center, style: hit_st }) { mut v =>
+                    if is_suspect {
+                        v.on_click(.RemoveScannedSlot(i))
+                        v.describe_label("Remove suspect ${cname} side")
+                    } else if locked {
+                        v.on_click(.RemoveScannedSlot(i))
+                        v.describe_label("Remove scanned ${cname} side")
+                    }
                     let d_st = v.style(ui.Style {
                         bg: .Some(if is_suspect { p.raised } else if locked { bloodcube.render.sticker_color(col_id) } else { p.surface })
-                        hover_bg: .Some(p.pressed)
                         corners: .Circle
                     })
-                    v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: d_st }) { mut v =>
+                    v.row("dot", ui.Box { w: .Fixed { pt: dot_sz }, h: .Fixed { pt: dot_sz }, align: .Center, justify: .Center, style: d_st }) { mut v =>
                         if is_suspect {
-                            v.on_click(.RemoveScannedSlot(i))
                             let inner_st = v.style(ui.Style { bg: .Some(bloodcube.render.sticker_color(col_id)), corners: .Circle })
                             v.rect("sus", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: inner_st })
                         } else if locked {
-                            v.on_click(.RemoveScannedSlot(i))
-                            draw_icon(mut v, "ck", s.icons, IC_CHECK, if col_id == 0u8 || col_id == 3u8 { .Muted } else { .OnAccent }, 12.0)
+                            let ck_tone: IconTone = if col_id == 0u8 || col_id == 3u8 { .OnLight } else { .OnAccent }
+                            draw_icon(mut v, "ck", s.icons, IC_CHECK, ck_tone, 12.0)
                         }
                     }
                 }
             }
-        }
-
-        // 2. Pure Unobstructed Camera Feed + Stabilized AR Corner Brackets + Floating Status Pill
-        let frame_st = v.style(ui.Style {
-            bg: .Some(p.surface)
-            border: .Some(p.border_subtle)
-            border_w: 1.0
-            radius: 16.0
-            clip_children: true
-        })
-        v.stack("cam_frame", ui.Box { w: .Fixed { pt: cam_w }, h: .Fixed { pt: cam_h }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
-            if s.cam_streaming && !s.cam_image.is_none() {
-                v.image("feed", ui.Size { w: cam_w, h: cam_h }, s.cam_image)
-
-                // Draw stabilized precision AR corner brackets ONLY when a real cube face is locked!
-                if s.detected.found {
-                    let sx = if s.cam_w > 0u64 { cam_w / s.cam_w.to_f32() } else { 1.0 }
-                    let sy = if s.cam_h > 0u64 { cam_h / s.cam_h.to_f32() } else { 1.0 }
-                    let c00x = s.detected.c00x * sx; let c00y = s.detected.c00y * sy
-                    let c01x = s.detected.c01x * sx; let c01y = s.detected.c01y * sy
-                    let c11x = s.detected.c11x * sx; let c11y = s.detected.c11y * sy
-                    let c10x = s.detected.c10x * sx; let c10y = s.detected.c10y * sy
-                    let ox = s.detected.ox * sx; let oy = s.detected.oy * sy
-                    let ux = s.detected.ux * sx; let uy = s.detected.uy * sy
-                    let vx = s.detected.vx * sx; let vy = s.detected.vy * sy
-                    let step_px = std.f64.sqrt((ux * ux + uy * uy).to_f64()).to_f32()
-                    let dot_r = {
-                        let raw = step_px * 0.21
-                        if raw < 5.0 { 5.0 } else if raw > 10.5 { 10.5 } else { raw }
-                    }
-                    let cols = s.detected.reading.colors
-                    let seen = s.already_seen
-                    let flash = s.flash_ticks > 0u64
-                    let prog = s.pool.progress(7u64)
-
-                    v.canvas("ar_track", ui.Size { w: cam_w, h: cam_h }) { mut c, _t =>
-                        let frame_col = if flash {
-                            ui.Color.srgb(74u8, 222u8, 128u8, 0.98)
-                        } else if seen {
-                            ui.Color.srgb(255u8, 255u8, 255u8, 0.65)
-                        } else {
-                            ui.Color.srgb(74u8, 222u8, 128u8, 0.94)
-                        }
-                        let ex = c01x - c00x; let ey = c01y - c00y
-                        let fx = c10x - c00x; let fy = c10y - c00y
-                        let p00 = ui.canvas.Pt.new(c00x, c00y)
-                        let p01 = ui.canvas.Pt.new(c01x, c01y)
-                        let p11 = ui.canvas.Pt.new(c11x, c11y)
-                        let p10 = ui.canvas.Pt.new(c10x, c10y)
-
-                        // Whisper-subtle full perimeter + 3x3 internal alignment hairline
-                        let peri_st = ui.canvas.StrokeStyle { width: 1.0, ..ui.canvas.StrokeStyle.plain(ui.Color { r: frame_col.r, g: frame_col.g, b: frame_col.b, a: 0.30 }) }
-                        c.line(p00, p01, peri_st); c.line(p01, p11, peri_st); c.line(p11, p10, peri_st); c.line(p10, p00, peri_st)
-
-                        let hair_st = ui.canvas.StrokeStyle { width: 1.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(255u8, 255u8, 255u8, 0.22)) }
-                        for k in 1..3u64 {
-                            let t = k.to_f32() / 3.0
-                            c.line(ui.canvas.Pt.new(c00x + ex * t, c00y + ey * t), ui.canvas.Pt.new(c10x + ex * t, c10y + ey * t), hair_st)
-                            c.line(ui.canvas.Pt.new(c00x + fx * t, c00y + fy * t), ui.canvas.Pt.new(c01x + fx * t, c01y + fy * t), hair_st)
-                        }
-
-                        // Precision Apple ARKit-style L-shaped corner brackets with subtle contrast backing!
-                        let arm: f32 = 0.22
-                        let bk_halo = ui.canvas.StrokeStyle { width: 4.5, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
-                        let bk_core = ui.canvas.StrokeStyle { width: if flash { 3.2 } else { 2.6 }, ..ui.canvas.StrokeStyle.plain(frame_col) }
-                        for pass in 0..2u64 {
-                            let st = if pass == 0u64 { bk_halo } else { bk_core }
-                            // Top-left
-                            c.line(p00, ui.canvas.Pt.new(c00x + ex * arm, c00y + ey * arm), st)
-                            c.line(p00, ui.canvas.Pt.new(c00x + fx * arm, c00y + fy * arm), st)
-                            // Top-right
-                            c.line(p01, ui.canvas.Pt.new(c01x - ex * arm, c01y - ey * arm), st)
-                            c.line(p01, ui.canvas.Pt.new(c01x + fx * arm, c01y + fy * arm), st)
-                            // Bottom-right
-                            c.line(p11, ui.canvas.Pt.new(c11x - ex * arm, c11y - ey * arm), st)
-                            c.line(p11, ui.canvas.Pt.new(c11x - fx * arm, c11y - fy * arm), st)
-                            // Bottom-left
-                            c.line(p10, ui.canvas.Pt.new(c10x + ex * arm, c10y + ey * arm), st)
-                            c.line(p10, ui.canvas.Pt.new(c10x - fx * arm, c10y - fy * arm), st)
-                        }
-
-                        // Proportionally scaled crisp sticker color indicators centered on every tile
-                        for r in 0..3u64 {
-                            let rf = r.to_f32()
-                            for col in 0..3u64 {
-                                let cf = col.to_f32()
-                                let idx = r * 3u64 + col
-                                let dx = ox + cf * ux + rf * vx
-                                let dy = oy + cf * uy + rf * vy
-                                let scol = bloodcube.render.sticker_color(cols[idx])
-                                let sr: f32 = if idx == 4u64 { dot_r * 1.25 } else { dot_r }
-                                let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) }
-                                let dot_st = ui.canvas.StrokeStyle { width: sr, ..ui.canvas.StrokeStyle.plain(scol) }
-                                c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), rim_st)
-                                c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), dot_st)
-                            }
-                        }
-
-                        // Smooth lock bar directly beneath the tracked cube when locking a new side
-                        if !seen && prog > 0.08 && !flash {
-                            let bx0 = c10x + fx * 0.09
-                            let by0 = c10y + fy * 0.09
-                            let bx1 = bx0 + ex * prog
-                            let by1 = by0 + ey * prog
-                            let trk_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
-                            let bar_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(74u8, 222u8, 128u8, 0.96)) }
-                            c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx0 + ex, by0 + ey), trk_st)
-                            c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx1, by1), bar_st)
-                        }
-                    }
-                }
-
-                // Floating live status pill anchored cleanly at bottom-center INSIDE the camera frame
-                // (Zero layout shift anywhere in the window when guidance changes!)
-                let (cue_col, cue_txt) = scan_overlay_cue(s, p)
-                v.col("cue_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(14.0) }) { mut v =>
-                    let pill_st = v.style(ui.Style {
-                        bg: .Some(ui.Color.srgb(10u8, 10u8, 12u8, 0.78))
-                        corners: .Capsule
-                        pad: ui.Insets.xy(14.0, 7.0)
-                    })
-                    v.row("cue_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, style: pill_st }) { mut v =>
-                        let d_st = v.style(ui.Style { bg: .Some(cue_col), corners: .Circle })
-                        v.rect("cd", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
-                        let ct = st_text(mut v, ui.Color.srgb(245u8, 245u8, 247u8, 1.0), 12.5, ui.FACE_MEDIUM)
-                        v.text("ct", cue_txt, ct)
-                    }
-                }
-            } else {
-                v.col("no_cam", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0 }) { mut v =>
-                    draw_icon(mut v, "nc_ic", s.icons, IC_CAMERA, .Muted, 34.0)
-                    let ts = st_text(mut v, p.subtle, 14.0, ui.FACE_MEDIUM)
-                    v.text("nc_t", if s.cam_error.is_empty() { "Starting camera..." } else { "Camera unavailable" }, ts)
-                    v.row("nc_btns", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        secondary_btn(mut v, "nc_r", s.icons, IC_REFRESH, "Retry", p, .RetryCamera)
-                        accent_btn(mut v, "nc_s", s.icons, IC_SHUFFLE, "Try Scramble", p, .LoadSampleScramble)
-                    }
-                }
-            }
-        }
-
-        // 3. Compact Centered 52pt Floating Dock (ZERO redundant shutter button or auto-capture toggle!)
-        let dock_st = v.style(ui.Style {
-            bg: .Some(p.surface)
-            radius: 16.0
-            pad: ui.Insets.all(6.0)
-        })
-        v.row("scan_dock", ui.Box { w: .Hug, h: .Fixed { pt: 52.0 }, align: .Center, gap: 4.0, style: dock_st }) { mut v =>
-            if s.cam_names.len() > 1u64 {
-                let cur_name = s.cam_names[s.active_cam]
-                let short = if cur_name.contains("OBSBOT") { "OBSBOT" }
-                    else if cur_name.contains("HP 5MP") { "HP 5MP" }
-                    else if cur_name.contains("OneShell") { "Virtual" }
-                    else { "Camera" }
-                secondary_btn(mut v, "c_sw", s.icons, IC_CAMERA, short, p, .CycleCamera)
-            }
-            icon_btn(mut v, "mir", s.icons, IC_FLIP_H, s.mirror_cam, p, .ToggleMirror)
-            let sep_st = v.style(ui.Style { bg: .Some(p.divider) })
-            v.row("sep_w", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-                v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: sep_st })
-            }
-            icon_btn(mut v, "edit", s.icons, IC_SLIDERS, false, p, .OpenReviewFix)
-            icon_btn(mut v, "clr", s.icons, IC_TRASH, false, p, .ClearScan)
         }
     }
 }
 
-/// Phase 2 (Auto-shown on completion): Clean aesthetic 3D spin transition into Solve!
-priv fn draw_scan_revealing(mut v: ui.View<Msg>, s: AppState, body_h: f32, p: Palette) {
-    let cube_sz = if body_h > 560.0 { 460.0 } else { 320.0 }
+priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam_h: f32, touch: bool, p: Palette) {
+    let btn_h = ctl_size(touch)
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_subtle)
+        border_w: 1.0
+        radius: 16.0
+        clip_children: true
+    })
+    v.stack("cam_frame", ui.Box { w: .Fixed { pt: cam_w }, h: .Fixed { pt: cam_h }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+        if s.cam_streaming && !s.cam_image.is_none() {
+            v.image("feed", ui.Size { w: cam_w, h: cam_h }, s.cam_image)
+            v.describe_image("Live camera viewfinder")
+
+            if s.detected.found {
+                let sx = if s.cam_w > 0u64 { cam_w / s.cam_w.to_f32() } else { 1.0 }
+                let sy = if s.cam_h > 0u64 { cam_h / s.cam_h.to_f32() } else { 1.0 }
+                let det = s.detected
+                let (c00x, c00y) = project_ar_uv(det, 0.0, 0.0, sx, sy)
+                let (c01x, c01y) = project_ar_uv(det, 1.0, 0.0, sx, sy)
+                let (c11x, c11y) = project_ar_uv(det, 1.0, 1.0, sx, sy)
+                let (c10x, c10y) = project_ar_uv(det, 0.0, 1.0, sx, sy)
+                let ux = det.ux * sx
+                let uy = det.uy * sy
+                let step_px = std.f64.sqrt((ux * ux + uy * uy).to_f64()).to_f32()
+                let dot_r = {
+                    let raw = step_px * 0.21
+                    if raw < 5.0 { 5.0 } else if raw > 10.5 { 10.5 } else { raw }
+                }
+                let cols = det.reading.colors
+                let seen = s.already_seen
+                let flash = s.flash_s > 0.0
+                let prog = s.pool.progress(7u64)
+
+                v.canvas("ar_track", ui.Size { w: cam_w, h: cam_h }) { mut c, _t =>
+                    let frame_col = if flash {
+                        ui.Color.srgb(74u8, 222u8, 128u8, 0.98)
+                    } else if seen {
+                        ui.Color.srgb(255u8, 255u8, 255u8, 0.65)
+                    } else {
+                        ui.Color.srgb(74u8, 222u8, 128u8, 0.94)
+                    }
+                    let ex = c01x - c00x; let ey = c01y - c00y
+                    let fx = c10x - c00x; let fy = c10y - c00y
+                    let p00 = ui.canvas.Pt.new(c00x, c00y)
+                    let p01 = ui.canvas.Pt.new(c01x, c01y)
+                    let p11 = ui.canvas.Pt.new(c11x, c11y)
+                    let p10 = ui.canvas.Pt.new(c10x, c10y)
+
+                    let peri_st = ui.canvas.StrokeStyle { width: 1.0, ..ui.canvas.StrokeStyle.plain(frame_col.with_alpha(0.30)) }
+                    c.line(p00, p01, peri_st); c.line(p01, p11, peri_st); c.line(p11, p10, peri_st); c.line(p10, p00, peri_st)
+
+                    let hair_st = ui.canvas.StrokeStyle { width: 1.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(255u8, 255u8, 255u8, 0.22)) }
+                    for k in 1..3u64 {
+                        let t = k.to_f32() / 3.0
+                        let (ax0, ay0) = project_ar_uv(det, t, 0.0, sx, sy)
+                        let (ax1, ay1) = project_ar_uv(det, t, 1.0, sx, sy)
+                        c.line(ui.canvas.Pt.new(ax0, ay0), ui.canvas.Pt.new(ax1, ay1), hair_st)
+                        let (bx0, by0) = project_ar_uv(det, 0.0, t, sx, sy)
+                        let (bx1, by1) = project_ar_uv(det, 1.0, t, sx, sy)
+                        c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx1, by1), hair_st)
+                    }
+
+                    let arm: f32 = 0.22
+                    let bk_halo = ui.canvas.StrokeStyle { width: 4.5, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
+                    let bk_core = ui.canvas.StrokeStyle { width: if flash { 3.2 } else { 2.6 }, ..ui.canvas.StrokeStyle.plain(frame_col) }
+                    for pass in 0..2u64 {
+                        let st = if pass == 0u64 { bk_halo } else { bk_core }
+                        c.line(p00, ui.canvas.Pt.new(c00x + ex * arm, c00y + ey * arm), st)
+                        c.line(p00, ui.canvas.Pt.new(c00x + fx * arm, c00y + fy * arm), st)
+                        c.line(p01, ui.canvas.Pt.new(c01x - ex * arm, c01y - ey * arm), st)
+                        c.line(p01, ui.canvas.Pt.new(c01x + fx * arm, c01y + fy * arm), st)
+                        c.line(p11, ui.canvas.Pt.new(c11x - ex * arm, c11y - ey * arm), st)
+                        c.line(p11, ui.canvas.Pt.new(c11x - fx * arm, c11y - fy * arm), st)
+                        c.line(p10, ui.canvas.Pt.new(c10x + ex * arm, c10y + ey * arm), st)
+                        c.line(p10, ui.canvas.Pt.new(c10x - fx * arm, c10y - fy * arm), st)
+                    }
+
+                    for r in 0..3u64 {
+                        let vf = (r.to_f32() + 0.5) / 3.0
+                        for col in 0..3u64 {
+                            let uf = (col.to_f32() + 0.5) / 3.0
+                            let idx = r * 3u64 + col
+                            let (dx, dy) = project_ar_uv(det, uf, vf, sx, sy)
+                            let scol = bloodcube.render.sticker_color(cols[idx])
+                            let sr: f32 = if idx == 4u64 { dot_r * 1.25 } else { dot_r }
+                            let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) }
+                            let dot_st = ui.canvas.StrokeStyle { width: sr, ..ui.canvas.StrokeStyle.plain(scol) }
+                            c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), rim_st)
+                            c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), dot_st)
+                        }
+                    }
+
+                    if !seen && prog > 0.08 && !flash {
+                        let bx0 = c10x + fx * 0.09
+                        let by0 = c10y + fy * 0.09
+                        let bx1 = bx0 + ex * prog
+                        let by1 = by0 + ey * prog
+                        let trk_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.45)) }
+                        let bar_st = ui.canvas.StrokeStyle { width: 3.0, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(74u8, 222u8, 128u8, 0.96)) }
+                        c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx0 + ex, by0 + ey), trk_st)
+                        c.line(ui.canvas.Pt.new(bx0, by0), ui.canvas.Pt.new(bx1, by1), bar_st)
+                    }
+                }
+            }
+
+            let (cue_col, cue_txt) = scan_overlay_cue(s, p)
+            v.col("cue_layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(14.0) }) { mut v =>
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(10u8, 10u8, 12u8, 0.80))
+                    corners: .Capsule
+                    pad: ui.Insets.xy(14.0, 7.0)
+                })
+                v.row("cue_pill", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, style: pill_st }) { mut v =>
+                    v.describe_live_polite()
+                    let d_st = v.style(ui.Style { bg: .Some(cue_col), corners: .Circle })
+                    v.rect("cd", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
+                    let ct = st_text(mut v, ui.Color.srgb(245u8, 245u8, 247u8, 1.0), 12.5, ui.FACE_MEDIUM)
+                    v.text("ct", cue_txt, ct)
+                }
+            }
+        } else {
+            let msg_pad = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+            v.col("no_cam", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0, style: msg_pad }) { mut v =>
+                draw_icon(mut v, "nc_ic", s.icons, IC_CAMERA, .Muted, 34.0)
+                let title = match s.cam_permission {
+                    .Denied => "Camera permission required"
+                    .PermanentlyDenied => "Camera access blocked"
+                    .Unavailable => "No camera available"
+                    _ => if s.cam_error.is_empty() { "Starting camera..." } else { "Camera unavailable" }
+                }
+                let detail = match s.cam_permission {
+                    .Denied => "Allow camera access to scan your cube automatically."
+                    .PermanentlyDenied => "Enable camera permission in system settings, or enter colors manually."
+                    _ => s.cam_error.clone()
+                }
+                let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                v.text("nc_t", title, ts)
+                v.describe_heading()
+                if !detail.is_empty() {
+                    let ds = v.style(ui.Style { color: .Some(p.subtle), font: font_sans(12.5, ui.FACE_REGULAR), text_align: .Some(.Center) })
+                    v.text_box("nc_d", detail, .Hug, .Hug, ds)
+                }
+                let narrow_err = cam_w < 460.0
+                if narrow_err {
+                    v.col("nc_btns_c", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        draw_cam_recovery_primary(mut v, s, btn_h, p)
+                        v.row("nc_sec_r", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            secondary_btn(mut v, "nc_m", s.icons, IC_SLIDERS, "Manual", btn_h, p, .OpenReviewFix)
+                            secondary_btn(mut v, "nc_s", s.icons, IC_SHUFFLE, "Scramble", btn_h, p, .LoadSampleScramble)
+                        }
+                    }
+                } else {
+                    v.row("nc_btns", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        draw_cam_recovery_primary(mut v, s, btn_h, p)
+                        secondary_btn(mut v, "nc_m", s.icons, IC_SLIDERS, "Manual", btn_h, p, .OpenReviewFix)
+                        accent_btn(mut v, "nc_s", s.icons, IC_SHUFFLE, "Try Scramble", btn_h, p, .LoadSampleScramble)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_cam_recovery_primary(mut v: ui.View<Msg>, s: AppState, btn_h: f32, p: Palette) {
+    match s.cam_permission {
+        .Denied => accent_btn(mut v, "nc_perm", s.icons, IC_CAMERA, "Allow Camera", btn_h, p, .RequestCameraPermission)
+        .PermanentlyDenied => accent_btn(mut v, "nc_set", s.icons, IC_SLIDERS, "Open Settings", btn_h, p, .OpenAppSettings)
+        _ => secondary_btn(mut v, "nc_r", s.icons, IC_REFRESH, "Retry", btn_h, p, .RetryCamera)
+    }
+}
+
+priv fn draw_scan_dock(mut v: ui.View<Msg>, s: AppState, touch: bool, axis: DockAxis, p: Palette) {
+    let vertical = axis is .Vertical
+    let btn_sz = ctl_size(touch)
+    let dh = dock_height(touch)
+    let dock_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        radius: 16.0
+        pad: ui.Insets.all(6.0)
+    })
+    let show_mirror = !touch || (s.cameras.len() > s.active_cam && !(s.cameras[s.active_cam].facing is .Back))
+    let sep_st = v.style(ui.Style { bg: .Some(p.divider) })
+
+    if vertical {
+        v.col("scan_dock_v", ui.Box { w: .Fixed { pt: dh }, h: .Hug, align: .Center, gap: 4.0, style: dock_st }) { mut v =>
+            if s.can_torch {
+                icon_toggle_btn(mut v, "torch", s.icons, if s.torch_on { IC_ZAP } else { IC_ZAP_OFF }, s.torch_on, btn_sz, if s.torch_on { "Turn torch off" } else { "Turn torch on" }, p, .ToggleTorch)
+            }
+            if s.cameras.len() > 1u64 {
+                icon_btn(mut v, "c_sw", s.icons, IC_SWITCH_CAMERA, false, btn_sz, "Switch camera", p, .CycleCamera)
+            }
+            if show_mirror {
+                icon_toggle_btn(mut v, "mir", s.icons, IC_FLIP_H, s.mirror_cam, btn_sz, "Mirror preview", p, .ToggleMirror)
+            }
+            v.col("sep_w", ui.Box { w: .Fixed { pt: btn_sz }, h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                v.rect("sep", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 1.0 }, style: sep_st })
+            }
+            icon_btn(mut v, "edit", s.icons, IC_SLIDERS, false, btn_sz, "Edit stickers manually", p, .OpenReviewFix)
+            icon_btn(mut v, "clr", s.icons, IC_TRASH, false, btn_sz, "Clear scanned sides", p, .ClearScan)
+        }
+    } else {
+        v.row("scan_dock", ui.Box { w: .Hug, h: .Fixed { pt: dh }, align: .Center, gap: 4.0, style: dock_st }) { mut v =>
+            if s.can_torch {
+                icon_toggle_btn(mut v, "torch", s.icons, if s.torch_on { IC_ZAP } else { IC_ZAP_OFF }, s.torch_on, btn_sz, if s.torch_on { "Turn torch off" } else { "Turn torch on" }, p, .ToggleTorch)
+            }
+            if s.cameras.len() > 1u64 {
+                if touch {
+                    icon_btn(mut v, "c_sw", s.icons, IC_SWITCH_CAMERA, false, btn_sz, "Switch camera", p, .CycleCamera)
+                } else {
+                    let short = short_camera_label(s.cameras[s.active_cam], s.active_cam, s.cameras.len())
+                    secondary_btn(mut v, "c_sw", s.icons, IC_CAMERA, short, btn_sz, p, .CycleCamera)
+                }
+            }
+            if show_mirror {
+                icon_toggle_btn(mut v, "mir", s.icons, IC_FLIP_H, s.mirror_cam, btn_sz, "Mirror preview", p, .ToggleMirror)
+            }
+            // Symmetric 6px gap on each side of divider: gap(4) + pad_x(2) = 6px!
+            v.row("sep_w", ui.Box { w: .Hug, h: .Fixed { pt: btn_sz }, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: sep_st })
+            }
+            icon_btn(mut v, "edit", s.icons, IC_SLIDERS, false, btn_sz, "Edit stickers manually", p, .OpenReviewFix)
+            icon_btn(mut v, "clr", s.icons, IC_TRASH, false, btn_sz, "Clear scanned sides", p, .ClearScan)
+        }
+    }
+}
+
+priv fn draw_scan_capturing(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, vp_w: f32, body_h: f32, p: Palette) {
+    let touch = s.is_touch_layout(lc)
+    let aspect = if s.cam_w > 0u64 && s.cam_h > 0u64 { s.cam_h.to_f32() / s.cam_w.to_f32() } else { 0.5625 }
+
+    if lc is .MobileLandscape {
+        let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
+        let avail_w = if vp_w > 120.0 { vp_w - 100.0 } else { 240.0 }
+        let avail_h = if body_h > 90.0 { body_h - 68.0 } else { 200.0 }
+        let (cam_w, cam_h) = fit_aspect(avail_w, avail_h, aspect, 680.0)
+        v.row("scan_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
+            v.col("sl_left", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                draw_scan_progress_strip(mut v, s, touch, p)
+                draw_scan_camera_frame(mut v, s, cam_w, cam_h, touch, p)
+            }
+            draw_scan_dock(mut v, s, touch, .Vertical, p)
+        }
+        return
+    }
+
+    let pad_x: f32 = if lc is .MobilePortrait { 12.0 } else { 24.0 }
+    let pad_y: f32 = if lc is .MobilePortrait { 8.0 } else { 16.0 }
+    let chrome_h: f32 = if touch { 136.0 } else { 140.0 }
+    let avail_w = if vp_w > pad_x * 2.0 + 160.0 { vp_w - pad_x * 2.0 } else { 300.0 }
+    let avail_h = if body_h > chrome_h + 160.0 { body_h - chrome_h } else { 200.0 }
+    let (cam_w, cam_h) = fit_aspect(avail_w, avail_h, aspect, 1080.0)
+
+    let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(pad_x, pad_y) })
+    v.col("scan_main", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: pad_st }) { mut v =>
+        draw_scan_progress_strip(mut v, s, touch, p)
+        draw_scan_camera_frame(mut v, s, cam_w, cam_h, touch, p)
+        draw_scan_dock(mut v, s, touch, .Horizontal, p)
+    }
+}
+
+priv fn fit_aspect(avail_w: f32, avail_h: f32, aspect: f32, cap_w: f32) -> (f32, f32) {
+    let max_w = if avail_w > cap_w { cap_w } else { avail_w }
+    if max_w * aspect <= avail_h {
+        (max_w, max_w * aspect)
+    } else {
+        let h_fit = if avail_h < 180.0 { 180.0 } else { avail_h }
+        let w_fit = h_fit / aspect
+        if w_fit > max_w { (max_w, max_w * aspect) } else { (w_fit, h_fit) }
+    }
+}
+
+/// Phase 2 (Auto-shown on completion): Seamless 3D spin transition into Solve.
+priv fn draw_scan_revealing(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
+    let eff_dark = s.is_dark()
+    let raw = if body_h - 100.0 < vp_w - 48.0 { body_h - 100.0 } else { vp_w - 48.0 }
+    let cube_sz = if raw > 460.0 { 460.0 } else if raw < 220.0 { 220.0 } else { raw }
     v.col("reveal", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
-        draw_cube3d_floating(mut v, "rev_3d", s.facelets, cube_sz, cube_sz, bloodcube.render.Cube3dParams {
-            yaw: s.yaw
-            pitch: s.pitch
-            dark_theme: s.dark
-        })
+        draw_cube3d_floating(mut v, "rev_3d", s.facelets, cube_sz, cube_sz, cube3d_params(CubeFrameArgs { yaw: s.yaw, pitch: s.pitch, dark_theme: eff_dark }))
         v.row("rev_ok", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.describe_live_polite()
             draw_icon(mut v, "rk", s.icons, IC_CHECK, .Success, 18.0)
             let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
             v.text("rt", "Cube verified · Solving...", ts)
+            v.describe_heading()
         }
     }
 }
 
-/// Phase 2b (Manual Sticker Editor — opened only via Sliders icon): Centered 2D Net + Top-Left Back.
-priv fn draw_scan_review_fix(mut v: ui.View<Msg>, s: AppState, p: Palette) {
+priv fn validation_message(val: bloodcube.cube.Validation, has_auto_fix: bool) -> str {
+    let base = match val {
+        .Valid { .. } => ""
+        .BadCenters { detail } => detail.clone()
+        .BadColorCount { detail, .. } => detail.clone()
+        .BadCornerPiece { detail, .. } => detail.clone()
+        .BadEdgePiece { detail, .. } => detail.clone()
+        .CornerTwistParity { detail } => detail.clone()
+        .EdgeFlipParity { detail } => detail.clone()
+        .SwapParity { detail } => detail.clone()
+    }
+    if base.is_empty() {
+        ""
+    } else if !has_auto_fix && base.contains("or Auto-Fix") {
+        "Check color counts — tap a color below to paint mismatched stickers."
+    } else {
+        base
+    }
+}
+
+/// Phase 2b (Manual Sticker Editor): Large single-face 3x3 editor on MobilePortrait, 4x3 net on wider layouts.
+priv fn draw_scan_review_fix(mut v: ui.View<Msg>, s: AppState, lc: LayoutClass, vp_w: f32, body_h: f32, p: Palette) {
+    let touch = s.is_touch_layout(lc)
+    let btn_h = ctl_size(touch)
     let val = bloodcube.cube.validate_facelets(s.facelets)
-    v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 20.0, pad: ui.Insets.all(24.0) }) { mut v =>
+    let can_autofix = !val.is_valid() && (bloodcube.cube.suggest_fix(s.facelets) is .Some(_))
+    let err_txt = validation_message(val, can_autofix)
+
+    let pad_pt: f32 = if lc is .MobilePortrait { 14.0 } else if lc is .MobileLandscape { 10.0 } else { 24.0 }
+    let gap_pt: f32 = if lc is .MobileLandscape { 10.0 } else { 16.0 }
+    v.col("fix_view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: gap_pt, pad: ui.Insets.all(pad_pt) }) { mut v =>
+        if !(lc is .MobilePortrait) {
+            let hs = st_text(mut v, p.text, 16.0, ui.FACE_SEMIBOLD)
+            v.text("fix_h", "Sticker Editor", hs)
+            v.describe_heading()
+        }
         if !val.is_valid() {
-            let es = st_text(mut v, p.warn_ink, 13.0, ui.FACE_MEDIUM)
-            v.text("fix_err", "Tap a color below to fix any mismatched sticker, or tap Auto-Fix", es)
+            let es = v.style(ui.Style { color: .Some(p.warn_ink), font: font_sans(13.0, ui.FACE_MEDIUM), text_align: .Some(.Center) })
+            v.text_box("fix_err", err_txt, .Fill, .Hug, es)
+            v.describe_live_polite()
         }
 
-        let cell: f32 = 30.0
-        let face_w = cell * 3.0 + 4.0
-        v.col("net", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-            v.row("nt", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                v.spacer("su", .Fixed { pt: face_w }, .Fixed { pt: 1.0 })
-                draw_fix_face(mut v, "fu", 0u8, s.facelets, cell, p)
+        if lc is .MobilePortrait {
+            // MobilePortrait: 6 large 48dp face selector tabs + generous 68dp 3x3 editable grid!
+            let face_order: [u8; 6] = [0u8, 4u8, 2u8, 1u8, 5u8, 3u8]
+            let sel_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
+            v.row("f_tabs", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: sel_st }) { mut v =>
+                for f in face_order {
+                    let active = s.fix_face == f
+                    let f_st = v.style(ui.Style {
+                        bg: if active { .Some(p.raised) } else { .None }
+                        hover_bg: .Some(p.pressed)
+                        radius: 10.0
+                    })
+                    v.row_ix(f.to_u64(), ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 4.0, style: f_st }) { mut v =>
+                        v.on_click(.SelectFixFace(f))
+                        v.describe_label(bloodcube.cube.face_name(f))
+                        v.describe_radio(active)
+                        let dot_st = v.style(ui.Style { bg: .Some(bloodcube.render.sticker_color(f)), corners: .Circle })
+                        v.rect("fd", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+                        let ls = st_mono(mut v, if active { p.text } else { p.subtle }, 12.0)
+                        v.text("fl", bloodcube.cube.face_letter(f), ls)
+                    }
+                }
             }
-            v.row("nm", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                draw_fix_face(mut v, "fl", 4u8, s.facelets, cell, p)
-                draw_fix_face(mut v, "ff", 2u8, s.facelets, cell, p)
-                draw_fix_face(mut v, "fr", 1u8, s.facelets, cell, p)
-                draw_fix_face(mut v, "fb", 5u8, s.facelets, cell, p)
-            }
-            v.row("nb", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                v.spacer("sd", .Fixed { pt: face_w }, .Fixed { pt: 1.0 })
-                draw_fix_face(mut v, "fd", 3u8, s.facelets, cell, p)
+            let max_cell = (vp_w - 64.0) / 3.0
+            let cell = if max_cell > 72.0 { 72.0 } else if max_cell < 56.0 { 56.0 } else { max_cell }
+            draw_fix_face(mut v, "fm", s.fix_face, s.facelets, cell, 6.0, 10.0, p)
+        } else {
+            // Desktop, Compact & MobileLandscape: dynamic-fit 4x3 flat cross net (zero overflow!)
+            let avail_w = if vp_w > 72.0 { vp_w - 72.0 } else { 320.0 }
+            let avail_h = if body_h > 220.0 { body_h - 200.0 } else { 180.0 }
+            let cw = (avail_w - 40.0) / 12.0
+            let ch = (avail_h - 32.0) / 9.0
+            let raw_c = if cw < ch { cw } else { ch }
+            let cell = if raw_c > 30.0 { 30.0 } else if raw_c < 20.0 { 20.0 } else { raw_c }
+            let face_w = cell * 3.0 + 4.0
+            v.col("net", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("nt", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.spacer("su", .Fixed { pt: face_w }, .Fixed { pt: 1.0 })
+                    draw_fix_face(mut v, "fu", 0u8, s.facelets, cell, 2.0, 5.0, p)
+                }
+                v.row("nm", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    draw_fix_face(mut v, "fl", 4u8, s.facelets, cell, 2.0, 5.0, p)
+                    draw_fix_face(mut v, "ff", 2u8, s.facelets, cell, 2.0, 5.0, p)
+                    draw_fix_face(mut v, "fr", 1u8, s.facelets, cell, 2.0, 5.0, p)
+                    draw_fix_face(mut v, "fb", 5u8, s.facelets, cell, 2.0, 5.0, p)
+                }
+                v.row("nb", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.spacer("sd", .Fixed { pt: face_w }, .Fixed { pt: 1.0 })
+                    draw_fix_face(mut v, "fd", 3u8, s.facelets, cell, 2.0, 5.0, p)
+                }
             }
         }
 
+        let sw_sz = ctl_size(touch)
         let sw_bar = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
-        v.row("sw_bar", ui.Box { w: .Hug, h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0, style: sw_bar }) { mut v =>
+        v.row("sw_bar", ui.Box { w: .Hug, h: .Fixed { pt: sw_sz + 12.0 }, align: .Center, gap: if touch { 4.0 } else { 6.0 }, style: sw_bar }) { mut v =>
             for c in 0..6u8 {
                 let sel = s.paint_color == c
                 let ring_st = v.style(ui.Style {
                     bg: .Some(if sel { p.pressed } else { p.surface })
                     hover_bg: .Some(p.raised)
-                    corners: .Circle
+                    radius: 10.0
                 })
-                v.row_ix(c.to_u64(), ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+                v.row_ix(c.to_u64(), ui.Box { w: .Fixed { pt: sw_sz }, h: .Fixed { pt: sw_sz }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
                     v.on_click(.SelectPaintColor(c))
+                    v.describe_label("Paint color ${bloodcube.cube.color_name(c)}")
+                    v.describe_radio(sel)
                     let d_st = v.style(ui.Style { bg: .Some(bloodcube.render.sticker_color(c)), corners: .Circle })
-                    v.rect("d", ui.Box { w: .Fixed { pt: if sel { 22.0 } else { 18.0 } }, h: .Fixed { pt: if sel { 22.0 } else { 18.0 } }, style: d_st })
+                    let r_sz: f32 = if sel { 24.0 } else { 18.0 }
+                    v.rect("d", ui.Box { w: .Fixed { pt: r_sz }, h: .Fixed { pt: r_sz }, style: d_st })
                 }
             }
         }
 
         v.row("fix_acts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-            secondary_btn(mut v, "rescan", s.icons, IC_REFRESH, "Re-scan", p, .ClearScan)
+            secondary_btn(mut v, "rescan", s.icons, IC_REFRESH, "Re-scan", btn_h, p, .ClearScan)
             if val.is_valid() {
-                accent_btn(mut v, "go", s.icons, IC_ARROW_RIGHT, if s.facelets.is_solved() { "View" } else { "Solve" }, p, .ProceedToSolve)
-            } else if bloodcube.cube.suggest_fix(s.facelets) is .Some(_) {
-                accent_btn(mut v, "auto", s.icons, IC_WAND, "Auto-Fix", p, .ApplySmartFix)
+                accent_btn(mut v, "go", s.icons, IC_ARROW_RIGHT, if s.facelets.is_solved() { "View" } else { "Solve" }, btn_h, p, .ProceedToSolve)
+            } else if can_autofix {
+                accent_btn(mut v, "auto", s.icons, IC_WAND, "Auto-Fix", btn_h, p, .ApplySmartFix)
             }
         }
     }
 }
 
-priv fn draw_fix_face(mut v: ui.View<Msg>, key: str, face: u8, fc: bloodcube.cube.FaceletCube, cell: f32, p: Palette) {
+priv fn draw_fix_face(
+    mut v: ui.View<Msg>,
+    key: str,
+    face: u8,
+    fc: bloodcube.cube.FaceletCube,
+    cell: f32,
+    gap: f32,
+    rad: f32,
+    p: Palette,
+) {
     let base = face.to_u64() * 9u64
-    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+    let fname = bloodcube.cube.face_letter(face)
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap }) { mut v =>
         for r in 0..3u64 {
-            v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap }) { mut v =>
                 for c in 0..3u64 {
                     let idx = base + r * 3u64 + c
                     let is_center = (r == 1u64 && c == 1u64)
@@ -357,15 +616,16 @@ priv fn draw_fix_face(mut v: ui.View<Msg>, key: str, face: u8, fc: bloodcube.cub
                     let tile_st = v.style(ui.Style {
                         bg: .Some(fill)
                         hover_bg: .Some(ui.Color.over_srgb(fill, p.text, 0.16))
-                        radius: 5.0
+                        radius: rad
                     })
                     v.row_ix(c, ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: cell }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
                         if !is_center {
                             v.on_click(.PaintSticker(idx))
+                            v.describe_label("${fname} sticker row ${r + 1u64} col ${c + 1u64}, ${bloodcube.cube.color_name(col_id)}")
                         } else {
                             let ink = bloodcube.render.sticker_ink(col_id)
-                            let ls = st_mono(mut v, ink, 11.0)
-                            v.text("c", bloodcube.cube.face_letter(face), ls)
+                            let ls = st_mono(mut v, ink, if cell >= 56.0 { 16.0 } else { 11.0 })
+                            v.text("c", fname, ls)
                         }
                     }
                 }

@@ -1,12 +1,27 @@
 namespace bloodcube.vision
 
-// ILLUMINATION-INVARIANT RUBIK'S CUBE COLOR SCIENCE (CIELAB + HUE CHROMATICITY)
-// Pure, zero-bloat color primitives shared by the native-res AR detector and
-// the self-verifying global reconstructor:
-// - sRGB -> D65 CIE L*a*b* and HSV conversion
-// - Illumination-invariant hue-weighted distance (immune to tilt shadows & lamps)
-// - Glare/shadow trimmed 5x5 patch sampling over arbitrary 3x3 affine quads
-// - Exact SPFA Min-Cost Max-Flow 48 -> 6x8 balanced sticker assignment
+// ILLUMINATION-INVARIANT RUBIK'S CUBE COLOR SCIENCE & PROJECTIVE SAMPLING
+// Pure, zero-alloc color and geometry primitives shared by the native-res AR
+// detector and the self-verifying global reconstructor:
+// - sRGB -> D65 CIE L*a*b* with optional Bradford 3x3 chromatic adaptation (`WhiteBalance`)
+// - Exact Sharma-2005 CIEDE2000 (`ciede2000`, `cube_color_dist`) + smooth `center_match_dist`
+// - 8-DOF planar homography (`Homography.from_quad`, `.project`) + glare-trimmed IQR core sampling
+//   with per-sticker confidence variance (`conf`, `glare_mask`, `min_conf`) and 5-pt seam probing
+// - Zero-alloc confidence-weighted SPFA Min-Cost Max-Flow 48 -> 6x8 sticker assignment
+
+const RAD_PER_DEG: f64 = 0.01745329251994329577
+const DEG_PER_RAD: f64 = 57.2957795130823208768
+const POW25_7: f64 = 6103515625.0
+
+// D65 reference white in CIE XYZ (Y = 1.0)
+const D65_X: f64 = 0.95047
+const D65_Y: f64 = 1.00000
+const D65_Z: f64 = 1.08883
+
+// Bradford cone-response whitepoint for D65: M_B * [D65_X, D65_Y, D65_Z]^T
+const D65_LMS_L: f64 = 0.941304141
+const D65_LMS_M: f64 = 1.040417471
+const D65_LMS_S: f64 = 1.089532651
 
 @derive(Copy, Eq)
 pub struct Rgb8 {
@@ -29,52 +44,362 @@ pub struct Hsv {
     pub v: f32 = 0.0 // 0..1
 }
 
+/// Adaptive scene white-balance state (linear RGB gains + estimated illuminant CCT).
+/// Neutral identity (`r=g=b=1.0, valid=false`) leaves D65 conversions untouched.
+@derive(Copy)
+pub struct WhiteBalance {
+    pub r_gain: f32 = 1.0
+    pub g_gain: f32 = 1.0
+    pub b_gain: f32 = 1.0
+    pub valid: bool = false
+    pub cct_kelvin: f32 = 6500.0
+}
+
+/// 8-DOF planar homography mapping canonical face coordinates `(u, v) in [0, 1]^2`
+/// to camera image pixel coordinates `(x, y)`. Row-major `3x3` matrix with `h[8] == 1.0`.
+@derive(Copy)
+pub struct Homography {
+    pub h: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    pub is_projective: bool = false
+}
+
 /// Complete live reading of a detected 3x3 Rubik's cube face.
 pub struct FaceReading {
     pub rgb: [Rgb8; 9] = [Rgb8 {}; 9]
     pub lab: [Lab; 9] = [Lab {}; 9]
     pub colors: [u8; 9] = [0u8; 9] // Predicted canonical color 0..5 for live overlay
     pub valid: bool = false
+    pub conf: [f32; 9] = [1.0; 9]  // Per-sticker confidence 0..1 (penalizes glare/blur/border)
+    pub glare_mask: u16 = 0u16     // Bit `i` set when sticker `i` has >25% specular highlight
+    pub min_conf: f32 = 1.0
 }
 
-/// Result of sampling a 3x3 affine quad directly on a full-res RGBA8 camera frame.
+/// Result of sampling a 3x3 quad directly on a full-res RGBA8 camera frame.
 pub struct QuadSample {
     pub reading: FaceReading = FaceReading {}
     pub quality: f32 = 0.0
     pub is_cube_face: bool = false
 }
 
-priv fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 }
-    else { std.f64.pow(((c.to_f64() + 0.055) / 1.055), 2.4).to_f32() }
+@inline
+priv fn abs_f32_c(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+@inline
+priv fn abs_f64_c(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+@inline
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-priv fn lab_f(t: f32) -> f32 {
-    if t > 0.008856 { std.f64.cbrt(t.to_f64()).to_f32() }
-    else { 7.787 * t + (16.0 / 116.0) }
+@inline
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
 }
 
 priv fn sqrt_c(v: f32) -> f32 {
     if v <= 0.0 { 0.0 } else { std.f64.sqrt(v.to_f64()).to_f32() }
 }
 
-pub fn rgb_to_lab(c: Rgb8) -> Lab {
-    let r = srgb_to_linear(c.r.to_f32() / 255.0)
-    let g = srgb_to_linear(c.g.to_f32() / 255.0)
-    let b = srgb_to_linear(c.b.to_f32() / 255.0)
+priv fn sqrt_f64(v: f64) -> f64 {
+    if v <= 0.0 { 0.0 } else { std.f64.sqrt(v) }
+}
 
-    let x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047
-    let y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000
-    let z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883
+/// Un-mirror all 3x3 fields of a `FaceReading` horizontally when selfie preview mirroring is active.
+pub fn FaceReading.unmirror(r: FaceReading, mirrored: bool) -> FaceReading {
+    if !mirrored { return r }
+    let out = r
+    let new_mask: u16 = 0u16
+    for row in 0..3u64 {
+        for col in 0..3u64 {
+            let dst = row * 3u64 + col
+            let src = row * 3u64 + (2u64 - col)
+            out.rgb[dst] = r.rgb[src]
+            out.lab[dst] = r.lab[src]
+            out.colors[dst] = r.colors[src]
+            out.conf[dst] = r.conf[src]
+            if ((r.glare_mask >> src.to_u16()) & 1u16) != 0u16 {
+                new_mask = new_mask | (1u16 << dst.to_u16())
+            }
+        }
+    }
+    out.glare_mask = new_mask
+    out
+}
 
-    let fx = lab_f(x)
-    let fy = lab_f(y)
-    let fz = lab_f(z)
+/// Closed-form Heckbert square-to-quad homography mapping:
+///   `(0,0) -> (c00x, c00y)`, `(1,0) -> (c01x, c01y)`,
+///   `(1,1) -> (c11x, c11y)`, `(0,1) -> (c10x, c10y)`.
+/// Gracefully falls back to exact affine when the quad is a parallelogram or ill-conditioned.
+pub fn Homography.from_quad(
+    c00x: f32, c00y: f32,
+    c01x: f32, c01y: f32,
+    c11x: f32, c11y: f32,
+    c10x: f32, c10y: f32,
+) -> Homography {
+    let x0 = c00x.to_f64(); let y0 = c00y.to_f64()
+    let x1 = c01x.to_f64(); let y1 = c01y.to_f64()
+    let x2 = c11x.to_f64(); let y2 = c11y.to_f64()
+    let x3 = c10x.to_f64(); let y3 = c10y.to_f64()
 
+    let dx1 = x1 - x2; let dx2 = x3 - x2; let dx3 = x0 - x1 + x2 - x3
+    let dy1 = y1 - y2; let dy2 = y3 - y2; let dy3 = y0 - y1 + y2 - y3
+    let det = dx1 * dy2 - dx2 * dy1
+
+    if (abs_f64_c(dx3) < 1e-5 && abs_f64_c(dy3) < 1e-5) || abs_f64_c(det) < 1e-6 {
+        return Homography {
+            h: [
+                (x1 - x0).to_f32(), (x3 - x0).to_f32(), x0.to_f32(),
+                (y1 - y0).to_f32(), (y3 - y0).to_f32(), y0.to_f32(),
+                0.0, 0.0, 1.0,
+            ]
+            is_projective: false
+        }
+    }
+
+    let g = (dx3 * dy2 - dx2 * dy3) / det
+    let hh = (dx1 * dy3 - dx3 * dy1) / det
+    // Guard against extreme/inverted perspective singularities
+    if abs_f64_c(g) + abs_f64_c(hh) > 0.85 || (1.0 + g) <= 0.15 || (1.0 + hh) <= 0.15 || (1.0 + g + hh) <= 0.15 {
+        return Homography {
+            h: [
+                (x1 - x0).to_f32(), (x3 - x0).to_f32(), x0.to_f32(),
+                (y1 - y0).to_f32(), (y3 - y0).to_f32(), y0.to_f32(),
+                0.0, 0.0, 1.0,
+            ]
+            is_projective: false
+        }
+    }
+
+    let a = x1 - x0 + g * x1
+    let b = x3 - x0 + hh * x3
+    let d = y1 - y0 + g * y1
+    let e = y3 - y0 + hh * y3
+    let is_proj = (abs_f64_c(g) + abs_f64_c(hh)) > 0.002
+
+    Homography {
+        h: [
+            a.to_f32(), b.to_f32(), x0.to_f32(),
+            d.to_f32(), e.to_f32(), y0.to_f32(),
+            g.to_f32(), hh.to_f32(), 1.0,
+        ]
+        is_projective: is_proj
+    }
+}
+
+/// Project canonical face coordinates `(u, v) in [0, 1]^2` into camera image coordinates `(x, y)`.
+@inline
+pub fn Homography.project(hm: Homography, u: f32, v: f32) -> (f32, f32) {
+    let w = hm.h[6u64] * u + hm.h[7u64] * v + hm.h[8u64]
+    if abs_f32_c(w) < 1e-6 {
+        return (hm.h[2u64], hm.h[5u64])
+    }
+    let inv_w = 1.0 / w
+    let x = (hm.h[0u64] * u + hm.h[1u64] * v + hm.h[2u64]) * inv_w
+    let y = (hm.h[3u64] * u + hm.h[4u64] * v + hm.h[5u64]) * inv_w
+    (x, y)
+}
+
+priv fn srgb_to_linear_f64(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 }
+    else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn lab_f_f64(t: f64) -> f64 {
+    if t > 0.008856 { std.f64.cbrt(t) }
+    else { 7.787 * t + (16.0 / 116.0) }
+}
+
+priv fn lab_f_inv_f64(f: f64) -> f64 {
+    let f3 = f * f * f
+    if f3 > 0.008856 { f3 } else { (f - (16.0 / 116.0)) / 7.787 }
+}
+
+priv fn xyz_to_lab_d65(x: f64, y: f64, z: f64) -> Lab {
+    let fx = lab_f_f64(x / D65_X)
+    let fy = lab_f_f64(y / D65_Y)
+    let fz = lab_f_f64(z / D65_Z)
     Lab {
-        l: 116.0 * fy - 16.0
-        a: 500.0 * (fx - fy)
-        b: 200.0 * (fy - fz)
+        l: (116.0 * fy - 16.0).to_f32()
+        a: (500.0 * (fx - fy)).to_f32()
+        b: (200.0 * (fy - fz)).to_f32()
+    }
+}
+
+priv fn lab_d65_to_xyz(lab: Lab) -> (f64, f64, f64) {
+    let fy = (lab.l.to_f64() + 16.0) / 116.0
+    let fx = fy + lab.a.to_f64() / 500.0
+    let fz = fy - lab.b.to_f64() / 200.0
+    (lab_f_inv_f64(fx) * D65_X, lab_f_inv_f64(fy) * D65_Y, lab_f_inv_f64(fz) * D65_Z)
+}
+
+/// Apply 3x3 Bradford chromatic adaptation from `wb`'s estimated illuminant to D65 in CIE XYZ.
+priv fn bradford_adapt_xyz(x: f64, y: f64, z: f64, wb: WhiteBalance) -> (f64, f64, f64) {
+    if !wb.valid { return (x, y, z) }
+    let rg = clamp_f64(wb.r_gain.to_f64(), 0.38, 3.60)
+    let gg = clamp_f64(wb.g_gain.to_f64(), 0.38, 3.60)
+    let bg = clamp_f64(wb.b_gain.to_f64(), 0.38, 3.60)
+    // Scene white linear RGB corresponding to D65 unit white after gain multiplication
+    let wr = 1.0 / rg
+    let wg = 1.0 / gg
+    let wb_c = 1.0 / bg
+
+    let wx_raw = wr * 0.4124564 + wg * 0.3575761 + wb_c * 0.1804375
+    let wy_raw = wr * 0.2126729 + wg * 0.7151522 + wb_c * 0.0721750
+    let wz_raw = wr * 0.0193339 + wg * 0.1191920 + wb_c * 0.9503041
+    if wy_raw <= 1e-6 { return (x, y, z) }
+
+    let wx = wx_raw / wy_raw
+    let wy = 1.0
+    let wz = wz_raw / wy_raw
+
+    let src_l =  0.8951000 * wx + 0.2664000 * wy - 0.1614000 * wz
+    let src_m = -0.7502000 * wx + 1.7135000 * wy + 0.0367000 * wz
+    let src_s =  0.0389000 * wx - 0.0685000 * wy + 1.0296000 * wz
+    if src_l <= 1e-5 || src_m <= 1e-5 || src_s <= 1e-5 { return (x, y, z) }
+
+    let gl = clamp_f64(D65_LMS_L / src_l, 0.35, 3.80)
+    let gm = clamp_f64(D65_LMS_M / src_m, 0.35, 3.80)
+    let gs = clamp_f64(D65_LMS_S / src_s, 0.35, 3.80)
+
+    let cl = ( 0.8951000 * x + 0.2664000 * y - 0.1614000 * z) * gl
+    let cm = (-0.7502000 * x + 1.7135000 * y + 0.0367000 * z) * gm
+    let cs = ( 0.0389000 * x - 0.0685000 * y + 1.0296000 * z) * gs
+
+    let ox =  0.9869929 * cl - 0.1470543 * cm + 0.1599627 * cs
+    let oy =  0.4323053 * cl + 0.5183603 * cm + 0.0492912 * cs
+    let oz = -0.0085287 * cl + 0.0400428 * cm + 0.9684867 * cs
+    (if ox < 0.0 { 0.0 } else { ox }, if oy < 0.0 { 0.0 } else { oy }, if oz < 0.0 { 0.0 } else { oz })
+}
+
+priv fn estimate_cct_from_xyz(x: f64, y: f64, z: f64) -> f32 {
+    let s = x + y + z
+    if s <= 1e-6 { return 6500.0 }
+    let cx = x / s
+    let cy = y / s
+    let denom = 0.1858 - cy
+    if abs_f64_c(denom) < 1e-4 { return 6500.0 }
+    let n = (cx - 0.3320) / denom
+    let cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33
+    clamp_f64(cct, 2000.0, 12000.0).to_f32()
+}
+
+pub fn rgb_to_lab(c: Rgb8) -> Lab {
+    let r = srgb_to_linear_f64(c.r.to_f64() / 255.0)
+    let g = srgb_to_linear_f64(c.g.to_f64() / 255.0)
+    let b = srgb_to_linear_f64(c.b.to_f64() / 255.0)
+    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750
+    let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041
+    xyz_to_lab_d65(x, y, z)
+}
+
+/// Convert sRGB `Rgb8` to D65 CIELAB after applying Bradford chromatic adaptation for `wb`.
+pub fn rgb_to_lab_wb(c: Rgb8, wb: WhiteBalance) -> Lab {
+    let r = srgb_to_linear_f64(c.r.to_f64() / 255.0)
+    let g = srgb_to_linear_f64(c.g.to_f64() / 255.0)
+    let b = srgb_to_linear_f64(c.b.to_f64() / 255.0)
+    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750
+    let z = r * 0.0193339 + g * 0.1191920 + b * 0.9503041
+    let (ax, ay, az) = bradford_adapt_xyz(x, y, z, wb)
+    xyz_to_lab_d65(ax, ay, az)
+}
+
+/// Chromatically adapt an already-computed D65 `Lab` sample using `wb`.
+pub fn adapt_lab_wb(lab: Lab, wb: WhiteBalance) -> Lab {
+    if !wb.valid { return lab }
+    let (x, y, z) = lab_d65_to_xyz(lab)
+    let (ax, ay, az) = bradford_adapt_xyz(x, y, z, wb)
+    xyz_to_lab_d65(ax, ay, az)
+}
+
+/// Estimate scene `WhiteBalance` from the achromatic White center among 6 captured face centers.
+/// Picks the lowest lightness-normalized chroma (`C* / (L* + 18)`) among the brightest centers —
+/// robust from 2700K warm tungsten to 6500K+ cool daylight without per-face gray-world distortion.
+pub fn estimate_white_balance_from_centers(centers_rgb: [Rgb8; 6]) -> WhiteBalance {
+    let labs: [Lab; 6] = [Lab {}; 6]
+    let sats: [f32; 6] = [1e9; 6]
+    for i in 0..6u64 {
+        let lb = rgb_to_lab(centers_rgb[i])
+        labs[i] = lb
+        let ch = sqrt_c(lb.a * lb.a + lb.b * lb.b)
+        let den = if lb.l > 0.0 { lb.l + 18.0 } else { 18.0 }
+        sats[i] = ch / den
+    }
+    let best_i: u64 = 99u64
+    let best_score: f32 = 1e9
+    for i in 0..6u64 {
+        if labs[i].l < 38.0 { continue }
+        // Favor high lightness + low saturation (cleanly separates White from Yellow & dim neutrals)
+        let sc = sats[i] - (labs[i].l / 400.0)
+        if sc < best_score {
+            best_score = sc
+            best_i = i
+        }
+    }
+    if best_i >= 6u64 || sats[best_i] > 0.52 {
+        return WhiteBalance {}
+    }
+    let w_rgb = centers_rgb[best_i]
+    let lr = srgb_to_linear_f64(w_rgb.r.to_f64() / 255.0)
+    let lg = srgb_to_linear_f64(w_rgb.g.to_f64() / 255.0)
+    let lb = srgb_to_linear_f64(w_rgb.b.to_f64() / 255.0)
+    let lum = lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750
+    if lum < 0.03 || lr < 0.015 || lg < 0.015 || lb < 0.015 {
+        return WhiteBalance {}
+    }
+    let rg = clamp_f64(lum / lr, 0.38, 3.60).to_f32()
+    let gg = clamp_f64(lum / lg, 0.38, 3.60).to_f32()
+    let bg = clamp_f64(lum / lb, 0.38, 3.60).to_f32()
+    let wx = lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375
+    let wy = lum
+    let wz = lr * 0.0193339 + lg * 0.1191920 + lb * 0.9503041
+    WhiteBalance {
+        r_gain: rg
+        g_gain: gg
+        b_gain: bg
+        valid: true
+        cct_kelvin: estimate_cct_from_xyz(wx, wy, wz)
+    }
+}
+
+/// Estimate scene `WhiteBalance` directly from 6 captured center `Lab` values (used by reconstructor
+/// and `FaceEvidencePool` when operating strictly in CIELAB).
+pub fn estimate_white_balance_from_labs(centers_lab: [Lab; 6], count: u64) -> WhiteBalance {
+    let n = if count > 6u64 { 6u64 } else { count }
+    if n == 0u64 { return WhiteBalance {} }
+    let best_i: u64 = 99u64
+    let best_sat: f32 = 1e9
+    for i in 0..n {
+        let lb = centers_lab[i]
+        if lb.l < 42.0 { continue }
+        let ch = sqrt_c(lb.a * lb.a + lb.b * lb.b)
+        let sat = ch / (lb.l + 18.0)
+        // Prefer low saturation; require it's plausibly achromatic (even under 2700K tungsten sat ~0.31)
+        if sat < best_sat {
+            best_sat = sat
+            best_i = i
+        }
+    }
+    if best_i >= n || best_sat > 0.46 {
+        return WhiteBalance {}
+    }
+    let (wx, wy, wz) = lab_d65_to_xyz(centers_lab[best_i])
+    if wy < 0.03 { return WhiteBalance {} }
+    // Convert XYZ -> linear sRGB
+    let lr =  3.2404542 * wx - 1.5371385 * wy - 0.4985314 * wz
+    let lg = -0.9692660 * wx + 1.8760108 * wy + 0.0415560 * wz
+    let lb =  0.0556434 * wx - 0.2040259 * wy + 1.0572252 * wz
+    if lr < 0.015 || lg < 0.015 || lb < 0.015 { return WhiteBalance {} }
+    let lum = lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750
+    if lum < 0.03 { return WhiteBalance {} }
+    WhiteBalance {
+        r_gain: clamp_f64(lum / lr, 0.38, 3.60).to_f32()
+        g_gain: clamp_f64(lum / lg, 0.38, 3.60).to_f32()
+        b_gain: clamp_f64(lum / lb, 0.38, 3.60).to_f32()
+        valid: true
+        cct_kelvin: estimate_cct_from_xyz(wx, wy, wz)
     }
 }
 
@@ -99,10 +424,118 @@ pub fn rgb_to_hsv(c: Rgb8) -> Hsv {
     Hsv { h, s, v: mx }
 }
 
-/// Illumination-invariant perceptual color distance squared in CIELAB + chroma hue angle!
-/// - De-weights lightness (0.38) so shadows/tilt brightness shifts never split a color.
-/// - Adds strong chroma hue-angle penalty when both colors are chromatic -> cleanly separates
-///   Red vs Orange even under 40% brightness changes or warm indoor lamps!
+/// Exact Sharma-2005 CIEDE2000 perceptual color difference with parametric weights `(kl, kc, kh)`.
+/// Handles `C' = 0` achromatic poles and `0°/360°` hue wraparound cleanly with zero NaNs.
+pub fn ciede2000(p: Lab, q: Lab, kl: f32, kc: f32, kh: f32) -> f32 {
+    let l1 = p.l.to_f64(); let a1 = p.a.to_f64(); let b1 = p.b.to_f64()
+    let l2 = q.l.to_f64(); let a2 = q.a.to_f64(); let b2 = q.b.to_f64()
+
+    let c1 = sqrt_f64(a1 * a1 + b1 * b1)
+    let c2 = sqrt_f64(a2 * a2 + b2 * b2)
+    let c_bar = 0.5 * (c1 + c2)
+    let cb2 = c_bar * c_bar
+    let cb4 = cb2 * cb2
+    let cb7 = cb4 * cb2 * c_bar
+    let g = 0.5 * (1.0 - sqrt_f64(cb7 / (cb7 + POW25_7)))
+
+    let a1p = (1.0 + g) * a1
+    let a2p = (1.0 + g) * a2
+    let c1p = sqrt_f64(a1p * a1p + b1 * b1)
+    let c2p = sqrt_f64(a2p * a2p + b2 * b2)
+
+    let h1p = if c1p < 1e-7 {
+        0.0
+    } else {
+        let deg = std.f64.atan2(b1, a1p) * DEG_PER_RAD
+        if deg < 0.0 { deg + 360.0 } else { deg }
+    }
+    let h2p = if c2p < 1e-7 {
+        0.0
+    } else {
+        let deg = std.f64.atan2(b2, a2p) * DEG_PER_RAD
+        if deg < 0.0 { deg + 360.0 } else { deg }
+    }
+
+    let dlp = l2 - l1
+    let dcp = c2p - c1p
+
+    let c_prod = c1p * c2p
+    let dhp: f64 = if c_prod < 1e-12 {
+        0.0
+    } else {
+        let diff = h2p - h1p
+        if abs_f64_c(diff) <= 180.0 { diff }
+        else if diff > 180.0 { diff - 360.0 }
+        else { diff + 360.0 }
+    }
+    let (sin_half_dh, _) = std.f64.sin_cos((dhp * 0.5) * RAD_PER_DEG)
+    let d_big_h = 2.0 * sqrt_f64(c_prod) * sin_half_dh
+
+    let l_bar_p = 0.5 * (l1 + l2)
+    let c_bar_p = 0.5 * (c1p + c2p)
+    let h_bar_p: f64 = if c_prod < 1e-12 {
+        h1p + h2p
+    } else if abs_f64_c(h1p - h2p) <= 180.0 {
+        0.5 * (h1p + h2p)
+    } else if h1p + h2p < 360.0 {
+        0.5 * (h1p + h2p + 360.0)
+    } else {
+        0.5 * (h1p + h2p - 360.0)
+    }
+
+    // Chebyshev angle-addition from a SINGLE `sin_cos(h_bar_p)` call (replaces 4 trig calls!)
+    // cos(30)=0.866025403784, sin(30)=0.5
+    // cos(6)=0.994521895368,  sin(6)=0.104528463268
+    // cos(63)=0.453990499740, sin(63)=0.891006524188
+    let (sh, ch) = std.f64.sin_cos(h_bar_p * RAD_PER_DEG)
+    let c2h = 2.0 * ch * ch - 1.0
+    let s2h = 2.0 * sh * ch
+    let c3h = ch * c2h - sh * s2h
+    let s3h = sh * c2h + ch * s2h
+    let c4h = 2.0 * c2h * c2h - 1.0
+    let s4h = 2.0 * s2h * c2h
+
+    let cos1 = ch * 0.8660254037844386 + sh * 0.5
+    let cos3 = c3h * 0.9945218953682733 - s3h * 0.10452846326765346
+    let cos4 = c4h * 0.45399049973954675 + s4h * 0.8910065241883679
+    let t_val = 1.0 - 0.17 * cos1 + 0.24 * c2h + 0.32 * cos3 - 0.20 * cos4
+
+    let dth_arg = (h_bar_p - 275.0) / 25.0
+    let d_theta = 30.0 * std.f64.exp(-(dth_arg * dth_arg))
+
+    let cbp2 = c_bar_p * c_bar_p
+    let cbp4 = cbp2 * cbp2
+    let cbp7 = cbp4 * cbp2 * c_bar_p
+    let r_c = 2.0 * sqrt_f64(cbp7 / (cbp7 + POW25_7))
+
+    let lm50 = l_bar_p - 50.0
+    let lm50_2 = lm50 * lm50
+    let s_l = 1.0 + (0.015 * lm50_2) / sqrt_f64(20.0 + lm50_2)
+    let s_c = 1.0 + 0.045 * c_bar_p
+    let s_h = 1.0 + 0.015 * c_bar_p * t_val
+
+    let (sin_2dth, _) = std.f64.sin_cos((2.0 * d_theta) * RAD_PER_DEG)
+    let r_t = -sin_2dth * r_c
+
+    let w_l = if kl > 1e-4 { kl.to_f64() } else { 1.0 }
+    let w_c = if kc > 1e-4 { kc.to_f64() } else { 1.0 }
+    let w_h = if kh > 1e-4 { kh.to_f64() } else { 1.0 }
+
+    let tl = dlp / (w_l * s_l)
+    let tc = dcp / (w_c * s_c)
+    let th = d_big_h / (w_h * s_h)
+
+    let d2 = tl * tl + tc * tc + th * th + r_t * tc * th
+    sqrt_f64(d2).to_f32()
+}
+
+/// Cube-tuned CIEDE2000 distance: de-weights shadow lightness (`kL=2.2`) & high-chroma shadow drop
+/// (`kC=1.4`, while `S_C` keeps White-vs-Yellow 4.5x sharper), and sharpens Red-vs-Orange hue (`kH=0.75`).
+pub fn cube_color_dist(p: Lab, q: Lab) -> f32 {
+    ciede2000(p, q, 2.2, 1.4, 0.75)
+}
+
+/// Illumination-invariant perceptual color distance squared in CIELAB + chroma hue angle.
 pub fn lab_dist_sq(p: Lab, q: Lab) -> f32 {
     let dl = (p.l - q.l) * 0.38
     let da = p.a - q.a
@@ -124,33 +557,35 @@ pub fn lab_dist(p: Lab, q: Lab) -> f32 {
     sqrt_c(lab_dist_sq(p, q))
 }
 
-/// Brightness-tolerant center-matching distance (merges bright vs shadowed views of the SAME face
-/// while strictly separating Red vs Orange and Warm White vs Yellow!).
+/// Smooth C1 brightness-tolerant center-matching distance (NO `cp=14` discontinuity!):
+/// Merges bright vs shadowed views of the SAME face (< 19.5) while separating all 15 distinct
+/// pairs (>= 21.0), including Red vs Orange and 2700K Warm White vs Yellow.
 pub fn center_match_dist(p: Lab, q: Lab) -> f32 {
     let dl = (p.l - q.l) * 0.22
     let cp = sqrt_c(p.a * p.a + p.b * p.b)
     let cq = sqrt_c(q.a * q.a + q.b * q.b)
 
-    // Lightness-normalized chroma (saturation): invariant to shadow scaling (x0.6),
-    // yet strongly separates achromatic White from chromatic Yellow/Orange/Red/Green/Blue!
     let lp = if p.l > 0.0 { p.l + 18.0 } else { 18.0 }
     let lq = if q.l > 0.0 { q.l + 18.0 } else { 18.0 }
-    let dsat = (cp / lp - cq / lq) * 58.0
+    let dsat = (cp / lp - cq / lq) * 62.0
 
-    // Hue-angle chord distance (2*sin(dh/2) ~ dh rad): invariant to shadow scaling,
-    // cleanly separates Red vs Orange (>27) while keeping bright/dim same-color < 4!
-    let dhue = if cp > 14.0 && cq > 14.0 {
-        let cos_h = (p.a * q.a + p.b * q.b) / (cp * cq)
-        let clamped = if cos_h > 1.0 { 1.0 } else if cos_h < -1.0 { -1.0 } else { cos_h }
-        sqrt_c(2.0 * (1.0 - clamped)) * 78.0
-    } else if cp <= 14.0 && cq <= 14.0 {
-        let da = p.a - q.a
-        let db = p.b - q.b
-        sqrt_c(da * da + db * db) * 0.65
+    // Smooth C1 ramp from achromatic (C <= 8) to chromatic (C >= 22) — zero jump!
+    let c_min = if cp < cq { cp } else { cq }
+    let t = clamp_f32((c_min - 8.0) / 14.0, 0.0, 1.0)
+    let w_hue = t * t * (3.0 - 2.0 * t)
+
+    let dhue_chrom = if cp > 1e-4 && cq > 1e-4 {
+        let cos_h = clamp_f32((p.a * q.a + p.b * q.b) / (cp * cq), -1.0, 1.0)
+        w_hue * sqrt_c(2.0 * (1.0 - cos_h)) * 80.0
     } else {
         0.0
     }
-    sqrt_c(dl * dl + dsat * dsat + dhue * dhue)
+
+    let da = p.a - q.a
+    let db = p.b - q.b
+    let dhue_achrom = (1.0 - w_hue) * sqrt_c(da * da + db * db) * 0.50
+
+    sqrt_c(dl * dl + dsat * dsat + dhue_chrom * dhue_chrom + dhue_achrom * dhue_achrom)
 }
 
 /// Canonical Western reference anchors:
@@ -166,7 +601,7 @@ pub fn default_anchors() -> [Lab; 6] {
     ]
 }
 
-/// Fast live preview classifier using calibrated anchors (when available) + warm-lamp tolerant HSV fallback.
+/// Fast live preview classifier using calibrated anchors (when available) + warm-lamp tolerant fallback.
 pub fn classify_live(rgb: Rgb8, lab: Lab, anchors: [Lab; 6], calibrated: [bool; 6]) -> u8 {
     let any_cal = calibrated[0u64] || calibrated[1u64] || calibrated[2u64] ||
                   calibrated[3u64] || calibrated[4u64] || calibrated[5u64]
@@ -176,11 +611,13 @@ pub fn classify_live(rgb: Rgb8, lab: Lab, anchors: [Lab; 6], calibrated: [bool; 
     if !all_cal {
         let hsv = rgb_to_hsv(rgb)
         let chroma = sqrt_c(lab.a * lab.a + lab.b * lab.b)
-        if !calibrated[3u64] && chroma < 24.0 && hsv.v > 0.36 {
-            return 3u8 // White (immune to warm room tints)
+        let sat_norm = chroma / (if lab.l > 0.0 { lab.l + 18.0 } else { 18.0 })
+        // Lightness-normalized white detection handles shadowed white AND 2700K warm white!
+        if !calibrated[3u64] && ((chroma < 24.0 && hsv.v > 0.34) || (sat_norm < 0.35 && lab.l > 68.0 && hsv.v > 0.55)) {
+            return 3u8
         }
         if !any_cal {
-            if chroma < 25.0 && hsv.v > 0.36 { return 3u8 }
+            if (chroma < 25.0 && hsv.v > 0.34) || (sat_norm < 0.35 && lab.l > 68.0 && hsv.v > 0.55) { return 3u8 }
             if hsv.h >= 42.0 && hsv.h < 82.0 { return 0u8 }   // Yellow
             if hsv.h >= 12.0 && hsv.h < 42.0 { return 1u8 }   // Orange
             if hsv.h >= 82.0 && hsv.h < 175.0 { return 2u8 }  // Green
@@ -192,7 +629,7 @@ pub fn classify_live(rgb: Rgb8, lab: Lab, anchors: [Lab; 6], calibrated: [bool; 
     let best_c: u8 = 0u8
     let best_d: f32 = 1e30
     for c in 0..6u64 {
-        let d = lab_dist_sq(lab, anchors[c])
+        let d = cube_color_dist(lab, anchors[c])
         if d < best_d {
             best_d = d
             best_c = c.to_u8()
@@ -201,41 +638,51 @@ pub fn classify_live(rgb: Rgb8, lab: Lab, anchors: [Lab; 6], calibrated: [bool; 
     best_c
 }
 
+@inline
 priv fn sample_pixel_rgb(rgba: [u8], w: u64, h: u64, fx: f32, fy: f32) -> Rgb8 {
-    let xi = if fx < 0.0 { 0u64 } else {
-        let u = fx.to_u64()
+    let rx = fx + 0.5
+    let ry = fy + 0.5
+    let xi = if rx < 0.0 { 0u64 } else {
+        let u = rx.to_u64()
         if u >= w { w - 1u64 } else { u }
     }
-    let yi = if fy < 0.0 { 0u64 } else {
-        let u = fy.to_u64()
+    let yi = if ry < 0.0 { 0u64 } else {
+        let u = ry.to_u64()
         if u >= h { h - 1u64 } else { u }
     }
     let p = (yi * w + xi) * 4u64
     Rgb8 { r: rgba[p], g: rgba[p + 1u64], b: rgba[p + 2u64] }
 }
 
-/// Sample a 3x3 Rubik's cube face from ANY affine parallelogram `(p00, p01, p10)` on full-res RGBA8:
-///   `P(u, v) = p00 + u * (p01 - p00) + v * (p10 - p00)` for `u, v in [0, 1]`.
-/// Trims top/bottom 16% luminance outliers per tile to reject glossy LED glare & dark seam edges,
-/// and verifies both intra-tile uniformity and 12-border grid seam structure.
-pub fn sample_quad_reticle(
+@inline
+priv fn rgb_lightness_l(c: Rgb8) -> f32 {
+    let r = srgb_to_linear_f64(c.r.to_f64() / 255.0)
+    let g = srgb_to_linear_f64(c.g.to_f64() / 255.0)
+    let b = srgb_to_linear_f64(c.b.to_f64() / 255.0)
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750
+    (116.0 * lab_f_f64(y) - 16.0).to_f32()
+}
+
+/// Sample a 3x3 Rubik's cube face through an exact 8-DOF planar homography `hm` on full-res RGBA8:
+/// - Samples the inner ~33% core per sticker (`5x5` grid) via `hm.project(u, v)`.
+/// - Explicitly rejects blown-out specular highlight pixels on chromatic tiles before taking an
+///   IQR-trimmed brightness mean, producing per-sticker confidence (`conf[0..9]`, `glare_mask`, `min_conf`).
+/// - Applies optional Bradford white balance (`wb`) when converting sampled RGB to CIELAB.
+/// - Verifies 12 internal grid borders using a 5-point perpendicular micro-profile so subtle
+///   stickerless seams survive +-2px jitter.
+pub fn sample_homography_reticle(
     rgba: [u8],
     w: u64,
     h: u64,
-    p00x: f32, p00y: f32,
-    p01x: f32, p01y: f32,
-    p10x: f32, p10y: f32,
+    hm: Homography,
     anchors: [Lab; 6],
     calibrated: [bool; 6],
+    wb: WhiteBalance,
 ) -> QuadSample {
     let res = QuadSample {}
     if w < 32u64 || h < 32u64 || rgba.len() < w * h * 4u64 {
         return res
     }
-    let ux = p01x - p00x
-    let uy = p01y - p00y
-    let vx = p10x - p00x
-    let vy = p10y - p00y
 
     let lum_arr: [u32; 25] = [0u32; 25]
     let r_arr: [u8; 25] = [0u8; 25]
@@ -245,22 +692,24 @@ pub fn sample_quad_reticle(
     let uniform_cells: u64 = 0u64
     let bright_cells: u64 = 0u64
     let total_spread: f32 = 0.0
+    let glare_mask: u16 = 0u16
+    let min_conf: f32 = 1.0
 
     for row in 0..3u64 {
         for col in 0..3u64 {
             let uc = (col.to_f32() + 0.5) / 3.0
             let vc = (row.to_f32() + 0.5) / 3.0
-            let half_p: f32 = 0.068 // Inner ~40% strictly inside each sticker
+            let is_center = row == 1u64 && col == 1u64
+            // Inner ~34% core avoids rounded stickerless bevels; center tile spans ~38% so IQR
+            // cleanly trims small printed speedcube brand logos at dead center!
+            let half_p: f32 = if is_center { 0.064 } else { 0.056 }
 
             let n: u64 = 0u64
             for sy in 0..5u64 {
                 let dv = (sy.to_f32() / 4.0 - 0.5) * 2.0 * half_p
                 for sx in 0..5u64 {
                     let du = (sx.to_f32() / 4.0 - 0.5) * 2.0 * half_p
-                    let u = uc + du
-                    let v = vc + dv
-                    let px = p00x + u * ux + v * vx
-                    let py = p00y + u * uy + v * vy
+                    let (px, py) = hm.project(uc + du, vc + dv)
                     let c = sample_pixel_rgb(rgba, w, h, px, py)
                     r_arr[n] = c.r
                     g_arr[n] = c.g
@@ -270,7 +719,7 @@ pub fn sample_quad_reticle(
                 }
             }
 
-            // Sort 25 luminance samples and trim top 4 (specular glare) & bottom 4 (shadow/border)
+            // Sort 25 luminance samples in-place (insertion sort, zero allocs)
             for i in 1..25u64 {
                 let kl = lum_arr[i]; let kr = r_arr[i]; let kg = g_arr[i]; let kb = b_arr[i]
                 let j = i
@@ -284,45 +733,102 @@ pub fn sample_quad_reticle(
                 lum_arr[j] = kl; r_arr[j] = kr; g_arr[j] = kg; b_arr[j] = kb
             }
 
+            // Detect lower-half chromaticity to separate true White stickers from specular LED glare
+            let low_diff_sum: u32 = 0u32
+            let dark_count: u64 = 0u64
+            for i in 3..13u64 {
+                let rr = r_arr[i]; let gg = g_arr[i]; let bb = b_arr[i]
+                let mx = if rr >= gg && rr >= bb { rr } else if gg >= bb { gg } else { bb }
+                let mn = if rr <= gg && rr <= bb { rr } else if gg <= bb { gg } else { bb }
+                low_diff_sum += (mx - mn).to_u32()
+                if mx < 40u8 { dark_count += 1u64 }
+            }
+            let is_chromatic_base = (low_diff_sum / 10u32) >= 32u32
+
+            // Count & clip blown-out specular highlights on chromatic stickers (or saturated clip on white)
+            let glare_count: u64 = 0u64
+            let upper_valid: u64 = 25u64
+            let k_idx: u64 = 25u64
+            while k_idx > 0u64 {
+                k_idx -= 1u64
+                let rr = r_arr[k_idx]; let gg = g_arr[k_idx]; let bb = b_arr[k_idx]
+                let mx = if rr >= gg && rr >= bb { rr } else if gg >= bb { gg } else { bb }
+                let mn = if rr <= gg && rr <= bb { rr } else if gg <= bb { gg } else { bb }
+                let diff = mx - mn
+                let is_glare = if is_chromatic_base {
+                    mx >= 242u8 && diff < 34u8
+                } else {
+                    rr >= 253u8 && gg >= 253u8 && bb >= 253u8
+                }
+                if is_glare {
+                    glare_count += 1u64
+                    if upper_valid > 6u64 { upper_valid = k_idx }
+                } else {
+                    break
+                }
+            }
+
+            // IQR brightness trim over valid non-glare range [lo..hi) (middle ~50%)
+            let span = if upper_valid > 5u64 { upper_valid } else { 25u64 }
+            let lo = span / 4u64
+            let hi = span - (span / 4u64)
+            // On center tile, trim one extra dark sample if logo darkened bottom quartile
+            if is_center && dark_count >= 2u64 && lo + 2u64 < hi {
+                lo += 1u64
+            }
+            let cnt = if hi > lo { hi - lo } else { 1u64 }
+
             let sum_r: u64 = 0u64; let sum_g: u64 = 0u64; let sum_b: u64 = 0u64
-            for i in 4..21u64 {
+            for i in lo..(lo + cnt) {
                 sum_r += r_arr[i].to_u64()
                 sum_g += g_arr[i].to_u64()
                 sum_b += b_arr[i].to_u64()
             }
-            let mr = (sum_r / 17u64).to_u8()
-            let mg = (sum_g / 17u64).to_u8()
-            let mb = (sum_b / 17u64).to_u8()
+            let mr = (sum_r / cnt).to_u8()
+            let mg = (sum_g / cnt).to_u8()
+            let mb = (sum_b / cnt).to_u8()
 
             let dev_sum: f32 = 0.0
-            for i in 4..21u64 {
+            for i in lo..(lo + cnt) {
                 let dr = r_arr[i].to_f32() - mr.to_f32()
                 let dg = g_arr[i].to_f32() - mg.to_f32()
                 let db = b_arr[i].to_f32() - mb.to_f32()
-                let a_dr = if dr < 0.0 { -dr } else { dr }
-                let a_dg = if dg < 0.0 { -dg } else { dg }
-                let a_db = if db < 0.0 { -db } else { db }
-                dev_sum += (a_dr + a_dg + a_db) / 3.0
+                dev_sum += (abs_f32_c(dr) + abs_f32_c(dg) + abs_f32_c(db)) / 3.0
             }
-            let spread = dev_sum / 17.0
+            let spread = dev_sum / cnt.to_f32()
             total_spread += spread
             if spread < 20.0 { uniform_cells += 1u64 }
 
+            let glare_frac = glare_count.to_f32() / 25.0
+            let dark_frac = dark_count.to_f32() / 10.0
+            let spread_pen = clamp_f32(spread / 34.0, 0.0, 0.70)
+            let glare_pen = if is_chromatic_base { clamp_f32(glare_frac * 1.45, 0.0, 0.80) } else { clamp_f32(glare_frac * 0.50, 0.0, 0.35) }
+            let dark_pen = clamp_f32(dark_frac * 0.55, 0.0, 0.45)
+            let tile_conf = clamp_f32(1.0 - spread_pen - glare_pen - dark_pen, 0.05, 1.0)
+
+            let idx = row * 3u64 + col
+            if is_chromatic_base && glare_frac > 0.25 {
+                glare_mask = glare_mask | (1u16 << idx.to_u16())
+            }
+            if tile_conf < min_conf { min_conf = tile_conf }
+
             let rgb = Rgb8 { r: mr, g: mg, b: mb }
-            let lab = rgb_to_lab(rgb)
+            let lab = rgb_to_lab_wb(rgb, wb)
             let hsv = rgb_to_hsv(rgb)
-            if lab.l > 20.0 && (hsv.s > 0.25 || (hsv.v > 0.38 && hsv.s < 0.34)) {
+            if lab.l > 16.0 && (hsv.s > 0.22 || (hsv.v > 0.34 && hsv.s < 0.38)) {
                 bright_cells += 1u64
             }
 
-            let idx = row * 3u64 + col
             res.reading.rgb[idx] = rgb
             res.reading.lab[idx] = lab
             res.reading.colors[idx] = classify_live(rgb, lab, anchors, calibrated)
+            res.reading.conf[idx] = tile_conf
         }
     }
 
-    // Verify 3x3 grid boundaries across all 12 internal cell borders (distinct neighbor OR darker groove!)
+    // Verify 3x3 grid boundaries across all 12 internal cell borders using a 5-point micro-profile
+    // perpendicular to each seam (catches thin stickerless grooves even with +-2px drift!).
+    let offsets: [f32; 5] = [-0.036, -0.018, 0.0, 0.018, 0.036]
     let grid_edges: u64 = 0u64
     for row in 0..3u64 {
         for col in 0..2u64 {
@@ -331,10 +837,15 @@ pub fn sample_quad_reticle(
             if lab_dist(a, b) > 15.0 {
                 grid_edges += 1u64
             } else {
-                let u = (col + 1u64).to_f32() / 3.0
-                let v = (row.to_f32() + 0.5) / 3.0
-                let seam_l = rgb_to_lab(sample_pixel_rgb(rgba, w, h, p00x + u * ux + v * vx, p00y + u * uy + v * vy)).l
-                if (a.l + b.l) * 0.5 - seam_l > 7.5 { grid_edges += 1u64 }
+                let u0 = (col + 1u64).to_f32() / 3.0
+                let v0 = (row.to_f32() + 0.5) / 3.0
+                let min_l: f32 = 100.0
+                for off in offsets {
+                    let (px, py) = hm.project(u0 + off, v0)
+                    let sl = rgb_lightness_l(sample_pixel_rgb(rgba, w, h, px, py))
+                    if sl < min_l { min_l = sl }
+                }
+                if (a.l + b.l) * 0.5 - min_l > 6.5 { grid_edges += 1u64 }
             }
         }
     }
@@ -345,10 +856,15 @@ pub fn sample_quad_reticle(
             if lab_dist(a, b) > 15.0 {
                 grid_edges += 1u64
             } else {
-                let u = (col.to_f32() + 0.5) / 3.0
-                let v = (row + 1u64).to_f32() / 3.0
-                let seam_l = rgb_to_lab(sample_pixel_rgb(rgba, w, h, p00x + u * ux + v * vx, p00y + u * uy + v * vy)).l
-                if (a.l + b.l) * 0.5 - seam_l > 7.5 { grid_edges += 1u64 }
+                let u0 = (col.to_f32() + 0.5) / 3.0
+                let v0 = (row + 1u64).to_f32() / 3.0
+                let min_l: f32 = 100.0
+                for off in offsets {
+                    let (px, py) = hm.project(u0, v0 + off)
+                    let sl = rgb_lightness_l(sample_pixel_rgb(rgba, w, h, px, py))
+                    if sl < min_l { min_l = sl }
+                }
+                if (a.l + b.l) * 0.5 - min_l > 6.5 { grid_edges += 1u64 }
             }
         }
     }
@@ -357,13 +873,36 @@ pub fn sample_quad_reticle(
     let sharp = if avg_spread >= 24.0 { 0.0 } else { (24.0 - avg_spread) / 24.0 }
     let edge_f = grid_edges.to_f32() / 12.0
     res.reading.valid = true
+    res.reading.glare_mask = glare_mask
+    res.reading.min_conf = min_conf
     res.quality = sharp * 0.65 + edge_f * 0.35
     res.is_cube_face = uniform_cells >= 7u64 && bright_cells >= 7u64 && grid_edges >= 4u64
     res
 }
 
-/// Exact Global 6-Face Calibrated Color Classifier (SPFA Min-Cost Max-Flow: 48 stickers -> 6x8 centers).
-pub fn classify_all_calibrated(raw_labs: [Lab; 54]) -> [u8; 54] {
+/// Sample a 3x3 Rubik's cube face from an affine parallelogram `(p00, p01, p10)` on full-res RGBA8.
+/// Backwards-compatible wrapper over `sample_homography_reticle`.
+pub fn sample_quad_reticle(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    p00x: f32, p00y: f32,
+    p01x: f32, p01y: f32,
+    p10x: f32, p10y: f32,
+    anchors: [Lab; 6],
+    calibrated: [bool; 6],
+) -> QuadSample {
+    let p11x = p01x + p10x - p00x
+    let p11y = p01y + p10y - p00y
+    let hm = Homography.from_quad(p00x, p00y, p01x, p01y, p11x, p11y, p10x, p10y)
+    sample_homography_reticle(rgba, w, h, hm, anchors, calibrated, WhiteBalance {})
+}
+
+/// Exact Zero-Alloc Confidence-Weighted Global 6-Face Classifier
+/// (SPFA Min-Cost Max-Flow: 48 stickers -> 6x8 centers using CIEDE2000^2 weighted by `confs`).
+/// High-confidence stickers claim their canonical colors first; glared/low-conf stickers yield
+/// rather than stealing slots from clean tiles across faces!
+pub fn classify_all_weighted(raw_labs: [Lab; 54], confs: [f32; 54]) -> [u8; 54] {
     let centers: [Lab; 6] = [Lab {}; 6]
     for f in 0..6u64 { centers[f] = raw_labs[f * 9u64 + 4u64] }
 
@@ -380,59 +919,71 @@ pub fn classify_all_calibrated(raw_labs: [Lab; 54]) -> [u8; 54] {
     let src: u64 = 0u64
     let sink: u64 = 55u64
 
-    let head = Vec.filled<i64>(n_nodes, -1i64)
-    let to: Vec<u64> = Vec.with_capacity<u64>(700u64)
-    let cap: Vec<i32> = Vec.with_capacity<i32>(700u64)
-    let cost: Vec<i64> = Vec.with_capacity<i64>(700u64)
-    let nxt: Vec<i64> = Vec.with_capacity<i64>(700u64)
+    // Fixed stack graph: 48*2 + 48*6*2 + 6*2 = 684 edges -> 700 slots, ZERO heap allocations!
+    let head: [i64; 56] = [-1i64; 56]
+    let to: [u64; 700] = [0u64; 700]
+    let cap: [i32; 700] = [0i32; 700]
+    let cost: [i64; 700] = [0i64; 700]
+    let nxt: [i64; 700] = [-1i64; 700]
+    let ec: u64 = 0u64
 
     for si in 0..48u64 {
         let u = src; let v = 1u64 + si
-        let e1 = to.len().to_i64()
-        to.push(v); cap.push(1i32); cost.push(0i64); nxt.push(head[u]); head[u] = e1
-        let e2 = to.len().to_i64()
-        to.push(u); cap.push(0i32); cost.push(0i64); nxt.push(head[v]); head[v] = e2
+        let e1 = ec.to_i64()
+        to[ec] = v; cap[ec] = 1i32; cost[ec] = 0i64; nxt[ec] = head[u]; head[u] = e1
+        ec += 1u64
+        let e2 = ec.to_i64()
+        to[ec] = u; cap[ec] = 0i32; cost[ec] = 0i64; nxt[ec] = head[v]; head[v] = e2
+        ec += 1u64
     }
-    let sticker_edge_start = to.len()
+    let sticker_edge_start = ec
     for si in 0..48u64 {
         let u = 1u64 + si
-        let st_lab = raw_labs[non_centers[si]]
+        let st_idx = non_centers[si]
+        let st_lab = raw_labs[st_idx]
+        let st_conf = clamp_f32(confs[st_idx], 0.05, 1.0)
+        let wt = 0.25 + 0.75 * st_conf
         for c in 0..6u64 {
             let v = 49u64 + c
-            let d2 = lab_dist_sq(st_lab, centers[c])
-            let w = (d2 * 100.0).to_i64()
-            let e1 = to.len().to_i64()
-            to.push(v); cap.push(1i32); cost.push(w); nxt.push(head[u]); head[u] = e1
-            let e2 = to.len().to_i64()
-            to.push(u); cap.push(0i32); cost.push(-w); nxt.push(head[v]); head[v] = e2
+            let d = cube_color_dist(st_lab, centers[c])
+            let w = (d * d * wt * 100.0).to_i64()
+            let e1 = ec.to_i64()
+            to[ec] = v; cap[ec] = 1i32; cost[ec] = w; nxt[ec] = head[u]; head[u] = e1
+            ec += 1u64
+            let e2 = ec.to_i64()
+            to[ec] = u; cap[ec] = 0i32; cost[ec] = -w; nxt[ec] = head[v]; head[v] = e2
+            ec += 1u64
         }
     }
     for c in 0..6u64 {
         let u = 49u64 + c; let v = sink
-        let e1 = to.len().to_i64()
-        to.push(v); cap.push(8i32); cost.push(0i64); nxt.push(head[u]); head[u] = e1
-        let e2 = to.len().to_i64()
-        to.push(u); cap.push(0i32); cost.push(0i64); nxt.push(head[v]); head[v] = e2
+        let e1 = ec.to_i64()
+        to[ec] = v; cap[ec] = 8i32; cost[ec] = 0i64; nxt[ec] = head[u]; head[u] = e1
+        ec += 1u64
+        let e2 = ec.to_i64()
+        to[ec] = u; cap[ec] = 0i32; cost[ec] = 0i64; nxt[ec] = head[v]; head[v] = e2
+        ec += 1u64
     }
 
     let inf: i64 = 1000000000000000i64
-    let dist = Vec.filled<i64>(n_nodes, inf)
-    let prev_node = Vec.filled<u64>(n_nodes, 0u64)
-    let prev_edge = Vec.filled<u64>(n_nodes, 0u64)
-    let in_q = Vec.filled<bool>(n_nodes, false)
-    let queue: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    let dist: [i64; 56] = [inf; 56]
+    let prev_node: [u64; 56] = [0u64; 56]
+    let prev_edge: [u64; 56] = [0u64; 56]
+    let in_q: [bool; 56] = [false; 56]
+    let queue: [u64; 64] = [0u64; 64]
 
     for _flow in 0..48u64 {
         for i in 0..n_nodes { dist[i] = inf; in_q[i] = false }
         dist[src] = 0i64
-        queue.clear()
-        queue.push(src)
-        in_q[src] = true
         let q_head: u64 = 0u64
+        let q_tail: u64 = 0u64
+        queue[q_tail] = src
+        q_tail = (q_tail + 1u64) & 63u64
+        in_q[src] = true
 
-        while q_head < queue.len() {
+        while q_head != q_tail {
             let u = queue[q_head]
-            q_head += 1u64
+            q_head = (q_head + 1u64) & 63u64
             in_q[u] = false
             let du = dist[u]
             let ei = head[u]
@@ -445,7 +996,11 @@ pub fn classify_all_calibrated(raw_labs: [Lab; 54]) -> [u8; 54] {
                         dist[v] = nd
                         prev_node[v] = u
                         prev_edge[v] = e
-                        if !in_q[v] { queue.push(v); in_q[v] = true }
+                        if !in_q[v] {
+                            queue[q_tail] = v
+                            q_tail = (q_tail + 1u64) & 63u64
+                            in_q[v] = true
+                        }
                     }
                 }
                 ei = nxt[e]
@@ -475,4 +1030,9 @@ pub fn classify_all_calibrated(raw_labs: [Lab; 54]) -> [u8; 54] {
         out[non_centers[si]] = chosen
     }
     out
+}
+
+/// Exact Global 6-Face Calibrated Color Classifier (uniform confidence wrapper).
+pub fn classify_all_calibrated(raw_labs: [Lab; 54]) -> [u8; 54] {
+    classify_all_weighted(raw_labs, [1.0; 54])
 }

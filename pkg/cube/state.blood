@@ -709,10 +709,19 @@ pub struct StickerFix {
     pub new_b: u8
 }
 
-/// Try every single-sticker change (non-center) first; if none works, try swapping two stickers.
+priv fn is_confusable_color_pair(a: u8, b: u8) -> bool {
+    // Red(4) <-> Orange(1), Yellow(0) <-> White(3), Green(2) <-> Blue(5)
+    (a == 1u8 && b == 4u8) || (a == 4u8 && b == 1u8) ||
+    (a == 0u8 && b == 3u8) || (a == 3u8 && b == 0u8) ||
+    (a == 2u8 && b == 5u8) || (a == 5u8 && b == 2u8)
+}
+
+/// Try every single-sticker change (non-center) first; if none works, try swapping two stickers,
+/// prioritizing perceptually confusable color pairs (Red/Orange, Yellow/White, Green/Blue).
 pub fn suggest_fix(fc: FaceletCube) -> Option<StickerFix> {
     if validate_facelets(fc).is_valid() { return .None }
-    // 1. Single sticker edit (handles 10/8 count error)
+    // 1. Single sticker edit (handles 10/8 count error): prefer confusable color substitutions first
+    let fallback_single: Option<StickerFix> = .None
     for i in 0..54u64 {
         if (i % 9u64) == 4u64 { continue }
         let orig = fc.s[i]
@@ -721,11 +730,18 @@ pub fn suggest_fix(fc: FaceletCube) -> Option<StickerFix> {
             let cand = fc
             cand.s[i] = c
             if validate_facelets(cand).is_valid() {
-                return .Some(StickerFix { idx_a: i.to_u8(), new_a: c, idx_b: 255u8, new_b: 0u8 })
+                let fx = StickerFix { idx_a: i.to_u8(), new_a: c, idx_b: 255u8, new_b: 0u8 }
+                if is_confusable_color_pair(orig, c) {
+                    return .Some(fx)
+                }
+                if fallback_single is .None { fallback_single = .Some(fx) }
             }
         }
     }
-    // 2. Single pair swap (handles Red/Orange or White/Yellow swap on two stickers)
+    if fallback_single is .Some(fx) { return .Some(fx) }
+
+    // 2. Single pair swap: prefer confusable pairs (Red/Orange, White/Yellow, Green/Blue) first
+    let fallback_swap: Option<StickerFix> = .None
     for i in 0..54u64 {
         if (i % 9u64) == 4u64 { continue }
         for j in (i + 1u64)..54u64 {
@@ -735,11 +751,15 @@ pub fn suggest_fix(fc: FaceletCube) -> Option<StickerFix> {
             cand.s[i] = fc.s[j]
             cand.s[j] = fc.s[i]
             if validate_facelets(cand).is_valid() {
-                return .Some(StickerFix { idx_a: i.to_u8(), new_a: fc.s[j], idx_b: j.to_u8(), new_b: fc.s[i] })
+                let fx = StickerFix { idx_a: i.to_u8(), new_a: fc.s[j], idx_b: j.to_u8(), new_b: fc.s[i] }
+                if is_confusable_color_pair(fc.s[i], fc.s[j]) {
+                    return .Some(fx)
+                }
+                if fallback_swap is .None { fallback_swap = .Some(fx) }
             }
         }
     }
-    .None
+    fallback_swap
 }
 
 /// Deterministic fast PRNG scramble generator (WCA-style non-redundant 20-move scramble).

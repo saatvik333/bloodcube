@@ -124,3 +124,124 @@ test "simplify_moves cancels and merges properly" {
     let simp = simplify_moves(ms)
     assert format_moves(simp) == "U2 F'"
 }
+
+test "property: group algebra, facelet bijection, and simplify_moves invariants" {
+    verify.property(verify.TrialOptions {
+        name: "cube_group_algebra_bijection",
+        seed: 0x4355_4245_0001u64,
+        trials: 1500u64,
+    }) { mut t =>
+        let len = t.uint_span(0u64, 32u64)
+        let seq: Vec<u8> = []
+        for _ in 0..len {
+            seq.push(t.pick(18u64).to_u8())
+        }
+        let c = CubieCube.solved().apply_seq(seq)
+        let fc = FaceletCube.solved().apply_seq(seq)
+        if c.to_facelets() != fc { return false }
+        let v = validate_facelets(fc)
+        let ok_val = match v {
+            .Valid { cube } => cube == c && cube.mul(cube.inv()).is_solved()
+            _ => false
+        }
+        if !ok_val { return false }
+
+        let simp = simplify_moves(seq)
+        let c_simp = CubieCube.solved().apply_seq(simp)
+        if c_simp != c { return false }
+        // No adjacent same-face or out-of-order commuting opposite faces
+        for i in 1..simp.len() {
+            let f_prev = simp[i - 1u64] / 3u8
+            let f_cur = simp[i] / 3u8
+            if f_prev == f_cur { return false }
+            if (f_prev % 3u8) == (f_cur % 3u8) && f_prev > f_cur { return false }
+        }
+        true
+    }
+}
+
+test "property: validator rejects every injected corruption class and hits all 7 error variants" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "bad_centers")
+    rt.expect(.Sometimes, "bad_color_count")
+    rt.expect(.Sometimes, "bad_corner")
+    rt.expect(.Sometimes, "bad_edge")
+    rt.expect(.Sometimes, "corner_twist")
+    rt.expect(.Sometimes, "edge_flip")
+    rt.expect(.Sometimes, "swap_parity")
+
+    verify.property(verify.TrialOptions {
+        name: "cube_validation_fault_rejection",
+        seed: 0x4355_4245_0002u64,
+        trials: 1400u64,
+    }) { mut t =>
+        let scr_len = t.uint_span(4u64, 18u64)
+        let seq: Vec<u8> = []
+        for _ in 0..scr_len { seq.push(t.pick(18u64).to_u8()) }
+        let fc = FaceletCube.solved().apply_seq(seq)
+        let mode = t.pick(7u64)
+
+        let bad = fc
+        if mode == 0u64 {
+            // Duplicate center color
+            let f1 = t.pick(6u64)
+            let f2 = (f1 + 1u64 + t.pick(5u64)) % 6u64
+            bad.s[f1 * 9u64 + 4u64] = bad.s[f2 * 9u64 + 4u64]
+        } else if mode == 1u64 {
+            // Single sticker recolor -> count mismatch
+            let idx = t.pick(54u64)
+            if (idx % 9u64) == 4u64 { idx = idx + 1u64 }
+            bad.s[idx] = (bad.s[idx] + 1u8 + t.pick(5u64).to_u8()) % 6u8
+        } else if mode == 2u64 {
+            // Swap two stickers on the SAME corner -> invalid chiral corner
+            let ci = t.pick(8u64)
+            let a = CORNER_FACELETS[ci][0u64].to_u64()
+            let b = CORNER_FACELETS[ci][1u64].to_u64()
+            let tmp = bad.s[a]
+            bad.s[a] = bad.s[b]
+            bad.s[b] = tmp
+        } else if mode == 3u64 {
+            // Force opposite colors on edge 0 (UR: face 0 & face 3) -> impossible edge piece
+            bad = FaceletCube.solved()
+            let swap_i: u64 = 28u64 // DF white sticker
+            let tmp = bad.s[10u64]
+            bad.s[10u64] = bad.s[swap_i]
+            bad.s[swap_i] = tmp
+        } else if mode == 4u64 {
+            // Single 120-deg corner twist -> CornerTwistParity
+            let ci = t.pick(8u64)
+            let a = CORNER_FACELETS[ci][0u64].to_u64()
+            let b = CORNER_FACELETS[ci][1u64].to_u64()
+            let d = CORNER_FACELETS[ci][2u64].to_u64()
+            let ta = bad.s[a]; let tb = bad.s[b]; let td = bad.s[d]
+            bad.s[a] = td; bad.s[b] = ta; bad.s[d] = tb
+        } else if mode == 5u64 {
+            // Single edge flip -> EdgeFlipParity
+            let ei = t.pick(12u64)
+            let a = EDGE_FACELETS[ei][0u64].to_u64()
+            let b = EDGE_FACELETS[ei][1u64].to_u64()
+            let tmp = bad.s[a]; bad.s[a] = bad.s[b]; bad.s[b] = tmp
+        } else {
+            // Pure 2-edge swap (preserving orientation) -> SwapParity
+            let e1 = t.pick(12u64)
+            let e2 = (e1 + 1u64 + t.pick(11u64)) % 12u64
+            let a0 = EDGE_FACELETS[e1][0u64].to_u64(); let a1 = EDGE_FACELETS[e1][1u64].to_u64()
+            let b0 = EDGE_FACELETS[e2][0u64].to_u64(); let b1 = EDGE_FACELETS[e2][1u64].to_u64()
+            let t0 = bad.s[a0]; let t1 = bad.s[a1]
+            bad.s[a0] = bad.s[b0]; bad.s[a1] = bad.s[b1]
+            bad.s[b0] = t0; bad.s[b1] = t1
+        }
+
+        match validate_facelets(bad) {
+            .Valid { .. } => false
+            .BadCenters { .. } => { let _ = rt.sometimes("bad_centers", true); true }
+            .BadColorCount { .. } => { let _ = rt.sometimes("bad_color_count", true); true }
+            .BadCornerPiece { .. } => { let _ = rt.sometimes("bad_corner", true); true }
+            .BadEdgePiece { .. } => { let _ = rt.sometimes("bad_edge", true); true }
+            .CornerTwistParity { .. } => { let _ = rt.sometimes("corner_twist", true); true }
+            .EdgeFlipParity { .. } => { let _ = rt.sometimes("edge_flip", true); true }
+            .SwapParity { .. } => { let _ = rt.sometimes("swap_parity", true); true }
+        }
+    }
+    rt.assert_all()
+}

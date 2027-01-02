@@ -1,12 +1,69 @@
 namespace bloodcube.camera
 
-test "yuyv_to_rgba converts pure white and pure black cleanly" {
-    // 2 pixels in YUYV: Y0=235, U=128, Y1=16, V=128
-    let raw: [u8; 4] = [235u8, 128u8, 16u8, 128u8]
-    let out = Vec.filled<u8>(8u64, 0u8)
-    yuyv_to_rgba(raw, 2u64, 1u64, 4u64, 2u64, 1u64, false, mut out)
-    assert out[0u64] >= 230u8 && out[1u64] >= 230u8 && out[2u64] >= 230u8 && out[3u64] == 255u8
-    assert out[4u64] <= 20u8 && out[5u64] <= 20u8 && out[6u64] <= 20u8 && out[7u64] == 255u8
+test "yuyv_to_rgba applies BT.601 limited-range stretch and clamps out-of-range values" {
+    // Pair 0: studio white (Y=235, U=128, V=128) and studio black (Y=16, U=128, V=128)
+    // Pair 1: super-white (Y=255) and below-black (Y=0) must clamp cleanly to 255 / 0
+    let raw: [u8; 8] = [235u8, 128u8, 16u8, 128u8, 255u8, 128u8, 0u8, 128u8]
+    let out = Vec.filled<u8>(16u64, 0u8)
+    yuyv_to_rgba(raw, 4u64, 1u64, 8u64, 4u64, 1u64, false, mut out)
+    assert out[0u64] == 255u8 && out[1u64] == 255u8 && out[2u64] == 255u8 && out[3u64] == 255u8
+    assert out[4u64] == 0u8 && out[5u64] == 0u8 && out[6u64] == 0u8 && out[7u64] == 255u8
+    assert out[8u64] == 255u8 && out[9u64] == 255u8 && out[10u64] == 255u8 && out[11u64] == 255u8
+    assert out[12u64] == 0u8 && out[13u64] == 0u8 && out[14u64] == 0u8 && out[15u64] == 255u8
+}
+
+test "yuyv_to_rgba distinguishes full-range JFIF from limited-range BT.601" {
+    // Low Y=16, white Y=235, neutral chroma U=128, V=128
+    // Limited-range: Y=16 -> 0, Y=235 -> 255; full-range: Y=16 -> 16, Y=235 -> 235
+    let raw: [u8; 4] = [16u8, 128u8, 235u8, 128u8]
+    let out_lim = Vec.filled<u8>(8u64, 0u8)
+    let out_full = Vec.filled<u8>(8u64, 0u8)
+    yuyv_to_rgba(raw, 2u64, 1u64, 4u64, 2u64, 1u64, false, mut out_lim, .Limited)
+    yuyv_to_rgba(raw, 2u64, 1u64, 4u64, 2u64, 1u64, false, mut out_full, .Full)
+    assert out_lim[0u64] == 0u8 && out_lim[4u64] == 255u8
+    assert out_full[0u64] == 16u8 && out_full[4u64] == 235u8
+
+    // Saturated red chroma (Y=81, U=90, V=240) in limited-range BT.601 -> strong R, clamped low G/B
+    let red_raw: [u8; 4] = [81u8, 90u8, 81u8, 240u8]
+    let red_out = Vec.filled<u8>(8u64, 0u8)
+    yuyv_to_rgba(red_raw, 2u64, 1u64, 4u64, 2u64, 1u64, false, mut red_out, .Limited)
+    assert red_out[0u64] >= 245u8 && red_out[1u64] <= 10u8 && red_out[2u64] <= 10u8 && red_out[3u64] == 255u8
+}
+
+test "yuyv_to_rgba uses 2x2 box average on downscale and supports mirroring" {
+    // src_w=1280 triggers scale=2 -> out_w=640, out_h=1
+    let src_w: u64 = 1280u64
+    let src_h: u64 = 2u64
+    let bpl: u64 = src_w * 2u64
+    let raw = Vec.filled<u8>(bpl * src_h, 128u8)
+    // First 2x2 block (x=0): Y = [16, 235, 16, 235] -> avg Y = 126, neutral U/V=128
+    raw[0u64] = 16u8
+    raw[1u64] = 128u8
+    raw[2u64] = 235u8
+    raw[3u64] = 128u8
+    raw[bpl] = 16u8
+    raw[bpl + 1u64] = 128u8
+    raw[bpl + 2u64] = 235u8
+    raw[bpl + 3u64] = 128u8
+
+    // Second 2x2 block (x=1): Y = [235, 235, 235, 235] -> avg Y = 235 (full white 255)
+    raw[4u64] = 235u8
+    raw[6u64] = 235u8
+    raw[bpl + 4u64] = 235u8
+    raw[bpl + 6u64] = 235u8
+
+    let out_w: u64 = 640u64
+    let out = Vec.filled<u8>(out_w * 4u64, 0u8)
+    yuyv_to_rgba(raw, src_w, src_h, bpl, out_w, 1u64, false, mut out, .Limited)
+    // Limited-range avg Y=126 -> ((126-16)*298 + 128) >> 8 = 128
+    assert out[0u64] >= 126u8 && out[0u64] <= 130u8 && out[1u64] == out[0u64] && out[2u64] == out[0u64]
+    assert out[4u64] == 255u8 && out[5u64] == 255u8 && out[6u64] == 255u8 && out[7u64] == 255u8
+
+    let out_mir = Vec.filled<u8>(out_w * 4u64, 0u8)
+    yuyv_to_rgba(raw, src_w, src_h, bpl, out_w, 1u64, true, mut out_mir, .Limited)
+    let last_px = (out_w - 1u64) * 4u64
+    assert out_mir[last_px] == out[0u64]
+    assert out_mir[last_px - 4u64] == 255u8
 }
 
 test "enumerate_cameras probes platform devices cleanly" {

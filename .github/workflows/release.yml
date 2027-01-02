@@ -77,10 +77,11 @@ jobs:
 
       - name: Verify checks, lint, and tests
         run: |
-          shellcheck install.sh scripts/package-linux.sh scripts/ci-setup-linux.sh
+          shellcheck install.sh scripts/*.sh
           desktop-file-validate packaging/linux/bloodcube.desktop
           blood check --all-errors
           blood lint
+          blood lint --dead
           blood test --release
 
       - name: Build and smoke-test portable release archive

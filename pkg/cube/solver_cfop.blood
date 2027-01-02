@@ -173,15 +173,48 @@ priv fn solve_f2l_slot(start: CubieCube, slot_k: u64) -> Vec<u8> {
         }
     }
 
-    // 4. Guaranteed-complete fallback: seat corner `tc` cleanly (<= 6 moves), then seat edge `te` (<= 8 moves via LBL edge insert)
+    // 4. Guaranteed-complete O(1) fallback: seat corner `tc` cleanly (pop if twisted in slot,
+    //    align directly above `slot_k`, and insert via exact 3-case <U, R_slot, F_slot> trigger),
+    //    then seat edge `te` via LBL edge insert. Zero deep IDDFS!
     let c_idx = tc.to_u64()
     let e_idx = te.to_u64()
     if !(cur.cp[c_idx] == tc && cur.co[c_idx] == 0u8) {
-        let c_ms = iddfs_find(cur, urf, 6u64) { c =>
-            prev_f2l_solved(c, slot_k) && c.cp[c_idx] == tc && c.co[c_idx] == 0u8
+        if cur.cp[c_idx] == tc {
+            let pop_c = parse_moves("R U R'")
+            for m in pop_c {
+                let rm = rot_move_y(m, slot_k)
+                out.push(rm)
+                cur = cur.apply(rm)
+            }
         }
-        if c_ms is .Some(ms) {
-            for m in ms { out.push(m); cur = cur.apply(m) }
+        let top_above: [u8; 4] = [0u8, 3u8, 2u8, 1u8]
+        let want_top = top_above[slot_k].to_u64()
+        let u_align: u64 = 0u64
+        let probe = cur
+        for t in 0..4u64 {
+            if probe.cp[want_top] == tc { u_align = t; break }
+            probe = probe.apply(MV_U)
+        }
+        if u_align == 1u64 { out.push(MV_U); cur = cur.apply(MV_U) }
+        else if u_align == 2u64 { out.push(MV_U2); cur = cur.apply(MV_U2) }
+        else if u_align == 3u64 { out.push(MV_UP); cur = cur.apply(MV_UP) }
+
+        let c_ins: [Vec<u8>; 3] = [
+            parse_moves("R U R' U'"),
+            parse_moves("U R U' R'"),
+            parse_moves("R U2 R' U' R U R'"),
+        ]
+        for ai in 0..3u64 {
+            let cand = cur
+            for m in c_ins[ai] { cand = cand.apply(rot_move_y(m, slot_k)) }
+            if prev_f2l_solved(cand, slot_k) && cand.cp[c_idx] == tc && cand.co[c_idx] == 0u8 {
+                for m in c_ins[ai] {
+                    let rm = rot_move_y(m, slot_k)
+                    out.push(rm)
+                    cur = cur.apply(rm)
+                }
+                break
+            }
         }
     }
     if !(cur.ep[e_idx] == te && cur.eo[e_idx] == 0u8) {

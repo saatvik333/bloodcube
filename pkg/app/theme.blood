@@ -1,12 +1,12 @@
 namespace bloodcube.app
 
-// BBLACK / BWHITE PRECISION DESIGN SYSTEM (Zero-Shift, Concentric Grid)
-// Strict mathematical dimensions across ALL views (Scan, Solve, Learn):
-// - Top Bar:        68pt tall (pad 24x10)
-// - Sub-Headers:    48pt tall everywhere (radius 14pt, pad 6pt -> 36pt inner, radius 8pt)
-// - Floating Panels: 300pt wide, radius 16pt, pad 6pt -> 10pt inner radius
-// - Floating Docks: 52pt tall everywhere (radius 16pt, pad 6pt -> 40pt inner, radius 10pt)
-// - Uniform font weights inside tabs/buttons -> 0.00px layout shift on click!
+// BBLACK / BWHITE PRECISION DESIGN SYSTEM (Zero-Shift, Concentric Grid, Desktop + Mobile)
+// - Flat neutral elevation (`canvas`, `surface`, `raised`, `pressed`) and 1px neutral borders ONLY.
+// - Zero colored borders on dark containers, zero scrollbars, zero shadows, zero decorative gradients.
+// - Symmetric 6px (`SPACE_INSET`) gaps with concentric corner radii (`outer = inner + 6`).
+// - Touch target floor: 48dp on mobile/touch hosts, 40pt on desktop.
+
+pub const SPACE_INSET: f32 = 6.0
 
 pub struct Palette {
     pub dark: bool
@@ -42,12 +42,12 @@ pub fn palette(dark: bool) -> Palette {
             text: ui.Color.srgb(247u8, 247u8, 248u8, 1.0)         // #F7F7F8
             muted: ui.Color.srgb(199u8, 199u8, 199u8, 1.0)        // #C7C7C7
             subtle: ui.Color.srgb(142u8, 142u8, 142u8, 1.0)       // #8E8E8E
-            accent: ui.Color.srgb(220u8, 31u8, 58u8, 1.0)         // #DC1F3A (official Blood --bs-red)
+            accent: ui.Color.srgb(220u8, 31u8, 58u8, 1.0)         // #DC1F3A
             accent_hover: ui.Color.srgb(239u8, 42u8, 71u8, 1.0)   // #EF2A47
             accent_pressed: ui.Color.srgb(184u8, 21u8, 46u8, 1.0) // #B8152E
             accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            ok_ink: ui.Color.srgb(74u8, 222u8, 128u8, 1.0)
-            warn_ink: ui.Color.srgb(250u8, 204u8, 21u8, 1.0)
+            ok_ink: ui.Color.srgb(74u8, 222u8, 128u8, 1.0)        // #4ADE80
+            warn_ink: ui.Color.srgb(250u8, 204u8, 21u8, 1.0)      // #FACC15
         }
     } else {
         Palette {
@@ -62,22 +62,34 @@ pub fn palette(dark: bool) -> Palette {
             text: ui.Color.srgb(10u8, 10u8, 10u8, 1.0)            // #0A0A0A
             muted: ui.Color.srgb(46u8, 46u8, 46u8, 1.0)           // #2E2E2E
             subtle: ui.Color.srgb(92u8, 92u8, 92u8, 1.0)          // #5C5C5C
-            accent: ui.Color.srgb(201u8, 25u8, 51u8, 1.0)         // #C91933 (Blood red AA on white)
-            accent_hover: ui.Color.srgb(220u8, 31u8, 58u8, 1.0)   // #DC1F3A (official Blood --bs-red)
+            accent: ui.Color.srgb(201u8, 25u8, 51u8, 1.0)         // #C91933
+            accent_hover: ui.Color.srgb(220u8, 31u8, 58u8, 1.0)   // #DC1F3A
             accent_pressed: ui.Color.srgb(158u8, 18u8, 39u8, 1.0) // #9E1227
             accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            ok_ink: ui.Color.srgb(21u8, 128u8, 61u8, 1.0)
-            warn_ink: ui.Color.srgb(161u8, 98u8, 7u8, 1.0)
+            ok_ink: ui.Color.srgb(18u8, 118u8, 54u8, 1.0)         // #127636 (5.07:1 on #F2F2F2)
+            warn_ink: ui.Color.srgb(161u8, 98u8, 7u8, 1.0)        // #A16207
         }
     }
 }
 
+pub fn ctl_size(touch: bool) -> f32 {
+    if touch { 48.0 } else { 40.0 }
+}
+
+pub fn hdr_ctl_size(touch: bool) -> f32 {
+    if touch { 48.0 } else { 36.0 }
+}
+
+pub fn dock_height(touch: bool) -> f32 {
+    ctl_size(touch) + SPACE_INSET * 2.0
+}
+
 pub fn font_sans(pt: f32, face: u8) -> ui.Font {
-    ui.Font { size_pt: pt, face, explicit_face: true, ..ui.Font.body() }
+    ui.Font.sized(pt, face)
 }
 
 pub fn font_mono(pt: f32) -> ui.Font {
-    ui.Font { size_pt: pt, face: ui.FACE_TABULAR_MONO, explicit_face: true, tabular_digits: true, ..ui.Font.body() }
+    ui.Font { tabular_digits: true, ..ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
 }
 
 pub fn st_text(mut v: ui.View<Msg>, col: ui.Color, pt: f32, face: u8) -> ui.StyleId {
@@ -94,13 +106,15 @@ pub fn h_divider(mut v: ui.View<Msg>, key: str, p: Palette) {
     v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
 }
 
-/// Unified 40x40 square icon button (radius 10pt -> exact concentric fit inside 16pt / 6pt docks!).
+/// Unified square icon button (radius 10pt -> concentric inside 16pt / 6pt docks & headers).
 pub fn icon_btn(
     mut v: ui.View<Msg>,
     key: str,
     atlas: IconAtlas,
     icon: u64,
     active: bool,
+    sz: f32,
+    a11y_label: str,
     p: Palette,
     move msg: Msg,
 ) {
@@ -120,19 +134,23 @@ pub fn icon_btn(
         })
     }
     let tone: IconTone = if active { .Text } else { .Muted }
-    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        draw_icon(mut v, "ic", atlas, icon, tone, 17.0)
+        v.describe_label(a11y_label)
+        draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
     }
 }
 
-/// Compact 36x36 square icon button for 48pt sub-header rows (radius 10pt -> concentric inside 16pt / 6pt panels!).
-pub fn icon_btn_hdr(
+/// Square icon toggle button exposing `describe_switch(active)` for assistive technology.
+pub fn icon_toggle_btn(
     mut v: ui.View<Msg>,
     key: str,
     atlas: IconAtlas,
     icon: u64,
     active: bool,
+    sz: f32,
+    a11y_label: str,
     p: Palette,
     move msg: Msg,
 ) {
@@ -152,18 +170,40 @@ pub fn icon_btn_hdr(
         })
     }
     let tone: IconTone = if active { .Text } else { .Muted }
-    v.row(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        draw_icon(mut v, "ic", atlas, icon, tone, 16.0)
+        v.describe_label(a11y_label)
+        v.describe_switch(active)
+        draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
     }
 }
 
-/// Primary 40x40 circular accent icon button (Play/Pause, Capture shutter — matches 40pt dock controls!).
+/// Quiet non-interactive disabled icon slot (e.g., voice unavailable).
+pub fn icon_btn_disabled(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    sz: f32,
+    a11y_label: str,
+) {
+    let st = v.style(ui.Style { opacity: 0.42, radius: 10.0 })
+    let ic_sz: f32 = if sz >= 46.0 { 19.0 } else { 17.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_label(a11y_label)
+        draw_icon(mut v, "ic", atlas, icon, .Muted, ic_sz)
+    }
+}
+
+/// Primary circular accent icon button (Play/Pause).
 pub fn icon_circle_accent(
     mut v: ui.View<Msg>,
     key: str,
     atlas: IconAtlas,
     icon: u64,
+    sz: f32,
+    a11y_label: str,
     p: Palette,
     move msg: Msg,
 ) {
@@ -173,19 +213,22 @@ pub fn icon_circle_accent(
         pressed_bg: .Some(p.accent_pressed)
         corners: .Circle
     })
-    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let ic_sz: f32 = if sz >= 46.0 { 20.0 } else { 18.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        draw_icon(mut v, "ic", atlas, icon, .OnAccent, 18.0)
+        v.describe_label(a11y_label)
+        draw_icon(mut v, "ic", atlas, icon, .OnAccent, ic_sz)
     }
 }
 
-/// Clean 40pt accent CTA pill with icon + concise label (radius 10pt).
+/// Accent CTA pill with icon + concise label (radius 10pt).
 pub fn accent_btn(
     mut v: ui.View<Msg>,
     key: str,
     atlas: IconAtlas,
     icon: u64,
     label: str,
+    h: f32,
     p: Palette,
     move msg: Msg,
 ) {
@@ -196,21 +239,23 @@ pub fn accent_btn(
         radius: 10.0
         pad: ui.Insets.xy(16.0, 0.0)
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, gap: 8.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 8.0, style: st }) { mut v =>
         v.on_click(move msg)
+        v.describe_label(label)
         draw_icon(mut v, "ic", atlas, icon, .OnAccent, 16.0)
         let ts = st_text(mut v, p.accent_ink, 14.0, ui.FACE_MEDIUM)
         v.text("lbl", label, ts)
     }
 }
 
-/// Clean 40pt secondary action button (exact same 40pt height & 10pt radius as `accent_btn` and `icon_btn`!).
+/// Secondary action button matching `accent_btn` height & concentric 10pt radius.
 pub fn secondary_btn(
     mut v: ui.View<Msg>,
     key: str,
     atlas: IconAtlas,
     icon: u64,
     label: str,
+    h: f32,
     p: Palette,
     move msg: Msg,
 ) {
@@ -221,16 +266,17 @@ pub fn secondary_btn(
         radius: 10.0
         pad: ui.Insets.xy(14.0, 0.0)
     })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
         v.on_click(move msg)
+        v.describe_label(label)
         draw_icon(mut v, "ic", atlas, icon, .Text, 16.0)
         let ts = st_text(mut v, p.text, 13.0, ui.FACE_MEDIUM)
         v.text("lbl", label, ts)
     }
 }
 
-/// Zero-shift 36pt segmented pill tab button (uniform FACE_MEDIUM prevents any width shift on click!).
-/// `fixed_w`: pass `> 0.0` for fixed-width tabs (e.g. Top Nav 96pt), `0.0` for `.Hug`, `-1.0` for `.Fill`.
+/// Zero-shift segmented pill tab button (`FACE_MEDIUM` uniform weight -> 0.00px shift on select).
+/// `fixed_w`: `> 0.0` fixed pt, `0.0` `.Hug`, `< 0.0` `.Fill`.
 pub fn seg_tab_btn(
     mut v: ui.View<Msg>,
     key: str,
@@ -239,6 +285,7 @@ pub fn seg_tab_btn(
     label: str,
     active: bool,
     fixed_w: f32,
+    h: f32,
     radius: f32,
     p: Palette,
     move msg: Msg,
@@ -249,7 +296,7 @@ pub fn seg_tab_btn(
             hover_bg: .Some(p.pressed)
             pressed_bg: .Some(p.pressed)
             radius
-            pad: ui.Insets.xy(12.0, 0.0)
+            pad: ui.Insets.xy(10.0, 0.0)
         })
     } else {
         v.style(ui.Style {
@@ -257,14 +304,14 @@ pub fn seg_tab_btn(
             hover_bg: .Some(p.raised)
             pressed_bg: .Some(p.pressed)
             radius
-            pad: ui.Insets.xy(12.0, 0.0)
+            pad: ui.Insets.xy(10.0, 0.0)
         })
     }
     v.row(
         key,
         ui.Box {
             w: if fixed_w > 0.0 { .Fixed { pt: fixed_w } } else if fixed_w < 0.0 { .Fill } else { .Hug }
-            h: .Fixed { pt: 36.0 }
+            h: .Fixed { pt: h }
             align: .Center
             justify: .Center
             gap: 6.0
@@ -272,6 +319,8 @@ pub fn seg_tab_btn(
         },
     ) { mut v =>
         v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_radio(active)
         if icon is .Some(ic) {
             draw_icon(mut v, "ic", atlas, ic, if active { .Text } else { .Muted }, 15.0)
         }
@@ -281,12 +330,71 @@ pub fn seg_tab_btn(
     }
 }
 
-/// Unified 40pt dock-height mono chip (radius 10pt -> concentric with 16pt / 6pt floating docks!).
+@derive(Copy, Eq)
+pub enum ChipWidth {
+    Hug
+    Fill
+}
+
+@derive(Copy, Eq)
+pub enum SheetAnchor {
+    Bottom
+    Right
+}
+
+/// Dock-level elevated mono chip (`bg: p.raised`, `radius: 10pt` concentric with `16pt / 6pt` docks).
 pub fn dock_chip(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
     selected: bool,
+    width_mode: ChipWidth,
+    h: f32,
+    p: Palette,
+    move msg: Msg,
+) {
+    let fill_w = width_mode is .Fill
+    let st = if selected {
+        v.style(ui.Style {
+            bg: .Some(p.accent)
+            hover_bg: .Some(p.accent_hover)
+            radius: 10.0
+            pad: ui.Insets.xy(if fill_w { 4.0 } else { 12.0 }, 0.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.raised)
+            hover_bg: .Some(p.pressed)
+            radius: 10.0
+            pad: ui.Insets.xy(if fill_w { 4.0 } else { 12.0 }, 0.0)
+        })
+    }
+    v.row(
+        key,
+        ui.Box {
+            w: if fill_w { .Fill } else { .Hug }
+            h: .Fixed { pt: h }
+            align: .Center
+            justify: .Center
+            style: st
+        },
+    ) { mut v =>
+        v.on_click(move msg)
+        v.describe_label("Move ${label}")
+        let col = if selected { p.accent_ink } else { p.text }
+        let ts = st_mono(mut v, col, 13.0)
+        v.text("m", label, ts)
+    }
+}
+
+/// Recessed mono token chip inside `p.raised` stage cards (`radius: 6pt` concentric inside `10pt` cards).
+pub fn mono_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    selected: bool,
+    w: f32,
+    h: f32,
     p: Palette,
     move msg: Msg,
 ) {
@@ -294,47 +402,46 @@ pub fn dock_chip(
         v.style(ui.Style {
             bg: .Some(p.accent)
             hover_bg: .Some(p.accent_hover)
-            radius: 10.0
-            pad: ui.Insets.xy(12.0, 0.0)
+            radius: 6.0
         })
     } else {
         v.style(ui.Style {
-            bg: .Some(p.raised)
+            bg: .Some(p.surface)
             hover_bg: .Some(p.pressed)
-            radius: 10.0
-            pad: ui.Insets.xy(12.0, 0.0)
+            radius: 6.0
         })
     }
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.describe_label("Step ${label}")
         let col = if selected { p.accent_ink } else { p.text }
-        let ts = st_mono(mut v, col, 13.0)
+        let ts = st_mono(mut v, col, 12.0)
         v.text("m", label, ts)
     }
 }
 
-/// Flat BBlack/BWhite continuous range slider using `ui.kit` math, drag, keyboard & a11y semantics!
-/// Uses `p.accent` Blood Red fill, `p.raised` capsule track, and flat circular thumb (zero drop shadow).
+/// Flat BBlack/BWhite continuous range slider using `ui.kit` math, drag, keyboard & `describe_range` a11y.
 pub fn bblack_slider(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
     value: f32,
     spec: ui.kit.SliderSpec,
+    touch: bool,
     p: Palette,
     on_change: |f32| -> Msg,
 ) {
-    let thumb_sz: f32 = 14.0
+    let thumb_sz: f32 = if touch { 18.0 } else { 14.0 }
     let track_h: f32 = 4.0
+    let hit_h: f32 = if touch { 48.0 } else { 40.0 }
     let width = if spec.width > thumb_sz { spec.width } else { 96.0 }
     let ratio = ui.kit.slider_ratio(value, spec)
     let travel = width - thumb_sz
     let thumb_x = travel * ratio
     let fill_w = if ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
-    let pct = std.f32.round(ratio * 100.0).to_u64()
     let thumb_bg = if p.dark { p.text } else { p.canvas }
 
-    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 28.0 } }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: hit_h } }) { mut v =>
         let action_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
         let owner = v.scope_id().child("action")
         let inc_msg = on_change(ui.kit.slider_step_by(value, 1i64, spec))
@@ -345,7 +452,7 @@ pub fn bblack_slider(
         let max_msg = on_change(ui.kit.slider_from_ratio(1.0, spec))
         v.button_box("action", "", .Fill, .Fill, action_st, inc_msg)
         v.describe_label(label)
-        v.describe_u64(0u8, pct)
+        v.describe_range(value, spec.min, spec.max, true, true)
         let rtl = v.rtl()
         v.on_drag { ev =>
             if ev.kind is .Cancel { return .None }
@@ -391,32 +498,111 @@ pub fn bblack_slider(
     }
 }
 
-/// Compact 30pt recessed mono token chip (clearly legible inside `p.raised` active stage cards!).
-pub fn mono_chip(
+/// Non-shifting floating hint pill overlaid cleanly inside the hero canvas (1px neutral border).
+pub fn draw_hint_pill(mut v: ui.View<Msg>, key: str, text: str, max_w: f32, p: Palette) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_subtle)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, max_w, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+        v.describe_live_polite()
+        let hs = st_text(mut v, p.muted, 12.0, ui.FACE_REGULAR)
+        v.text_box("ht", text, .Hug, .Hug, hs)
+    }
+}
+
+/// Flat BBlack/BWhite modal overlay sheet (bottom sheet on portrait/compact, right drawer on landscape).
+/// Zero drop shadows, 1px neutral border, concentric corners, scrim click & Escape close, safe-area aware.
+pub fn draw_modal_sheet(
     mut v: ui.View<Msg>,
     key: str,
-    label: str,
-    selected: bool,
+    title: str,
+    atlas: IconAtlas,
+    anchor: SheetAnchor,
+    sheet_size: f32,
+    edges: EdgeInsets,
+    touch: bool,
     p: Palette,
-    move msg: Msg,
+    body: |mut ui.View<Msg>| -> (),
 ) {
-    let st = if selected {
-        v.style(ui.Style {
-            bg: .Some(p.accent)
-            hover_bg: .Some(p.accent_hover)
-            radius: 8.0
-        })
-    } else {
-        v.style(ui.Style {
+    let is_right_drawer = anchor is .Right
+    let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, if p.dark { 0.62 } else { 0.36 })
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim_col)
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let bg_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("scrim_tap", ui.Box { w: .Fill, h: .Fill, style: bg_st })
+        v.on_click(.CloseOverlaySheet)
+        v.decorative()
+
+        let radii = if is_right_drawer {
+            ui.CornerRadii.new(16.0, 0.0, 0.0, 16.0)
+        } else {
+            ui.CornerRadii.new(16.0, 16.0, 0.0, 0.0)
+        }
+        let panel_st = v.style(ui.Style {
+            overlay: true
+            blocks_input: true
             bg: .Some(p.surface)
-            hover_bg: .Some(p.pressed)
-            radius: 8.0
+            border: .Some(p.border_subtle)
+            border_w: 1.0
+            radii: .Some(radii)
+            clip_children: true
+            pad: ui.Insets {
+                top: if is_right_drawer { edges.top } else { 0.0 }
+                right: if is_right_drawer { edges.right } else { edges.right }
+                bottom: edges.bottom
+                left: if is_right_drawer { 0.0 } else { edges.left }
+            }
         })
-    }
-    v.row(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        let col = if selected { p.accent_ink } else { p.text }
-        let ts = st_mono(mut v, col, 12.0)
-        v.text("m", label, ts)
+        let close_sz = hdr_ctl_size(touch)
+        let hdr_h = close_sz + SPACE_INSET * 2.0
+
+        if is_right_drawer {
+            v.row("anchor", ui.Box.fill()) { mut v =>
+                v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+                v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
+                    v.describe_dialog()
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+                    let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                    v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                        let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                        v.text("sh_t", title, ts)
+                        v.describe_heading()
+                        icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                    }
+                    h_divider(mut v, "sh_div", p)
+                    body(mut v)
+                }
+            }
+        } else {
+            v.col("anchor", ui.Box.fill()) { mut v =>
+                v.spacer("gap", .Fixed { pt: 0.0 }, .Fill)
+                v.col("panel", ui.Box { w: .Fill, h: .Fixed { pt: sheet_size }, gap: 0.0, style: panel_st }) { mut v =>
+                    v.describe_dialog()
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+                    v.row("grab_w", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                        let grab_st = v.style(ui.Style { bg: .Some(p.border), corners: .Capsule })
+                        v.rect("grab", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 4.0 }, style: grab_st })
+                        v.decorative()
+                    }
+                    let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 0.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                    v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h - 6.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                        let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                        v.text("sh_t", title, ts)
+                        v.describe_heading()
+                        icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                    }
+                    h_divider(mut v, "sh_div", p)
+                    body(mut v)
+                }
+            }
+        }
     }
 }

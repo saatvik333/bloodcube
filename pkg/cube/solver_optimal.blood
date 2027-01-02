@@ -402,7 +402,7 @@ priv fn p2_ida(
     false
 }
 
-priv fn solve_p2(tbl: OptimalTables, g1_cube: CubieCube, max_len: u64) -> Option<Vec<u8>> {
+priv fn solve_p2(tbl: OptimalTables, g1_cube: CubieCube, max_len: u64, prev_face: u8) -> Option<Vec<u8>> {
     let cp = get_cp(g1_cube)
     let ud = get_udep(g1_cube)
     let sp = get_sep(g1_cube)
@@ -417,11 +417,17 @@ priv fn solve_p2(tbl: OptimalTables, g1_cube: CubieCube, max_len: u64) -> Option
     if start_d > max_len { return .None }
     for d in start_d..=max_len {
         path.clear()
-        if p2_ida(tbl, cp, ud, sp, d, 255u8, mut path) {
+        if p2_ida(tbl, cp, ud, sp, d, prev_face, mut path) {
             return .Some(move path)
         }
     }
     .None
+}
+
+priv fn is_p2_move(m: u64) -> bool {
+    let f = m / 3u64
+    let p = m % 3u64
+    f == 0u64 || f == 3u64 || p == 1u64
 }
 
 struct SearchBest {
@@ -430,7 +436,7 @@ struct SearchBest {
     best_p2: Vec<u8> = []
     best_total: u64 = 99u64
     solutions_checked: u64 = 0u64
-    max_solutions: u64 = 6u64
+    max_solutions: u64 = 10u64
 }
 
 priv fn p1_ida(
@@ -453,15 +459,16 @@ priv fn p1_ida(
         if tw != 0u64 || fl != 0u64 || sl != 0u64 { return false }
         let g1 = start.apply_seq(path)
         let p1_len = path.len()
-        // Only seek Phase 2 strictly shorter than our current best total
+        // Only seek Phase 2 strictly shorter than our current best total;
+        // allow up to 18 moves (exact G1 God's number) when no solution is found yet!
         let cap = if best.has_best {
             if best.best_total <= p1_len + 1u64 { return false }
             let want = best.best_total - p1_len - 1u64
-            if want > 16u64 { 16u64 } else { want }
+            if want > 18u64 { 18u64 } else { want }
         } else {
-            16u64
+            18u64
         }
-        let p2_opt = solve_p2(tbl, g1, cap)
+        let p2_opt = solve_p2(tbl, g1, cap, last_face)
         if p2_opt is .Some(p2) {
             let tot = p1_len + p2.len()
             best.solutions_checked += 1u64
@@ -482,6 +489,8 @@ priv fn p1_ida(
     let fl_off = fl * 18u64
     let sl_off = sl * 18u64
     for m in 0..18u64 {
+        // Never end a non-empty Phase 1 on a G1-preserving move (cube was already in G1 at depth - 1!)
+        if rem == 1u64 && is_p2_move(m) { continue }
         let f = (m / 3u64).to_u8()
         if f == last_face { continue }
         if last_face != 255u8 && (f % 3u8) == (last_face % 3u8) && f < last_face { continue }

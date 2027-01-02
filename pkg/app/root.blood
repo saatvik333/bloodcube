@@ -1,32 +1,151 @@
 namespace bloodcube.app
 
-// ZERO-SHIFT ROOT DESKTOP SHELL (Symmetrical 3-Rail Header — 0.00px Shift!)
-// Top bar NEVER holds variable-width status text! Equal `.Fill` left and right
-// rails pin the central Scan / Solve / Learn segmented control dead-center from
-// 720pt all the way to 4K ultrawide with mathematically 0.00px horizontal drift.
+// RESPONSIVE DESKTOP + MOBILE SHELL (Zero-Shift Top Bar / Bottom Nav / Landscape Rail)
+// - Desktop & Compact: 68pt 3-rail top bar (0.00px horizontal drift on tab switch).
+// - MobilePortrait (`412x915`): safe-area aware slim top bar + 48dp+ bottom floating nav bar.
+// - MobileLandscape (`915x412`): safe-area aware 60pt left vertical icon nav rail.
+// - Theme button everywhere: single square icon-only button cycling System -> Dark -> Light -> System
+//   with official Lucide Monitor / Moon / Sun icons.
+
+priv fn theme_icon(mode: ThemeMode) -> u64 {
+    match mode {
+        .System => IC_MONITOR
+        .Dark => IC_MOON
+        .Light => IC_SUN
+    }
+}
+
+priv fn theme_a11y_label(mode: ThemeMode) -> str {
+    match mode {
+        .System => "Theme: System (click for Dark)"
+        .Dark => "Theme: Dark (click for Light)"
+        .Light => "Theme: Light (click for System)"
+    }
+}
+
+priv fn mobile_tab_title(s: AppState) -> str {
+    match s.tab {
+        .Scan => if s.scan_phase == .ReviewFix { "Edit Stickers" } else { "Scan Cube" }
+        .Solve => "Solve"
+        .Learn => if s.show_sandbox { "Sandbox" } else { "Learn" }
+    }
+}
+
+priv fn draw_mobile_bottom_nav(mut v: ui.View<Msg>, s: AppState, p: Palette) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(p.canvas)
+        pad: ui.Insets {
+            top: 4.0
+            right: 12.0 + s.edges.right
+            bottom: 8.0 + s.edges.bottom
+            left: 12.0 + s.edges.left
+        }
+    })
+    v.row("bnav_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 72.0 + s.edges.bottom }, align: .Center, style: wrap_st }) { mut v =>
+        let bar_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            radius: 16.0
+            pad: ui.Insets.all(6.0)
+        })
+        v.row("bnav", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: bar_st }) { mut v =>
+            draw_mobile_nav_item(mut v, "bn_scan", s.icons, IC_CAMERA, "Scan", s.tab == .Scan, p, .SetTab(.Scan))
+            draw_mobile_nav_item(mut v, "bn_solve", s.icons, IC_BOX, "Solve", s.tab == .Solve, p, .SetTab(.Solve))
+            draw_mobile_nav_item(mut v, "bn_learn", s.icons, IC_LEARN, "Learn", s.tab == .Learn, p, .SetTab(.Learn))
+        }
+    }
+}
+
+priv fn draw_mobile_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    atlas: IconAtlas,
+    icon: u64,
+    label: str,
+    active: bool,
+    p: Palette,
+    move msg: Msg,
+) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(p.raised)
+            hover_bg: .Some(p.pressed)
+            pressed_bg: .Some(p.pressed)
+            radius: 10.0
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None
+            hover_bg: .Some(p.raised)
+            pressed_bg: .Some(p.pressed)
+            radius: 10.0
+        })
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 2.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_radio(active)
+        draw_icon(mut v, "ic", atlas, icon, if active { .Text } else { .Muted }, 17.0)
+        let ts = st_text(mut v, if active { p.text } else { p.subtle }, 11.0, ui.FACE_MEDIUM)
+        v.text("lbl", label, ts)
+    }
+}
+
+priv fn draw_landscape_rail(mut v: ui.View<Msg>, s: AppState, p: Palette) {
+    let outer_st = v.style(ui.Style {
+        bg: .Some(p.canvas)
+        pad: ui.Insets {
+            top: 8.0 + s.edges.top
+            right: 4.0
+            bottom: 8.0 + s.edges.bottom
+            left: 8.0 + s.edges.left
+        }
+    })
+    v.col("lrail_wrap", ui.Box { w: .Fixed { pt: 72.0 + s.edges.left }, h: .Fill, style: outer_st }) { mut v =>
+        let rail_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            radius: 16.0
+            pad: ui.Insets.all(6.0)
+        })
+        v.col("lrail", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fill, align: .Center, justify: .SpaceBetween, style: rail_st }) { mut v =>
+            v.col("lr_tabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                icon_btn(mut v, "lr_scan", s.icons, IC_CAMERA, s.tab == .Scan, 48.0, "Scan tab", p, .SetTab(.Scan))
+                icon_btn(mut v, "lr_solve", s.icons, IC_BOX, s.tab == .Solve, 48.0, "Solve tab", p, .SetTab(.Solve))
+                icon_btn(mut v, "lr_learn", s.icons, IC_LEARN, s.tab == .Learn, 48.0, "Learn tab", p, .SetTab(.Learn))
+            }
+            v.col("lr_acts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                icon_btn(mut v, "lr_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
+                icon_btn(mut v, "lr_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+            }
+        }
+    }
+}
 
 pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
-    let p = palette(s.dark)
+    let eff_dark = s.is_dark()
+    let p = palette(eff_dark)
     let vp = v.vp()
-    let vp_w = if vp.w > 320.0 { vp.w } else { 1240.0 }
-    let vp_h = if vp.h > 320.0 { vp.h } else { 800.0 }
-
+    let vp_w = if vp.w > 100.0 { vp.w } else { 1240.0 }
+    let vp_h = if vp.h > 100.0 { vp.h } else { 800.0 }
+    let lc = s.layout_class(ui.Size { w: vp_w, h: vp_h })
+    let touch = s.is_touch_layout(lc)
     let root_st = v.style(ui.Style { bg: .Some(p.canvas) })
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+    v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         // Global desktop keyboard shortcuts
         v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .SetTab(.Scan))       // 1
         v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .SetTab(.Solve))      // 2
         v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, .SetTab(.Learn))      // 3
         v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods {}, .ToggleMirror)       // m
         v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .OrbitReset)         // r
-        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, .ToggleTheme)        // t
+        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, .CycleTheme)         // t
         v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods {}, .ToggleStageDrawer)  // d
         v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods {}, .ToggleHints)        // i
         v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods {}, .ToggleVoice)        // v
         v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods {}, .NudgeSpeed(-5i64))   // -
         v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods {}, .NudgeSpeed(5i64))    // =
-        if s.tab == .Scan {
+        if s.stage_drawer_open || s.lesson_sheet_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+        } else if s.tab == .Scan {
             if s.scan_phase == .ReviewFix {
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToCamera)
             }
@@ -40,43 +159,140 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
             v.key(ui.KeyIn.Left, ui.Mods {}, .StepLessonDemoBack)
         }
 
-        // Unified 68pt Top Bar: Equal .Fill Left | Dead-Center Fixed Nav | Equal .Fill Right
-        let bar_st = v.style(ui.Style {
-            bg: .Some(p.canvas)
-            pad: ui.Insets.xy(24.0, 10.0)
-        })
-        v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 68.0 }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
-            // Left rail: Contextual Back button on ReviewFix ONLY (zero shifting status text!)
-            v.row("hdr_left", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Start }) { mut v =>
-                if s.tab == .Scan && s.scan_phase == .ReviewFix {
-                    secondary_btn(mut v, "hdr_back", s.icons, IC_ARROW_LEFT, "Back", p, .BackToCamera)
+        if lc is .MobileLandscape {
+            let rail_w = 72.0 + s.edges.left
+            let body_w = if vp_w > rail_w + 120.0 { vp_w - rail_w - s.edges.right } else { 300.0 }
+            let body_h = if vp_h > s.edges.top + s.edges.bottom + 120.0 { vp_h - s.edges.top - s.edges.bottom } else { 300.0 }
+            v.row("land_shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_landscape_rail(mut v, s, p)
+                let body_pad = v.style(ui.Style {
+                    pad: ui.Insets { top: s.edges.top, right: s.edges.right, bottom: s.edges.bottom, left: 0.0 }
+                })
+                v.col("land_body", ui.Box { w: .Fill, h: .Fill, style: body_pad }) { mut v =>
+                    match s.tab {
+                        .Scan => draw_scan_view(mut v, s, lc, body_w, body_h, p)
+                        .Solve => draw_solve_view(mut v, s, lc, body_w, body_h, p)
+                        .Learn => draw_learn_view(mut v, s, lc, body_w, body_h, p)
+                    }
                 }
             }
+        } else if lc is .MobilePortrait {
+            let top_h = 56.0 + s.edges.top
+            let bnav_h = 72.0 + s.edges.bottom
+            let safe_w = if vp_w > s.edges.left + s.edges.right + 120.0 { vp_w - s.edges.left - s.edges.right } else { 320.0 }
+            let body_h = if vp_h > top_h + bnav_h + 120.0 { vp_h - top_h - bnav_h } else { 320.0 }
 
-            // Center: Fixed-width 92pt mode tabs -> 0.00px horizontal shift at every window size!
-            let seg_st = v.style(ui.Style {
-                bg: .Some(p.surface)
-                radius: 14.0
-                pad: ui.Insets.all(6.0)
-            })
-            v.row("nav_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                seg_tab_btn(mut v, "t_scan", s.icons, .Some(IC_CAMERA), "Scan", s.tab == .Scan, 92.0, 8.0, p, .SetTab(.Scan))
-                seg_tab_btn(mut v, "t_solve", s.icons, .Some(IC_BOX), "Solve", s.tab == .Solve, 92.0, 8.0, p, .SetTab(.Solve))
-                seg_tab_btn(mut v, "t_learn", s.icons, .Some(IC_LEARN), "Learn", s.tab == .Learn, 92.0, 8.0, p, .SetTab(.Learn))
+            v.col("port_shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                let mbar_st = v.style(ui.Style {
+                    bg: .Some(p.canvas)
+                    pad: ui.Insets {
+                        top: 4.0 + s.edges.top
+                        right: 12.0 + s.edges.right
+                        bottom: 4.0
+                        left: 12.0 + s.edges.left
+                    }
+                })
+                v.row("m_topbar", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, align: .Center, justify: .SpaceBetween, style: mbar_st }) { mut v =>
+                    v.row("m_tl", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                        if s.tab == .Scan && s.scan_phase == .ReviewFix {
+                            icon_btn(mut v, "m_back", s.icons, IC_ARROW_LEFT, false, 48.0, "Back to camera", p, .BackToCamera)
+                        }
+                        let ts = st_text(mut v, p.text, 17.0, ui.FACE_SEMIBOLD)
+                        v.text("m_ttl", mobile_tab_title(s), ts)
+                        v.describe_heading()
+                    }
+                    v.row("m_tr", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                        icon_btn(mut v, "m_scr", s.icons, IC_SHUFFLE, false, 48.0, "Load sample scramble", p, .LoadSampleScramble)
+                        icon_btn(mut v, "m_thm", s.icons, theme_icon(s.theme_mode), false, 48.0, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+                    }
+                }
+
+                let mbody_st = v.style(ui.Style {
+                    pad: ui.Insets { top: 0.0, right: s.edges.right, bottom: 0.0, left: s.edges.left }
+                })
+                v.col("m_body", ui.Box { w: .Fill, h: .Fill, style: mbody_st }) { mut v =>
+                    match s.tab {
+                        .Scan => draw_scan_view(mut v, s, lc, safe_w, body_h, p)
+                        .Solve => draw_solve_view(mut v, s, lc, safe_w, body_h, p)
+                        .Learn => draw_learn_view(mut v, s, lc, safe_w, body_h, p)
+                    }
+                }
+
+                draw_mobile_bottom_nav(mut v, s, p)
             }
+        } else {
+            // Desktop & Compact: Unified 68pt 3-Rail Top Bar (0.00px horizontal drift!)
+            let top_h = 68.0 + s.edges.top
+            let safe_w = if vp_w > s.edges.left + s.edges.right + 200.0 { vp_w - s.edges.left - s.edges.right } else { 720.0 }
+            let body_h = if vp_h > top_h + s.edges.bottom + 120.0 { vp_h - top_h - s.edges.bottom } else { 492.0 }
+            let btn_sz = ctl_size(touch)
 
-            // Right rail: Two quiet square Lucide icon buttons (Scramble + Theme cycle)
-            v.row("hdr_act", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
-                icon_btn(mut v, "scr", s.icons, IC_SHUFFLE, false, p, .LoadSampleScramble)
-                icon_btn(mut v, "theme", s.icons, if s.dark { IC_MOON } else { IC_SUN }, false, p, .ToggleTheme)
+            v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                let bar_st = v.style(ui.Style {
+                    bg: .Some(p.canvas)
+                    pad: ui.Insets {
+                        top: 10.0 + s.edges.top
+                        right: 24.0 + s.edges.right
+                        bottom: 10.0
+                        left: 24.0 + s.edges.left
+                    }
+                })
+                v.row("topbar", ui.Box { w: .Fill, h: .Fixed { pt: top_h }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+                    v.row("hdr_left", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Start }) { mut v =>
+                        if s.tab == .Scan && s.scan_phase == .ReviewFix {
+                            secondary_btn(mut v, "hdr_back", s.icons, IC_ARROW_LEFT, "Back", btn_sz, p, .BackToCamera)
+                        }
+                    }
+
+                    let seg_st = v.style(ui.Style {
+                        bg: .Some(p.surface)
+                        radius: 14.0
+                        pad: ui.Insets.all(6.0)
+                    })
+                    v.row("nav_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
+                        seg_tab_btn(mut v, "t_scan", s.icons, .Some(IC_CAMERA), "Scan", s.tab == .Scan, 92.0, 36.0, 8.0, p, .SetTab(.Scan))
+                        seg_tab_btn(mut v, "t_solve", s.icons, .Some(IC_BOX), "Solve", s.tab == .Solve, 92.0, 36.0, 8.0, p, .SetTab(.Solve))
+                        seg_tab_btn(mut v, "t_learn", s.icons, .Some(IC_LEARN), "Learn", s.tab == .Learn, 92.0, 36.0, 8.0, p, .SetTab(.Learn))
+                    }
+
+                    v.row("hdr_act", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                        icon_btn(mut v, "scr", s.icons, IC_SHUFFLE, false, btn_sz, "Load sample scramble", p, .LoadSampleScramble)
+                        icon_btn(mut v, "theme", s.icons, theme_icon(s.theme_mode), false, btn_sz, theme_a11y_label(s.theme_mode), p, .CycleTheme)
+                    }
+                }
+
+                let dbody_st = v.style(ui.Style {
+                    pad: ui.Insets { top: 0.0, right: s.edges.right, bottom: s.edges.bottom, left: s.edges.left }
+                })
+                v.col("d_body", ui.Box { w: .Fill, h: .Fill, style: dbody_st }) { mut v =>
+                    match s.tab {
+                        .Scan => draw_scan_view(mut v, s, lc, safe_w, body_h, p)
+                        .Solve => draw_solve_view(mut v, s, lc, safe_w, body_h, p)
+                        .Learn => draw_learn_view(mut v, s, lc, safe_w, body_h, p)
+                    }
+                }
             }
         }
 
-        let body_h = if vp_h > 76.0 { vp_h - 68.0 } else { 732.0 }
-        match s.tab {
-            .Scan => draw_scan_view(mut v, s, vp_w, body_h, p)
-            .Solve => draw_solve_view(mut v, s, vp_w, body_h, p)
-            .Learn => draw_learn_view(mut v, s, vp_w, body_h, p)
+        // Modal Overlay Sheets for non-Desktop layouts (Stages & Lessons)
+        if !(lc is .Desktop) {
+            let is_land = lc is .MobileLandscape
+            let sheet_sz: f32 = if is_land {
+                if vp_w * 0.42 < 320.0 { 320.0 } else { 340.0 }
+            } else {
+                let h = vp_h * 0.68
+                if h < 340.0 { 340.0 } else if h > 560.0 { 560.0 } else { h }
+            }
+            let anchor: SheetAnchor = if is_land { .Right } else { .Bottom }
+            if s.tab == .Solve && s.stage_drawer_open {
+                draw_modal_sheet(mut v, "stages_sheet", "Stages", s.icons, anchor, sheet_sz, s.edges, touch, p) { mut v =>
+                    draw_stages_list(mut v, s, touch, p)
+                }
+            } else if s.tab == .Learn && s.lesson_sheet_open {
+                draw_modal_sheet(mut v, "lessons_sheet", "Lessons", s.icons, anchor, sheet_sz, s.edges, touch, p) { mut v =>
+                    draw_learn_list_body(mut v, s, touch, p)
+                }
+            }
         }
     }
 }

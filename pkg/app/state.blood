@@ -1,9 +1,88 @@
 namespace bloodcube.app
 
-// APPLICATION STATE (Continuous Self-Verifying Scan, Speed Slider & Voice Coach)
+// APPLICATION STATE & MOTION PHYSICS (Pure `caps: []`, Shared Desktop + Android)
+// - Real monotonic `dt_s` animation timing (clamped 0.0..0.05s) with `pkg/motion` springs.
+// - 180° turns take 1.35x duration; speedcube magnetic detent settle; reduce_motion aware.
+// - Orbit inertia damping, shortest-angle spring OrbitReset, seamless Revealing -> Solve handoff.
+// - Animated FIFO Sandbox move queue, host-agnostic `HostCmd` queue, ThemeMode System/Dark/Light.
 
-pub const SPEAK_SOLVED: u8 = 254u8
-pub const SPEAK_STOP: u8 = 255u8
+pub const VOICE_SOLVED: u8 = 254u8
+pub const VOICE_STOP: u8 = 255u8
+
+priv const DEFAULT_YAW: f32 = bloodcube.render.HOME_YAW
+priv const DEFAULT_PITCH: f32 = bloodcube.render.HOME_PITCH
+const TAU: f32 = motion.TAU
+const SANDBOX_QUEUE_CAP: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct EdgeInsets {
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+    pub left: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LayoutClass {
+    MobilePortrait
+    MobileLandscape
+    Compact
+    Desktop
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    System
+    Dark
+    Light
+}
+
+@derive(Copy, Eq, Show)
+pub enum CamPermission {
+    Unknown
+    Granted
+    Denied
+    PermanentlyDenied
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraFacing {
+    External
+    Back
+    Front
+}
+
+pub struct CameraInfo {
+    pub id: str
+    pub label: str
+    pub facing: CameraFacing = .External
+}
+
+@derive(Copy, Eq, Show)
+pub enum HapticEvent {
+    Tick
+    FaceLocked
+    CubeVerified
+    Solved
+    Warning
+}
+
+/// Host-agnostic command queue drained by `app/desktop` and `app/android` after every update.
+@derive(Copy, Eq, Show)
+pub enum HostCmd {
+    SelectCamera { index: u64 }
+    RetryCamera
+    RequestCameraPermission
+    OpenAppSettings
+    SetTorch { on: bool }
+    SetMirror { on: bool }
+    KeepScreenOn { on: bool }
+    Speak { code: u8 }
+    Haptic { event: HapticEvent }
+    SetTheme { dark: bool }
+    ExitApp
+}
 
 @derive(Copy, Eq)
 pub enum Tab {
@@ -14,9 +93,9 @@ pub enum Tab {
 
 @derive(Copy, Eq)
 pub enum ScanPhase {
-    Capturing // Live camera + real-time automatic AR cube face detection
-    ReviewFix // Clean centered 2D net + Back button + Auto-Fix
-    Revealing // Brief smooth 3D spin transition straight into Solve
+    Capturing
+    ReviewFix
+    Revealing
 }
 
 @derive(Copy, Eq)
@@ -26,17 +105,32 @@ pub enum WinId {
 
 @derive(Copy, Eq)
 pub enum Msg {
-    Tick
-    SetTab(Tab)
-    ToggleTheme
+    Tick(f32)
+    SetEdges(EdgeInsets)
+    SetSystemDark(bool)
+    SetReduceMotion(bool)
+    SetTouchHost(bool)
+    SetCamPermission(CamPermission)
+    SetCanTorch(bool)
+    SetTorchState(bool)
+    SetVoiceAvailable(bool)
+    SetVoiceBusy(bool)
+    BackPressed
 
-    // Scan flow (fully automatic — zero redundant capture button!)
+    SetTab(Tab)
+    CycleTheme
+
+    // Scan
     CycleCamera
     RetryCamera
+    RequestCameraPermission
+    OpenAppSettings
+    ToggleTorch
     ToggleMirror
     RemoveScannedSlot(u64)
     OpenReviewFix
     BackToCamera
+    SelectFixFace(u8)
     ClearScan
     SelectPaintColor(u8)
     PaintSticker(u64)
@@ -45,27 +139,31 @@ pub enum Msg {
     ResetSolved
     ProceedToSolve
 
-    // Solve flow (continuous speed slider + spoken voice coach)
+    // Solve
     SetMethod(bloodcube.cube.SolveMethod)
     TogglePlay
     StepForward
     StepBack
     JumpStep(u64)
     JumpStage(u64)
-    SetSpeedPct(u64) // 15..200 -> 0.15x..2.00x
+    SetSpeedPct(u64)
     NudgeSpeed(i64)
     ToggleVoice
     ToggleHints
     ToggleStageDrawer
+    CloseOverlaySheet
 
     // 3D Orbit
     OrbitStart(f32, f32)
     OrbitMove(f32, f32)
+    OrbitEnd
+    OrbitCancel
     OrbitReset
 
-    // Learn flow
+    // Learn & Sandbox
     SelectTier(bloodcube.learn.SkillTier)
     SelectLesson(u64)
+    ToggleLessonSheet
     WatchLessonDemo
     StepLessonDemo
     StepLessonDemoBack
@@ -77,8 +175,17 @@ pub enum Msg {
 
 pub struct AppState {
     pub tab: Tab = .Scan
+    pub theme_mode: ThemeMode = .System
+    pub system_dark: bool = true
     pub dark: bool = true
+    pub reduce_motion: bool = false
+    pub touch_host: bool = false
+    pub edges: EdgeInsets = EdgeInsets {}
     pub icons: IconAtlas = IconAtlas {}
+
+    // Host Command Queue
+    pub host_cmds: Vec<HostCmd> = []
+    pub last_keep_screen_on: bool = false
 
     // Automatic Free-Position Multi-Scale Scan State
     pub scan_phase: ScanPhase = .Capturing
@@ -87,14 +194,21 @@ pub struct AppState {
     pub detected: bloodcube.vision.DetectedFace = bloodcube.vision.DetectedFace {}
     pub already_seen: bool = false
     pub paint_color: u8 = 0u8
+    pub fix_face: u8 = 2u8
     pub scramble_seed: u64 = 42u64
-    pub reveal_ticks: u64 = 0u64
+    pub flash_s: f32 = 0.0
+    pub reveal_t_s: f32 = 0.0
+    pub reveal_dur_s: f32 = 0.85
+    pub reveal_start_yaw: f32 = -0.56
+    pub reveal_start_pitch: f32 = 0.44
+    pub reveal_target_yaw: f32 = -0.56
 
     // Camera State
-    pub cam_names: Vec<str> = []
-    pub cam_paths: Vec<str> = []
+    pub cameras: Vec<CameraInfo> = []
     pub active_cam: u64 = 0u64
-    pub want_cam_switch: Option<u64> = .None
+    pub cam_permission: CamPermission = .Unknown
+    pub can_torch: bool = false
+    pub torch_on: bool = false
     pub cam_image: ui.ImageId = ui.ImageId.none()
     pub cam_w: u64 = 640u64
     pub cam_h: u64 = 360u64
@@ -103,9 +217,8 @@ pub struct AppState {
     pub mirror_cam: bool = true
     pub cam_frame_seq: u64 = 0u64
     pub last_stab_seq: u64 = 0u64
-    pub flash_ticks: u64 = 0u64
 
-    // Solve Coach State (Continuous Speed Slider 0.15x..2.00x + Voice Instructions)
+    // Solve Coach State
     pub method: bloodcube.cube.SolveMethod = .Beginner
     pub sol_lbl: Option<bloodcube.cube.Solution> = .None
     pub sol_cfop: Option<bloodcube.cube.Solution> = .None
@@ -113,49 +226,148 @@ pub struct AppState {
     pub opt_tables: Option<bloodcube.cube.OptimalTables> = .None
     pub step_idx: u64 = 0u64
     pub playing: bool = false
-    pub speed_pct: u64 = 50u64 // Default 0.50x (~1.85s/move); slider spans 0.15x (~5.0s/move) .. 2.00x!
+    pub speed_pct: u64 = 50u64
     pub voice_enabled: bool = true
     pub voice_available: bool = true
     pub voice_busy: bool = false
-    pub want_speak: Option<u8> = .None
     pub show_hints: bool = false
     pub stage_drawer_open: bool = false
+    pub lesson_sheet_open: bool = false
 
-    // 3D Animation & Orbit
+    // 3D Spring Slice Animation (Solve — delegated to `pkg/render/motion_physics`)
+    pub solve_turn: bloodcube.render.SliceTurn = bloodcube.render.SliceTurn {}
     pub anim_active: bool = false
     pub anim_move: u8 = 255u8
-    pub anim_t: f32 = 0.0
     pub anim_forward: bool = true
-    pub anim_pause_ticks: u64 = 0u64
-    pub yaw: f32 = -0.56
-    pub pitch: f32 = 0.44
-    pub drag_yaw0: f32 = -0.56
-    pub drag_pitch0: f32 = 0.44
+    pub anim_angle_rad: f32 = 0.0
+    pub anim_pause_s: f32 = 0.0
+
+    // 3D Orbit, Inertia & Spring Reset (delegated to `pkg/render/motion_physics.OrbitRig`)
+    pub orbit: bloodcube.render.OrbitRig = bloodcube.render.OrbitRig {}
+    pub yaw: f32 = bloodcube.render.HOME_YAW
+    pub pitch: f32 = bloodcube.render.HOME_PITCH
+    pub drag_active: bool = false
+    pub yaw_vel: f32 = 0.0
+    pub pitch_vel: f32 = 0.0
+    pub last_dt_s: f32 = 0.016
+    pub orbit_reset_active: bool = false
     pub idle_spin_phase: f32 = 0.0
 
-    // Learn Academy State
+    // Choreographed Turn Arrow (delegated to `pkg/render/motion_physics.ArrowMotion`)
+    pub arrow_motion: bloodcube.render.ArrowMotion = bloodcube.render.ArrowMotion {
+        opacity: motion.Value { x: 1.0, v: 0.0, to: 1.0 }
+        phase_s: 0.0
+    }
+    pub arrow_opacity: f32 = 1.0
+    pub arrow_pulse: f32 = 0.0
+
+    // Learn Academy & Animated Sandbox Queue
     pub learn_tier: bloodcube.learn.SkillTier = .Beginner
     pub lessons: Vec<bloodcube.learn.Lesson> = []
     pub selected_lesson: u64 = 0u64
     pub demo_sol: Option<bloodcube.cube.Solution> = .None
     pub demo_step: u64 = 0u64
     pub demo_playing: bool = true
+    pub demo_turn: bloodcube.render.SliceTurn = bloodcube.render.SliceTurn {}
     pub demo_anim_active: bool = false
     pub demo_anim_move: u8 = 255u8
-    pub demo_anim_t: f32 = 0.0
-    pub demo_pause_ticks: u64 = 30u64
+    pub demo_angle_rad: f32 = 0.0
+    pub demo_pause_s: f32 = 0.50
     pub show_sandbox: bool = false
     pub sandbox_cube: bloodcube.cube.FaceletCube = bloodcube.cube.FaceletCube.solved()
+    pub sandbox_queue: Vec<u8> = []
+    pub sandbox_turn: bloodcube.render.SliceTurn = bloodcube.render.SliceTurn {}
+    pub sandbox_anim_active: bool = false
+    pub sandbox_anim_move: u8 = 255u8
+    pub sandbox_angle_rad: f32 = 0.0
 }
 
-pub fn AppState.init(move cam_names: Vec<str>, move cam_paths: Vec<str>) -> AppState {
+pub fn AppState.init(move cameras: Vec<CameraInfo>, touch_host: bool) -> AppState {
+    let default_mirror = if cameras.len() > 0u64 {
+        !(cameras[0u64].facing is .Back)
+    } else {
+        !touch_host
+    }
     let lessons = bloodcube.learn.all_lessons()
-    let st = AppState { cam_names: move cam_names, cam_paths: move cam_paths, lessons }
+    let st = AppState {
+        cameras: move cameras
+        touch_host
+        mirror_cam: default_mirror
+        lessons
+    }
     if st.lessons.len() > 1u64 {
         st.selected_lesson = 1u64
         st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
     }
     st
+}
+
+pub fn AppState.is_dark(s: AppState) -> bool {
+    match s.theme_mode {
+        .System => s.system_dark
+        .Dark => true
+        .Light => false
+    }
+}
+
+pub fn AppState.layout_class(s: AppState, vp: ui.Size) -> LayoutClass {
+    let raw_w = if vp.w > 100.0 { vp.w } else { 1240.0 }
+    let raw_h = if vp.h > 100.0 { vp.h } else { 800.0 }
+    let safe_w = raw_w - s.edges.left - s.edges.right
+    let safe_h = raw_h - s.edges.top - s.edges.bottom
+    if safe_h < 500.0 && safe_w > safe_h {
+        .MobileLandscape
+    } else if safe_w < 600.0 && safe_h >= safe_w {
+        .MobilePortrait
+    } else if safe_w < 860.0 {
+        .Compact
+    } else {
+        .Desktop
+    }
+}
+
+pub fn AppState.is_touch_layout(s: AppState, lc: LayoutClass) -> bool {
+    s.touch_host || (lc is .MobilePortrait | .MobileLandscape)
+}
+
+pub fn AppState.wants_high_refresh(s: AppState) -> bool {
+    if !s.icons.loaded { return true }
+    if s.anim_active || s.demo_anim_active || s.sandbox_anim_active || s.sandbox_queue.len() > 0u64 {
+        return true
+    }
+    if s.orbit.is_moving() || s.orbit_reset_active || s.drag_active { return true }
+    let mode = bloodcube.render.motion_mode(s.reduce_motion)
+    if s.arrow_motion.is_animating(arrow_target_visible(s), mode) { return true }
+    if s.flash_s > 0.0 { return true }
+    if s.tab == .Scan && (s.scan_phase == .Revealing || (s.scan_phase == .Capturing && (s.cam_streaming || !s.reduce_motion))) {
+        return true
+    }
+    if s.tab == .Solve && (s.playing || s.voice_busy || (!s.reduce_motion && is_solved_resting(s))) {
+        return true
+    }
+    if s.tab == .Learn && !s.show_sandbox && s.demo_playing {
+        return true
+    }
+    if !s.reduce_motion && arrow_target_visible(s) {
+        return true
+    }
+    false
+}
+
+pub fn AppState.can_handle_back(s: AppState) -> bool {
+    if s.stage_drawer_open || s.lesson_sheet_open { return true }
+    if s.tab == .Scan && s.scan_phase == .ReviewFix { return true }
+    if s.tab != .Scan { return true }
+    false
+}
+
+pub fn AppState.drain_host_cmds(mut s: AppState) -> Vec<HostCmd> {
+    let out: Vec<HostCmd> = []
+    for c in s.host_cmds {
+        out.push(c)
+    }
+    s.host_cmds.clear()
+    out
 }
 
 pub fn AppState.active_solution(s: AppState) -> Option<view bloodcube.cube.Solution> {
@@ -164,6 +376,94 @@ pub fn AppState.active_solution(s: AppState) -> Option<view bloodcube.cube.Solut
         .Cfop => if s.sol_cfop is .Some(sol) { .Some(sol) } else { .None }
         .Optimal => if s.sol_opt is .Some(sol) { .Some(sol) } else { .None }
     }
+}
+
+/// Generic camera label normalizer (zero hardcoded personal hardware names!).
+pub fn short_camera_label(cam: CameraInfo, idx: u64, total: u64) -> str {
+    match cam.facing {
+        .Back => return "Rear"
+        .Front => return "Front"
+        .External => {}
+    }
+    let clean = cam.label.trim()
+    if clean.is_empty() {
+        return if total > 1u64 { "Cam ${idx + 1u64}" } else { "Camera" }
+    }
+    let s = clean.clone()
+    if s.starts_with("Integrated ") && s.len() > 11u64 { s = s[11u64..s.len()].clone() }
+    if s.starts_with("USB ") && s.len() > 4u64 { s = s[4u64..s.len()].clone() }
+    if s.starts_with("HD ") && s.len() > 3u64 { s = s[3u64..s.len()].clone() }
+    let colon = s.find(":") catch { NotFound => s.len() }
+    if colon > 0u64 && colon < s.len() { s = s[0u64..colon].clone() }
+    let paren = s.find(" (") catch { NotFound => s.len() }
+    if paren > 0u64 && paren < s.len() { s = s[0u64..paren].clone() }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        if total > 1u64 { "Cam ${idx + 1u64}" } else { "Camera" }
+    } else if trimmed.len() <= 12u64 {
+        trimmed.clone()
+    } else {
+        trimmed[0u64..12u64].trim().clone()
+    }
+}
+
+priv fn push_cmd(mut s: AppState, cmd: HostCmd) {
+    s.host_cmds.push(cmd)
+}
+
+priv fn sync_effective_theme(mut s: AppState) {
+    let eff = s.is_dark()
+    if eff != s.dark {
+        s.dark = eff
+        push_cmd(mut s, .SetTheme { dark: eff })
+    }
+}
+
+priv fn sync_keep_screen_on(mut s: AppState) {
+    let want = (s.tab == .Scan && s.scan_phase == .Capturing && s.cam_streaming)
+        || (s.tab == .Solve && s.playing)
+        || (s.tab == .Learn && !s.show_sandbox && s.demo_playing)
+    if want != s.last_keep_screen_on {
+        s.last_keep_screen_on = want
+        push_cmd(mut s, .KeepScreenOn { on: want })
+    }
+}
+
+priv fn emit_haptic(mut s: AppState, event: HapticEvent) {
+    push_cmd(mut s, .Haptic { event })
+}
+
+priv fn clamp_speed_pct(pct: u64) -> u64 {
+    if pct < 15u64 { 15u64 } else if pct > 200u64 { 200u64 } else { pct }
+}
+
+priv fn sync_orbit_fields(mut s: AppState) {
+    s.yaw = s.orbit.yaw
+    s.pitch = s.orbit.pitch
+    s.yaw_vel = s.orbit.yaw_vel
+    s.pitch_vel = s.orbit.pitch_vel
+    s.drag_active = s.orbit.dragging
+    s.orbit_reset_active = s.orbit.resetting
+}
+
+priv fn arrow_target_visible(s: AppState) -> bool {
+    if s.tab == .Solve {
+        let total = active_sol_len(s)
+        !s.anim_active && total > 0u64 && s.step_idx < total
+    } else if s.tab == .Learn && !s.show_sandbox {
+        if s.demo_sol is .Some(sol) {
+            !s.demo_anim_active && s.demo_step < sol.move_count()
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+priv fn is_solved_resting(s: AppState) -> bool {
+    let total = active_sol_len(s)
+    total > 0u64 && s.step_idx >= total
 }
 
 pub fn recompute_solutions(mut s: AppState) {
@@ -183,7 +483,7 @@ pub fn recompute_solutions(mut s: AppState) {
         s.step_idx = 0u64
         s.playing = false
         s.anim_active = false
-        s.anim_t = 0.0
+        s.anim_angle_rad = 0.0
     } else {
         s.sol_lbl = .None
         s.sol_cfop = .None
@@ -191,81 +491,57 @@ pub fn recompute_solutions(mut s: AppState) {
         s.step_idx = 0u64
         s.playing = false
         s.anim_active = false
+        s.anim_angle_rad = 0.0
     }
 }
 
-/// Un-mirror 3x3 LAB array horizontally when selfie mirror preview is enabled.
-priv fn unmirror_flat(labs: [bloodcube.vision.Lab; 9], mirrored: bool) -> [bloodcube.vision.Lab; 9] {
-    if !mirrored { return labs }
-    let out: [bloodcube.vision.Lab; 9] = [bloodcube.vision.Lab {}; 9]
-    for r in 0..3u64 {
-        for c in 0..3u64 {
-            out[r * 3u64 + c] = labs[r * 3u64 + (2u64 - c)]
-        }
-    }
-    out
-}
-
+/// Verify 6-face pool via `pkg/vision` Wave 2 diagnostic reconstructor (`FaceEvidencePool.verify`).
 priv fn try_verify_pool(mut s: AppState) {
     if s.pool.count < 6u64 { return }
-    match bloodcube.vision.reconstruct_verified_cube(s.pool.labs) {
+    let diag = s.pool.verify()
+    match diag.result {
         .Verified { cube } => {
             s.facelets = cube
             s.pool.suspect_slot = 255u64
             recompute_solutions(mut s)
             if s.sol_lbl is .Some(_) {
                 s.scan_phase = .Revealing
-                s.reveal_ticks = 48u64
+                s.reveal_t_s = 0.0
+                s.reveal_dur_s = if s.reduce_motion { bloodcube.render.REVEAL_REDUCED_S } else { bloodcube.render.REVEAL_DURATION_S }
+                let wrapped = bloodcube.render.wrap_angle_near(s.yaw, DEFAULT_YAW)
+                s.reveal_start_yaw = wrapped
+                s.reveal_start_pitch = s.pitch
+                s.reveal_target_yaw = if s.reduce_motion { DEFAULT_YAW } else { DEFAULT_YAW + TAU }
+                s.orbit.snap_to(wrapped, s.pitch)
+                sync_orbit_fields(mut s)
+                emit_haptic(mut s, .CubeVerified)
             }
         }
         .NeedsMore { suspect_slot } => {
             s.pool.suspect_slot = suspect_slot
+            emit_haptic(mut s, .Warning)
         }
     }
 }
 
+/// Observe live frame via `pkg/vision` Wave 2 temporal pool (`FaceEvidencePool.observe_detected`).
 priv fn process_live_scan_frame(mut s: AppState) {
-    if !s.detected.found || !s.detected.reading.valid {
-        s.already_seen = false
-        s.pool.reset_streak()
-        return
-    }
-    let canon = unmirror_flat(s.detected.reading.lab, s.mirror_cam)
-    let slot = s.pool.matching_slot(canon[4u64])
-    s.already_seen = slot < 6u64 && slot != s.pool.suspect_slot
-
-    if s.pool.observe(canon, s.detected.quality, 7u64) {
-        s.flash_ticks = 12u64
+    let locked_now = s.pool.observe_detected(s.detected, s.mirror_cam, 7u64)
+    s.already_seen = s.pool.lock_state == .AlreadyCaptured
+    if locked_now {
+        s.flash_s = 0.35
+        emit_haptic(mut s, .FaceLocked)
         try_verify_pool(mut s)
     }
 }
 
-priv fn clamp_speed_pct(pct: u64) -> u64 {
-    if pct < 15u64 { 15u64 } else if pct > 200u64 { 200u64 } else { pct }
-}
-
-/// Smooth per-tick animation step from continuous `speed_pct` (`15..200` -> `0.15x..2.00x`).
-/// At `0.15x`: ~2.2s gentle glide per turn; at `0.50x`: ~0.85s; at `1.00x`: ~0.45s; at `2.00x`: ~0.22s.
-priv fn anim_speed_step(speed_pct: u64) -> f32 {
-    let sp = clamp_speed_pct(speed_pct).to_f32() / 100.0
-    0.036 * sp
-}
-
-/// Breathing pause between consecutive moves at 60fps:
-/// At `0.15x`: ~2.6s pause (~5.0s total/move!); at `0.50x`: ~1.0s (~1.85s/move); at `1.00x`: ~0.55s; at `2.00x`: ~0.22s.
-priv fn pause_between_moves(speed_pct: u64) -> u64 {
-    let sp = clamp_speed_pct(speed_pct).to_f32() / 100.0
-    let ticks = (34.0 / sp)
-    if ticks < 10.0 { 10u64 } else if ticks > 175.0 { 175u64 } else { ticks.to_u64() }
-}
-
 priv fn queue_voice(mut s: AppState, code: u8) {
-    if code == SPEAK_STOP {
-        s.want_speak = .Some(SPEAK_STOP)
+    if code == VOICE_STOP {
+        push_cmd(mut s, .Speak { code: VOICE_STOP })
         return
     }
     if s.voice_enabled && s.voice_available {
-        s.want_speak = .Some(code)
+        push_cmd(mut s, .Speak { code })
     }
 }
 
@@ -289,6 +565,16 @@ priv fn active_stage_start(s: AppState, st_idx: u64) -> u64 {
     }
 }
 
+priv fn start_solve_turn(mut s: AppState, mv: u8, forward: bool) {
+    let mode = bloodcube.render.motion_mode(s.reduce_motion)
+    let dur = bloodcube.render.turn_duration_s(mv, s.speed_pct)
+    s.solve_turn = bloodcube.render.SliceTurn.start(mv, dur, mode)
+    s.anim_active = s.solve_turn.active
+    s.anim_move = mv
+    s.anim_forward = forward
+    s.anim_angle_rad = 0.0
+}
+
 priv fn begin_solve_step_forward(mut s: AppState) {
     let total = active_sol_len(s)
     if s.step_idx >= total {
@@ -297,11 +583,9 @@ priv fn begin_solve_step_forward(mut s: AppState) {
     }
     let mv = active_sol_move(s, s.step_idx)
     if mv < 18u8 {
-        s.anim_active = true
-        s.anim_move = mv
-        s.anim_t = 0.0
-        s.anim_forward = true
+        start_solve_turn(mut s, mv, true)
         queue_voice(mut s, mv)
+        emit_haptic(mut s, .Tick)
     }
 }
 
@@ -310,31 +594,81 @@ priv fn begin_solve_step_back(mut s: AppState) {
     s.step_idx -= 1u64
     let mv = active_sol_move(s, s.step_idx)
     if mv < 18u8 {
-        s.anim_active = true
-        s.anim_move = bloodcube.cube.move_inverse(mv)
-        s.anim_t = 0.0
-        s.anim_forward = false
-        queue_voice(mut s, mv)
+        start_solve_turn(mut s, bloodcube.cube.move_inverse(mv), false)
+        // Silence voice on undo instead of speaking the forward move!
+        queue_voice(mut s, VOICE_STOP)
+        emit_haptic(mut s, .Tick)
     }
 }
 
-priv fn tick_animations(mut s: AppState) {
-    if s.flash_ticks > 0u64 { s.flash_ticks -= 1u64 }
+priv fn start_demo_turn(mut s: AppState, mv: u8) {
+    let mode = bloodcube.render.motion_mode(s.reduce_motion)
+    let dur = bloodcube.render.turn_duration_s(mv, s.speed_pct)
+    s.demo_turn = bloodcube.render.SliceTurn.start(mv, dur, mode)
+    s.demo_anim_active = s.demo_turn.active
+    s.demo_anim_move = mv
+    s.demo_angle_rad = 0.0
+}
 
-    if s.tab == .Scan && s.scan_phase == .Capturing {
-        s.idle_spin_phase += 0.015
+priv fn pop_next_sandbox_move(mut s: AppState) {
+    if s.sandbox_anim_active || s.sandbox_queue.len() == 0u64 { return }
+    let mv = s.sandbox_queue[0u64]
+    let next_q: Vec<u8> = []
+    for i in 1u64..s.sandbox_queue.len() {
+        next_q.push(s.sandbox_queue[i])
+    }
+    s.sandbox_queue = move next_q
+    if s.reduce_motion {
+        s.sandbox_cube = s.sandbox_cube.apply(mv)
+        return
+    }
+    let dur = bloodcube.render.sandbox_turn_duration_s(mv, s.sandbox_queue.len())
+    s.sandbox_turn = bloodcube.render.SliceTurn.start(mv, dur, .Full)
+    s.sandbox_anim_active = s.sandbox_turn.active
+    s.sandbox_anim_move = mv
+    s.sandbox_angle_rad = 0.0
+}
+
+priv fn tick_orbit_physics(mut s: AppState, dt_s: f32) {
+    let mode = bloodcube.render.motion_mode(s.reduce_motion)
+    let _ = s.orbit.step(dt_s, mode)
+    sync_orbit_fields(mut s)
+}
+
+priv fn tick_arrow_choreography(mut s: AppState, dt_s: f32) {
+    let mode = bloodcube.render.motion_mode(s.reduce_motion)
+    let (op, pulse) = s.arrow_motion.step(arrow_target_visible(s), dt_s, mode)
+    s.arrow_opacity = op
+    s.arrow_pulse = pulse
+}
+
+priv fn tick_animations(mut s: AppState, raw_dt_s: f32) {
+    let dt_s = bloodcube.render.clamp_dt(raw_dt_s)
+    if dt_s > 0.0 { s.last_dt_s = dt_s }
+
+    if s.flash_s > 0.0 {
+        s.flash_s -= dt_s
+        if s.flash_s < 0.0 { s.flash_s = 0.0 }
+    }
+
+    if s.tab == .Scan && s.scan_phase == .Capturing && !s.reduce_motion {
+        s.idle_spin_phase += 0.90 * dt_s
+        if s.idle_spin_phase > TAU { s.idle_spin_phase -= TAU }
     }
 
     if s.tab == .Scan && s.scan_phase == .Revealing {
-        if s.reveal_ticks > 0u64 {
-            s.reveal_ticks -= 1u64
-            s.yaw += 0.052
-        } else {
-            s.yaw = -0.56
-            s.pitch = 0.44
+        s.reveal_t_s += dt_s
+        let mode = bloodcube.render.motion_mode(s.reduce_motion)
+        let (ry, rp, done) = bloodcube.render.reveal_camera_pose(s.reveal_start_yaw, s.reveal_start_pitch, s.reveal_t_s, mode)
+        s.orbit.snap_to(ry, rp)
+        sync_orbit_fields(mut s)
+        if done {
+            s.idle_spin_phase = 0.0
             s.scan_phase = .Capturing
             s.tab = .Solve
+            sync_keep_screen_on(mut s)
         }
+        tick_arrow_choreography(mut s, dt_s)
         return
     }
 
@@ -345,101 +679,216 @@ priv fn tick_animations(mut s: AppState) {
         }
     }
 
+    tick_orbit_physics(mut s, dt_s)
+
     if s.anim_active {
-        s.anim_t += anim_speed_step(s.speed_pct)
-        if s.anim_t >= 1.0 {
+        let done = s.solve_turn.advance(dt_s)
+        if done {
             s.anim_active = false
-            s.anim_t = 0.0
+            s.anim_angle_rad = 0.0
             if s.anim_forward {
                 s.step_idx += 1u64
                 let total = active_sol_len(s)
                 if total > 0u64 && s.step_idx >= total {
                     s.playing = false
-                    queue_voice(mut s, SPEAK_SOLVED)
+                    queue_voice(mut s, VOICE_SOLVED)
+                    emit_haptic(mut s, .Solved)
+                    sync_keep_screen_on(mut s)
                 }
             }
-            if s.playing { s.anim_pause_ticks = pause_between_moves(s.speed_pct) }
+            if s.playing { s.anim_pause_s = bloodcube.render.pause_duration_s(s.speed_pct) }
+        } else {
+            s.anim_angle_rad = s.solve_turn.angle()
         }
     } else if s.playing && s.tab == .Solve {
-        if s.anim_pause_ticks > 0u64 {
-            s.anim_pause_ticks -= 1u64
-        } else if s.voice_enabled && s.voice_busy && s.speed_pct <= 125u64 {
-            // Let the spoken instruction finish cleanly before starting the next move!
+        if s.anim_pause_s > 0.0 {
+            s.anim_pause_s -= dt_s
+            if s.anim_pause_s < 0.0 { s.anim_pause_s = 0.0 }
+        } else if s.voice_enabled && s.voice_available && s.voice_busy && s.speed_pct <= 125u64 {
+            // Wait cleanly for the spoken move clip to finish before advancing.
         } else {
             begin_solve_step_forward(mut s)
         }
-    } else if s.tab == .Solve {
-        let total = active_sol_len(s)
-        if total > 0u64 && s.step_idx >= total {
-            s.idle_spin_phase += 0.012
-        }
+    } else if s.tab == .Solve && !s.reduce_motion && is_solved_resting(s) {
+        s.idle_spin_phase += 0.72 * dt_s
+        if s.idle_spin_phase > TAU { s.idle_spin_phase -= TAU }
     }
 
     if s.demo_anim_active {
-        s.demo_anim_t += anim_speed_step(s.speed_pct)
-        if s.demo_anim_t >= 1.0 {
+        let done = s.demo_turn.advance(dt_s)
+        if done {
             s.demo_anim_active = false
-            s.demo_anim_t = 0.0
+            s.demo_angle_rad = 0.0
             s.demo_step += 1u64
-            if s.demo_playing { s.demo_pause_ticks = pause_between_moves(s.speed_pct) }
+            if s.demo_playing { s.demo_pause_s = bloodcube.render.pause_duration_s(s.speed_pct) }
+        } else {
+            s.demo_angle_rad = s.demo_turn.angle()
         }
     } else if s.demo_playing && s.tab == .Learn && !s.show_sandbox {
-        if s.demo_pause_ticks > 0u64 {
-            s.demo_pause_ticks -= 1u64
+        if s.demo_pause_s > 0.0 {
+            s.demo_pause_s -= dt_s
+            if s.demo_pause_s < 0.0 { s.demo_pause_s = 0.0 }
         } else if s.demo_sol is .Some(sol) {
             if s.demo_step < sol.move_count() {
-                s.demo_anim_active = true
-                s.demo_anim_move = sol.steps[s.demo_step].mv
-                s.demo_anim_t = 0.0
+                start_demo_turn(mut s, sol.steps[s.demo_step].mv)
             } else {
                 s.demo_step = 0u64
-                s.demo_pause_ticks = 52u64
+                s.demo_pause_s = 0.85
             }
         }
     }
+
+    if s.sandbox_anim_active {
+        let done = s.sandbox_turn.advance(dt_s)
+        if done {
+            s.sandbox_anim_active = false
+            s.sandbox_angle_rad = 0.0
+            if s.sandbox_anim_move < 18u8 {
+                s.sandbox_cube = s.sandbox_cube.apply(s.sandbox_anim_move)
+            }
+            s.sandbox_anim_move = 255u8
+            pop_next_sandbox_move(mut s)
+        } else {
+            s.sandbox_angle_rad = s.sandbox_turn.angle()
+        }
+    } else if s.sandbox_queue.len() > 0u64 {
+        pop_next_sandbox_move(mut s)
+    }
+
+    tick_arrow_choreography(mut s, dt_s)
+    sync_keep_screen_on(mut s)
 }
 
 pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Tick => tick_animations(mut s)
+        .Tick(dt_s) => tick_animations(mut s, dt_s)
+        .SetEdges(e) => s.edges = e
+        .SetSystemDark(d) => {
+            s.system_dark = d
+            sync_effective_theme(mut s)
+        }
+        .SetReduceMotion(rm) => {
+            s.reduce_motion = rm
+            if rm {
+                s.idle_spin_phase = 0.0
+                s.arrow_pulse = 0.0
+                s.arrow_motion.phase_s = 0.0
+                if s.orbit.resetting {
+                    s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
+                } else {
+                    s.orbit.yaw_vel = 0.0
+                    s.orbit.pitch_vel = 0.0
+                }
+                sync_orbit_fields(mut s)
+            }
+        }
+        .SetTouchHost(th) => s.touch_host = th
+        .SetCamPermission(perm) => s.cam_permission = perm
+        .SetCanTorch(can) => {
+            s.can_torch = can
+            if !can { s.torch_on = false }
+        }
+        .SetTorchState(on) => s.torch_on = on
+        .SetVoiceAvailable(avail) => {
+            s.voice_available = avail
+            if !avail { s.voice_busy = false }
+        }
+        .SetVoiceBusy(busy) => s.voice_busy = busy
+        .BackPressed => {
+            if s.stage_drawer_open || s.lesson_sheet_open {
+                s.stage_drawer_open = false
+                s.lesson_sheet_open = false
+            } else if s.tab == .Scan && s.scan_phase == .ReviewFix {
+                s.scan_phase = .Capturing
+            } else if s.tab != .Scan {
+                s.tab = .Scan
+                s.playing = false
+                queue_voice(mut s, VOICE_STOP)
+            } else {
+                push_cmd(mut s, .ExitApp)
+            }
+            sync_keep_screen_on(mut s)
+        }
+
         .SetTab(t) => {
+            if s.tab != t { emit_haptic(mut s, .Tick) }
             s.tab = t
             s.stage_drawer_open = false
+            s.lesson_sheet_open = false
             if t != .Solve {
                 s.playing = false
-                queue_voice(mut s, SPEAK_STOP)
+                queue_voice(mut s, VOICE_STOP)
             }
             if t == .Solve && s.sol_lbl is .None {
                 recompute_solutions(mut s)
             }
+            sync_keep_screen_on(mut s)
         }
-        .ToggleTheme => s.dark = !s.dark
+        .CycleTheme => {
+            s.theme_mode = match s.theme_mode {
+                .System => .Dark
+                .Dark => .Light
+                .Light => .System
+            }
+            sync_effective_theme(mut s)
+            emit_haptic(mut s, .Tick)
+        }
 
         .CycleCamera => {
-            if s.cam_paths.len() > 1u64 {
-                let nxt = (s.active_cam + 1u64) % s.cam_paths.len()
+            if s.cameras.len() > 1u64 {
+                let nxt = (s.active_cam + 1u64) % s.cameras.len()
                 s.active_cam = nxt
-                s.want_cam_switch = .Some(nxt)
+                let want_mirror = !(s.cameras[nxt].facing is .Back)
+                s.mirror_cam = want_mirror
+                s.torch_on = false
                 s.detected = bloodcube.vision.DetectedFace {}
                 s.pool.reset_streak()
+                push_cmd(mut s, .SelectCamera { index: nxt })
+                push_cmd(mut s, .SetMirror { on: want_mirror })
+                emit_haptic(mut s, .Tick)
             }
         }
-        .RetryCamera => s.want_cam_switch = .Some(s.active_cam)
+        .RetryCamera => {
+            s.cam_error = ""
+            push_cmd(mut s, .RetryCamera)
+        }
+        .RequestCameraPermission => push_cmd(mut s, .RequestCameraPermission)
+        .OpenAppSettings => push_cmd(mut s, .OpenAppSettings)
+        .ToggleTorch => {
+            if s.can_torch {
+                s.torch_on = !s.torch_on
+                push_cmd(mut s, .SetTorch { on: s.torch_on })
+                emit_haptic(mut s, .Tick)
+            }
+        }
         .ToggleMirror => {
             s.mirror_cam = !s.mirror_cam
             s.detected = bloodcube.vision.DetectedFace {}
+            push_cmd(mut s, .SetMirror { on: s.mirror_cam })
+            emit_haptic(mut s, .Tick)
         }
         .RemoveScannedSlot(slot) => {
             s.pool.remove_slot(slot)
             s.scan_phase = .Capturing
+            emit_haptic(mut s, .Tick)
         }
         .OpenReviewFix => {
             if s.pool.count > 0u64 && s.pool.count < 6u64 {
                 s.facelets = s.pool.preview_cube()
             }
             s.scan_phase = .ReviewFix
+            sync_keep_screen_on(mut s)
         }
-        .BackToCamera => s.scan_phase = .Capturing
+        .BackToCamera => {
+            s.scan_phase = .Capturing
+            sync_keep_screen_on(mut s)
+        }
+        .SelectFixFace(f) => {
+            if f < 6u8 {
+                s.fix_face = f
+                emit_haptic(mut s, .Tick)
+            }
+        }
         .ClearScan => {
             s.facelets = bloodcube.cube.FaceletCube.solved()
             s.pool.clear()
@@ -449,12 +898,19 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.sol_lbl = .None
             s.sol_cfop = .None
             s.sol_opt = .None
+            emit_haptic(mut s, .Tick)
         }
-        .SelectPaintColor(c) => s.paint_color = c
+        .SelectPaintColor(c) => {
+            if c < 6u8 {
+                s.paint_color = c
+                emit_haptic(mut s, .Tick)
+            }
+        }
         .PaintSticker(idx) => {
             if idx < 54u64 && (idx % 9u64) != 4u64 {
                 s.facelets.s[idx] = s.paint_color
                 recompute_solutions(mut s)
+                emit_haptic(mut s, .Tick)
             }
         }
         .ApplySmartFix => {
@@ -462,6 +918,9 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.facelets.s[fx.idx_a.to_u64()] = fx.new_a
                 if fx.idx_b < 54u8 { s.facelets.s[fx.idx_b.to_u64()] = fx.new_b }
                 recompute_solutions(mut s)
+                emit_haptic(mut s, .CubeVerified)
+            } else {
+                emit_haptic(mut s, .Warning)
             }
         }
         .LoadSampleScramble => {
@@ -470,21 +929,34 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.facelets = bloodcube.cube.FaceletCube.solved().apply_seq(scr)
             recompute_solutions(mut s)
             s.idle_spin_phase = 0.0
-            s.yaw = -0.56
-            s.pitch = 0.44
+            s.orbit.snap_to(DEFAULT_YAW, DEFAULT_PITCH)
+            sync_orbit_fields(mut s)
             s.tab = .Solve
             s.scan_phase = .Capturing
-            queue_voice(mut s, SPEAK_STOP)
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = false
+            queue_voice(mut s, VOICE_STOP)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .ResetSolved => {
             s.sandbox_cube = bloodcube.cube.FaceletCube.solved()
+            s.sandbox_queue.clear()
+            s.sandbox_anim_active = false
+            s.sandbox_anim_move = 255u8
+            s.sandbox_angle_rad = 0.0
             s.idle_spin_phase = 0.0
+            emit_haptic(mut s, .Tick)
         }
         .ProceedToSolve => {
             recompute_solutions(mut s)
             if s.sol_lbl is .Some(_) {
                 s.scan_phase = .Capturing
                 s.tab = .Solve
+                emit_haptic(mut s, .CubeVerified)
+                sync_keep_screen_on(mut s)
+            } else {
+                emit_haptic(mut s, .Warning)
             }
         }
 
@@ -493,9 +965,11 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.step_idx = 0u64
             s.playing = false
             s.anim_active = false
-            s.anim_t = 0.0
+            s.anim_angle_rad = 0.0
             s.idle_spin_phase = 0.0
-            queue_voice(mut s, SPEAK_STOP)
+            queue_voice(mut s, VOICE_STOP)
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .TogglePlay => {
             let total = active_sol_len(s)
@@ -504,51 +978,58 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                 s.idle_spin_phase = 0.0
             }
             s.playing = !s.playing
-            s.anim_pause_ticks = 0u64
+            s.anim_pause_s = 0.0
             if !s.playing {
-                queue_voice(mut s, SPEAK_STOP)
+                queue_voice(mut s, VOICE_STOP)
             }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .StepForward => {
             s.playing = false
             if s.anim_active {
                 s.anim_active = false
-                s.anim_t = 0.0
+                s.anim_angle_rad = 0.0
                 if s.anim_forward { s.step_idx += 1u64 }
             }
             begin_solve_step_forward(mut s)
+            sync_keep_screen_on(mut s)
         }
         .StepBack => {
             s.playing = false
             if s.anim_active {
                 s.anim_active = false
-                s.anim_t = 0.0
+                s.anim_angle_rad = 0.0
             }
             begin_solve_step_back(mut s)
+            sync_keep_screen_on(mut s)
         }
         .JumpStep(idx) => {
             s.playing = false
             s.anim_active = false
-            s.anim_t = 0.0
+            s.anim_angle_rad = 0.0
             s.step_idx = idx
             s.idle_spin_phase = 0.0
             let mv = active_sol_move(s, idx)
-            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, SPEAK_STOP) }
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, VOICE_STOP) }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .JumpStage(st_idx) => {
             s.playing = false
             s.anim_active = false
-            s.anim_t = 0.0
+            s.anim_angle_rad = 0.0
             s.idle_spin_phase = 0.0
             s.step_idx = active_stage_start(s, st_idx)
             let mv = active_sol_move(s, s.step_idx)
-            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, SPEAK_STOP) }
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, VOICE_STOP) }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .SetSpeedPct(pct) => {
             s.speed_pct = clamp_speed_pct(pct)
-            if s.anim_pause_ticks > pause_between_moves(s.speed_pct) {
-                s.anim_pause_ticks = pause_between_moves(s.speed_pct)
-            }
+            let max_p = bloodcube.render.pause_duration_s(s.speed_pct)
+            if s.anim_pause_s > max_p { s.anim_pause_s = max_p }
         }
         .NudgeSpeed(delta) => {
             let cur = s.speed_pct.to_i64() + delta
@@ -556,30 +1037,55 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.speed_pct = clamped
         }
         .ToggleVoice => {
+            if !s.voice_available { return }
             s.voice_enabled = !s.voice_enabled
             if !s.voice_enabled {
-                queue_voice(mut s, SPEAK_STOP)
+                queue_voice(mut s, VOICE_STOP)
             } else if s.tab == .Solve {
                 let mv = active_sol_move(s, s.step_idx)
                 if mv < 18u8 { queue_voice(mut s, mv) }
             }
+            emit_haptic(mut s, .Tick)
         }
-        .ToggleHints => s.show_hints = !s.show_hints
-        .ToggleStageDrawer => s.stage_drawer_open = !s.stage_drawer_open
+        .ToggleHints => {
+            s.show_hints = !s.show_hints
+            emit_haptic(mut s, .Tick)
+        }
+        .ToggleStageDrawer => {
+            s.stage_drawer_open = !s.stage_drawer_open
+            s.lesson_sheet_open = false
+            emit_haptic(mut s, .Tick)
+        }
+        .CloseOverlaySheet => {
+            s.stage_drawer_open = false
+            s.lesson_sheet_open = false
+        }
 
-        .OrbitStart(_dx, _dy) => {
-            s.drag_yaw0 = s.yaw
-            s.drag_pitch0 = s.pitch
+        .OrbitStart(_x, _y) => {
+            s.orbit.yaw = s.yaw
+            s.orbit.pitch = s.pitch
+            s.orbit.begin_drag()
+            sync_orbit_fields(mut s)
         }
         .OrbitMove(dx, dy) => {
-            s.yaw = s.drag_yaw0 + dx * 0.009
-            let np = s.drag_pitch0 + dy * 0.009
-            s.pitch = if np < -1.35 { -1.35 } else if np > 1.35 { 1.35 } else { np }
+            s.orbit.drag_move(dx, dy, s.last_dt_s)
+            sync_orbit_fields(mut s)
+        }
+        .OrbitEnd => {
+            s.orbit.end_drag(bloodcube.render.motion_mode(s.reduce_motion))
+            sync_orbit_fields(mut s)
+        }
+        .OrbitCancel => {
+            s.orbit.cancel_drag()
+            sync_orbit_fields(mut s)
         }
         .OrbitReset => {
-            s.yaw = -0.56
-            s.pitch = 0.44
             s.idle_spin_phase = 0.0
+            s.orbit.yaw = s.yaw
+            s.orbit.pitch = s.pitch
+            s.orbit.reset(bloodcube.render.motion_mode(s.reduce_motion))
+            sync_orbit_fields(mut s)
+            emit_haptic(mut s, .Tick)
         }
 
         .SelectTier(tier) => {
@@ -592,28 +1098,42 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
                     s.demo_step = 0u64
                     s.demo_playing = true
                     s.demo_anim_active = false
-                    s.demo_pause_ticks = 24u64
+                    s.demo_angle_rad = 0.0
+                    s.demo_pause_s = 0.40
                     break
                 }
             }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .SelectLesson(idx) => {
             if idx < s.lessons.len() {
                 s.selected_lesson = idx
                 s.show_sandbox = false
+                s.lesson_sheet_open = false
                 s.demo_sol = .Some(s.lessons[idx].to_demo_solution())
                 s.demo_step = 0u64
                 s.demo_playing = true
                 s.demo_anim_active = false
-                s.demo_pause_ticks = 20u64
+                s.demo_angle_rad = 0.0
+                s.demo_pause_s = 0.35
+                emit_haptic(mut s, .Tick)
+                sync_keep_screen_on(mut s)
             }
+        }
+        .ToggleLessonSheet => {
+            s.lesson_sheet_open = !s.lesson_sheet_open
+            s.stage_drawer_open = false
+            emit_haptic(mut s, .Tick)
         }
         .WatchLessonDemo => {
             s.show_sandbox = false
             if s.demo_sol is .Some(sol) {
                 if s.demo_step >= sol.move_count() { s.demo_step = 0u64 }
                 s.demo_playing = !s.demo_playing
-                s.demo_pause_ticks = 0u64
+                s.demo_pause_s = 0.0
+                emit_haptic(mut s, .Tick)
+                sync_keep_screen_on(mut s)
             }
         }
         .StepLessonDemo => {
@@ -621,54 +1141,74 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.demo_playing = false
             if s.demo_anim_active {
                 s.demo_anim_active = false
-                s.demo_anim_t = 0.0
+                s.demo_angle_rad = 0.0
                 s.demo_step += 1u64
             }
             if s.demo_sol is .Some(sol) {
                 if s.demo_step < sol.move_count() {
                     let mv = sol.steps[s.demo_step].mv
-                    s.demo_anim_active = true
-                    s.demo_anim_move = mv
-                    s.demo_anim_t = 0.0
+                    start_demo_turn(mut s, mv)
                     queue_voice(mut s, mv)
+                    emit_haptic(mut s, .Tick)
                 }
             }
+            sync_keep_screen_on(mut s)
         }
         .StepLessonDemoBack => {
             s.show_sandbox = false
             s.demo_playing = false
             s.demo_anim_active = false
-            s.demo_anim_t = 0.0
-            if s.demo_step > 0u64 { s.demo_step -= 1u64 }
+            s.demo_angle_rad = 0.0
+            if s.demo_step > 0u64 {
+                s.demo_step -= 1u64
+                emit_haptic(mut s, .Tick)
+            }
+            sync_keep_screen_on(mut s)
         }
         .JumpLessonStep(idx) => {
             s.show_sandbox = false
             s.demo_playing = false
             s.demo_anim_active = false
-            s.demo_anim_t = 0.0
+            s.demo_angle_rad = 0.0
             s.demo_step = idx
             if s.demo_sol is .Some(sol) && idx < sol.steps.len() {
                 queue_voice(mut s, sol.steps[idx].mv)
             }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .ResetLessonDemo => {
             s.show_sandbox = false
             s.demo_playing = false
             s.demo_anim_active = false
-            s.demo_anim_t = 0.0
+            s.demo_angle_rad = 0.0
             s.demo_step = 0u64
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .ToggleSandboxPad => {
             s.show_sandbox = !s.show_sandbox
             if s.show_sandbox {
                 s.demo_playing = false
                 s.demo_anim_active = false
+                s.demo_angle_rad = 0.0
             }
+            emit_haptic(mut s, .Tick)
+            sync_keep_screen_on(mut s)
         }
         .SandboxMove(mv) => {
+            if mv >= 18u8 { return }
             s.show_sandbox = true
-            s.sandbox_cube = s.sandbox_cube.apply(mv)
+            s.demo_playing = false
+            s.demo_anim_active = false
+            if s.reduce_motion {
+                s.sandbox_cube = s.sandbox_cube.apply(mv)
+            } else if s.sandbox_queue.len() < SANDBOX_QUEUE_CAP {
+                s.sandbox_queue.push(mv)
+                pop_next_sandbox_move(mut s)
+            }
             queue_voice(mut s, mv)
+            emit_haptic(mut s, .Tick)
         }
     }
 }
