@@ -7,14 +7,6 @@ pub enum SolveMethod {
     Optimal  // Two-Phase Kociemba IDA* (shortest ~20-move solution)
 }
 
-pub fn SolveMethod.label(m: SolveMethod) -> str {
-    match m {
-        .Beginner => "Beginner (LBL)"
-        .Cfop => "Intermediate (CFOP)"
-        .Optimal => "Pro (Optimal)"
-    }
-}
-
 /// One annotated move in a teaching solution.
 pub struct SolveStep {
     pub mv: u8
@@ -89,7 +81,7 @@ pub fn rot_face_y(face: u8, k: u64) -> u8 {
         5u8 => 2u64
         _ => 3u64
     }
-    let ring: [u8; 4] = [2u8, 1u8, 5u8, 4u8]
+    let ring: [u8; 4] = [FACE_F, FACE_R, FACE_B, FACE_L]
     ring[(pos + r) % 4u64]
 }
 

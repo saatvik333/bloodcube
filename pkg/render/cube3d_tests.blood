@@ -1,0 +1,15 @@
+namespace bloodcube.render
+
+test "3D GPU cube renderer produces valid triangle meshes at resting and animated states" {
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U R' U'"))
+    let tris_rest = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {})
+    assert tris_rest.len() >= 100u64
+
+    let tris_anim = build_cube_tris(fc, 400.0, 400.0, Cube3dParams {
+        active_move: bloodcube.cube.MV_R
+        anim_t: 0.45
+        show_arrow: true
+    })
+    assert tris_anim.len() > tris_rest.len()
+}

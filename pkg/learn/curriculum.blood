@@ -13,24 +13,6 @@ pub enum SkillTier {
     Master       // Lookahead, X-Cross, and Kociemba two-phase theory
 }
 
-pub fn SkillTier.label(t: SkillTier) -> str {
-    match t {
-        .Beginner => "Beginner"
-        .Intermediate => "Intermediate"
-        .Advanced => "Advanced"
-        .Master => "Master"
-    }
-}
-
-pub fn SkillTier.goal(t: SkillTier) -> str {
-    match t {
-        .Beginner => "Your first solve from scratch — 5 easy triggers, zero memorization overload"
-        .Intermediate => "Break 40 seconds — pair F2L blocks and orient Yellow in 2 looks"
-        .Advanced => "Sub-20 speedcubing — fast PLL recognition and ergonomic fingertricks"
-        .Master => "Sub-10 mindset — cross+1 inspection, lookahead, and 20-move optimal theory"
-    }
-}
-
 pub struct Lesson {
     pub id: str
     pub tier: SkillTier

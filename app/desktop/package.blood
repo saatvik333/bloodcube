@@ -2,11 +2,18 @@ Package {
     name: "bloodcube"
     version: "0.1.0"
     entry: "bloodcube.main"
+    caps: [.Env, .Fs, .Process]
     deps: [
+        Dep { name: "bloodcube.cube" }
+        Dep { name: "bloodcube.vision" }
+        Dep { name: "bloodcube.learn" }
+        Dep { name: "bloodcube.render" }
+        Dep { name: "bloodcube.app" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "svg", source: .Blood }
+        Dep { name: "motion", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["open", "close", "ioctl", "mmap", "munmap", "memcpy"]

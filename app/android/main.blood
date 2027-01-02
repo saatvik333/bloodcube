@@ -1,0 +1,82 @@
+namespace bloodcube.android
+
+// Minimal Android BloodView cdylib entry stub (Wave 1 toolchain smoke test; Wave 2 expands full mobile shell).
+
+extern service ViewBridge {
+    fn register(vm: u64) -> i32 = "blood_android_register_view"
+}
+
+priv struct HostSession {
+    priv surface: ui.android.Surface<bloodcube.app.Msg>
+    priv state: bloodcube.app.AppState
+}
+
+priv fn draw_android(s: bloodcube.app.AppState, mut v: ui.View<bloodcube.app.Msg>) {
+    bloodcube.app.draw_root(.Main, s, mut v)
+}
+
+priv fn on_android(mut s: bloodcube.app.AppState, move msg: bloodcube.app.Msg, move cmds: ui.Cmds<bloodcube.app.Msg>) -> ui.Cmds<bloodcube.app.Msg> {
+    bloodcube.app.update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { ViewBridge } {
+    let _ = reserved
+    ViewBridge.register(vm)
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let _ = snapshot
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let session = HostSession {
+        surface: ui.android.Surface.new<bloodcube.app.Msg>(2048u64, .Dark)
+        state: bloodcube.app.AppState.init(move names, move paths)
+    }
+    match std.hot.try_box_new(move session) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    std.hot.try_box_drop<HostSession>(handle)
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    let _ = text
+    let .Some(session) = std.hot.try_box_take<HostSession>(handle) else { return 0u32 }
+    let _ = reduce_motion
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    let flags = provide { ui.WindowHost, ui.AndroidViewHost } {
+        ui.android.route_with(mut session.surface.inner.window, mut session.state, ev, draw_android, on_android)
+        if kind == ui.engine.EV_TICK {
+            session.surface.frame_with(session.state, handle, draw_android)
+        }
+        session.surface.view_requests(handle, 0u32, false)
+    }
+    let _ = std.hot.try_box_put(handle, move session)
+    flags
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}
+
+pub fn main() -> u8 { 0u8 }

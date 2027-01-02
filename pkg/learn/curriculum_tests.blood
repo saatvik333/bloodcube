@@ -1,0 +1,11 @@
+namespace bloodcube.learn
+
+test "every curriculum lesson setup + demo solution mathematically solves cleanly" {
+    let lessons = all_lessons()
+    assert lessons.len() >= 25u64
+    for l in lessons {
+        let sol = l.to_demo_solution()
+        assert sol.move_count() > 0u64
+        assert sol.verifies_solved()
+    }
+}

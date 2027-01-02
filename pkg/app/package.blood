@@ -1,0 +1,14 @@
+Package {
+    name: "bloodcube.app"
+    caps: []
+    deps: [
+        Dep { name: "bloodcube.cube" }
+        Dep { name: "bloodcube.vision" }
+        Dep { name: "bloodcube.learn" }
+        Dep { name: "bloodcube.render" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+    ]
+}

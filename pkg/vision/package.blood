@@ -1,0 +1,10 @@
+Package {
+    name: "bloodcube.vision"
+    caps: []
+    deps: [
+        Dep { name: "bloodcube.cube" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -65,7 +65,7 @@ jobs:
           ./scripts/package-linux.sh "" dist
           TEST_PREFIX="$(mktemp -d)"
           trap 'rm -rf "$TEST_PREFIX"' EXIT
-          VER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          VER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' app/desktop/package.blood | head -n 1)"
           ./install.sh --version "v${VER}" --prefix "$TEST_PREFIX" --base-url "file://${PWD}/dist"
           test "$("$TEST_PREFIX/bin/bloodcube" --version)" = "bloodcube ${VER}"
           ./install.sh --uninstall --prefix "$TEST_PREFIX"

@@ -1,0 +1,7 @@
+Package {
+    name: "bloodcube.learn"
+    caps: []
+    deps: [
+        Dep { name: "bloodcube.cube" }
+    ]
+}

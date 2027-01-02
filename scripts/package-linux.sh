@@ -9,12 +9,13 @@ OUT_DIR="${2:-dist}"
 WGPU_LIB="${WGPU_LIB_PATH:-/usr/local/lib/libwgpu_native.so}"
 REQUIRE_PATCHELF="${REQUIRE_PATCHELF:-0}"
 
+MANIFEST_FILE="app/desktop/package.blood"
 if [ -z "$VERSION" ]; then
-    VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+    VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_FILE" | head -n 1)"
 fi
-MANIFEST_VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+MANIFEST_VERSION="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_FILE" | head -n 1)"
 if [ "$VERSION" != "$MANIFEST_VERSION" ]; then
-    printf 'error: requested version (%s) does not match package.blood (%s)\n' "$VERSION" "$MANIFEST_VERSION" >&2
+    printf 'error: requested version (%s) does not match %s (%s)\n' "$VERSION" "$MANIFEST_FILE" "$MANIFEST_VERSION" >&2
     exit 1
 fi
 if [ ! -f "$WGPU_LIB" ]; then

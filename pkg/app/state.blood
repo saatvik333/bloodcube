@@ -2,6 +2,9 @@ namespace bloodcube.app
 
 // APPLICATION STATE (Continuous Self-Verifying Scan, Speed Slider & Voice Coach)
 
+pub const SPEAK_SOLVED: u8 = 254u8
+pub const SPEAK_STOP: u8 = 255u8
+
 @derive(Copy, Eq)
 pub enum Tab {
     Scan
@@ -145,15 +148,9 @@ pub struct AppState {
     pub sandbox_cube: bloodcube.cube.FaceletCube = bloodcube.cube.FaceletCube.solved()
 }
 
-pub fn AppState.init(devs: Vec<bloodcube.camera.CameraDevice>) -> AppState {
-    let names: Vec<str> = []
-    let paths: Vec<str> = []
-    for d in devs {
-        names.push(d.name.clone())
-        paths.push(d.path.clone())
-    }
+pub fn AppState.init(move cam_names: Vec<str>, move cam_paths: Vec<str>) -> AppState {
     let lessons = bloodcube.learn.all_lessons()
-    let st = AppState { cam_names: names, cam_paths: paths, lessons }
+    let st = AppState { cam_names: move cam_names, cam_paths: move cam_paths, lessons }
     if st.lessons.len() > 1u64 {
         st.selected_lesson = 1u64
         st.demo_sol = .Some(st.lessons[1u64].to_demo_solution())
@@ -263,8 +260,8 @@ priv fn pause_between_moves(speed_pct: u64) -> u64 {
 }
 
 priv fn queue_voice(mut s: AppState, code: u8) {
-    if code == bloodcube.audio.SPEAK_STOP {
-        s.want_speak = .Some(bloodcube.audio.SPEAK_STOP)
+    if code == SPEAK_STOP {
+        s.want_speak = .Some(SPEAK_STOP)
         return
     }
     if s.voice_enabled && s.voice_available {
@@ -358,7 +355,7 @@ priv fn tick_animations(mut s: AppState) {
                 let total = active_sol_len(s)
                 if total > 0u64 && s.step_idx >= total {
                     s.playing = false
-                    queue_voice(mut s, bloodcube.audio.SPEAK_SOLVED)
+                    queue_voice(mut s, SPEAK_SOLVED)
                 }
             }
             if s.playing { s.anim_pause_ticks = pause_between_moves(s.speed_pct) }
@@ -410,7 +407,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.stage_drawer_open = false
             if t != .Solve {
                 s.playing = false
-                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+                queue_voice(mut s, SPEAK_STOP)
             }
             if t == .Solve && s.sol_lbl is .None {
                 recompute_solutions(mut s)
@@ -477,7 +474,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.pitch = 0.44
             s.tab = .Solve
             s.scan_phase = .Capturing
-            queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+            queue_voice(mut s, SPEAK_STOP)
         }
         .ResetSolved => {
             s.sandbox_cube = bloodcube.cube.FaceletCube.solved()
@@ -498,7 +495,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.anim_active = false
             s.anim_t = 0.0
             s.idle_spin_phase = 0.0
-            queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+            queue_voice(mut s, SPEAK_STOP)
         }
         .TogglePlay => {
             let total = active_sol_len(s)
@@ -509,7 +506,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.playing = !s.playing
             s.anim_pause_ticks = 0u64
             if !s.playing {
-                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+                queue_voice(mut s, SPEAK_STOP)
             }
         }
         .StepForward => {
@@ -536,7 +533,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.step_idx = idx
             s.idle_spin_phase = 0.0
             let mv = active_sol_move(s, idx)
-            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, bloodcube.audio.SPEAK_STOP) }
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, SPEAK_STOP) }
         }
         .JumpStage(st_idx) => {
             s.playing = false
@@ -545,7 +542,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.idle_spin_phase = 0.0
             s.step_idx = active_stage_start(s, st_idx)
             let mv = active_sol_move(s, s.step_idx)
-            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, bloodcube.audio.SPEAK_STOP) }
+            if mv < 18u8 { queue_voice(mut s, mv) } else { queue_voice(mut s, SPEAK_STOP) }
         }
         .SetSpeedPct(pct) => {
             s.speed_pct = clamp_speed_pct(pct)
@@ -561,7 +558,7 @@ pub fn update(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         .ToggleVoice => {
             s.voice_enabled = !s.voice_enabled
             if !s.voice_enabled {
-                queue_voice(mut s, bloodcube.audio.SPEAK_STOP)
+                queue_voice(mut s, SPEAK_STOP)
             } else if s.tab == .Solve {
                 let mv = active_sol_move(s, s.step_idx)
                 if mv < 18u8 { queue_voice(mut s, mv) }

@@ -76,11 +76,9 @@ priv fn run_headless_shot(out_path: str, tab_name: str, mode_flag: str) -> u8 ne
     let _ = sh.font(ui.FACE_MONO, mono, 0u8)
     let _ = sh.font(ui.FACE_TABULAR_MONO, mono, 1u8)
 
-    let mock_devs: Vec<camera.CameraDevice> = [
-        camera.CameraDevice { path: "/dev/video0", name: "USB Webcam", driver: "uvcvideo", is_hardware: true }
-        camera.CameraDevice { path: "/dev/video2", name: "Integrated Camera", driver: "uvcvideo", is_hardware: true }
-    ]
-    let st = app.AppState.init(mock_devs)
+    let mock_names: Vec<str> = ["USB Webcam", "Integrated Camera"]
+    let mock_paths: Vec<str> = ["/dev/video0", "/dev/video2"]
+    let st = app.AppState.init(move mock_names, move mock_paths)
     st.dark = !light
     app.sync_icon_atlas(mut st.icons, mut sh, st.dark)
 
@@ -150,7 +148,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
 
     provide { camera.V4l2Libc, ui.WindowHost } {
         let devs = camera.enumerate_cameras()
-        let st = app.AppState.init(devs)
+        let cam_names = [d.name.clone() for d in devs]
+        let cam_paths = [d.path.clone() for d in devs]
+        let st = app.AppState.init(move cam_names, move cam_paths)
         let cam = camera.CameraStream.empty()
         let detector = vision.CubeDetector {}
         let voice = audio.VoicePlayer.init()
