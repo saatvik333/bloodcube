@@ -230,17 +230,19 @@ priv fn draw_solve_canvas(
         }
 
         // 2. Hero Floating 3D Cube + Non-Shifting Floating Hint Pill Overlay
-        v.stack("hero_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz }, align: .Center, justify: .Center }) { mut v =>
-            draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
-                yaw: s.yaw + s.idle_spin_phase
-                pitch: s.pitch
-                active_move: next_mv
-                anim_angle_rad: s.anim_angle_rad
-                anim_active: s.anim_active
-                arrow_opacity: s.arrow_opacity
-                arrow_pulse: s.arrow_pulse
-                dark_theme: eff_dark
-            }))
+        v.stack("hero_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz } }) { mut v =>
+            v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                    yaw: s.yaw + s.idle_spin_phase
+                    pitch: s.pitch
+                    active_move: next_mv
+                    anim_angle_rad: s.anim_angle_rad
+                    anim_active: s.anim_active
+                    arrow_opacity: s.arrow_opacity
+                    arrow_pulse: s.arrow_pulse
+                    dark_theme: eff_dark
+                }))
+            }
             if s.show_hints && active_sol is .Some(sol) && s.step_idx < sol.steps.len() {
                 let stp = sol.steps[s.step_idx]
                 v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
@@ -374,17 +376,19 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
     }
     let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
     v.row("s_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
-        v.stack("sl_cube", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
-                yaw: s.yaw + s.idle_spin_phase
-                pitch: s.pitch
-                active_move: next_mv
-                anim_angle_rad: s.anim_angle_rad
-                anim_active: s.anim_active
-                arrow_opacity: s.arrow_opacity
-                arrow_pulse: s.arrow_pulse
-                dark_theme: eff_dark
-            }))
+        v.stack("sl_cube", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_cube3d_floating(mut v, "hero_3d", cur_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                    yaw: s.yaw + s.idle_spin_phase
+                    pitch: s.pitch
+                    active_move: next_mv
+                    anim_angle_rad: s.anim_angle_rad
+                    anim_active: s.anim_active
+                    arrow_opacity: s.arrow_opacity
+                    arrow_pulse: s.arrow_pulse
+                    dark_theme: eff_dark
+                }))
+            }
             if s.show_hints && active_sol is .Some(sol) && s.step_idx < sol.steps.len() {
                 let stp = sol.steps[s.step_idx]
                 v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>

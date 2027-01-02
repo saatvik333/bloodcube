@@ -203,7 +203,7 @@ test "ui.inspect: zero layout shift on tab switches and hint toggle" {
 
     // Hint overlay must NOT shift hero 3D cube!
     let cube_ids: [ui.Id; 1] = [
-        ui.key("app_root").child("root").child("d_body").child("solve_wrap").child("solve_main").child("hero_stage").child("hero_3d")
+        ui.key("app_root").child("root").child("d_body").child("solve_wrap").child("solve_main").child("hero_stage").child("cube_center").child("hero_3d")
     ]
     let c_before = ui.snapshot_rects(sc1, cube_ids)
     assert c_before.len() == 1u64
@@ -213,6 +213,74 @@ test "ui.inspect: zero layout shift on tab switches and hint toggle" {
     let c_shifts: Vec<ui.LayoutFinding> = []
     ui.lint_layout_invariance(c_before, c_after, 0.01, mut c_shifts)
     assert c_shifts.len() == 0u64
+}
+
+priv fn assert_centered_in_stage(sc: ui.Scene<Msg>, stage_id: ui.Id, cube_id: ui.Id) {
+    let snaps = ui.snapshot_rects(sc, [stage_id, cube_id])
+    assert snaps.len() == 2u64
+    let st = snaps[0u64].rect
+    let cb = snaps[1u64].rect
+    let st_cx = st.x + st.w * 0.5
+    let cb_cx = cb.x + cb.w * 0.5
+    let st_cy = st.y + st.h * 0.5
+    let cb_cy = cb.y + cb.h * 0.5
+    assert (cb_cx - st_cx).abs() <= 1.0
+    assert (cb_cy - st_cy).abs() <= 1.0
+}
+
+test "ui.inspect: 3D cube dead-centered in stage across all layouts and mobile Learn long titles uncramped" {
+    // 1. Desktop Solve (standard, drawer open, narrow compact)
+    let s = make_test_state(true, false, EdgeInsets {})
+    s.tab = .Solve
+    let solve_stage = ui.key("app_root").child("root").child("d_body").child("solve_wrap").child("solve_main").child("hero_stage")
+    let solve_cube = solve_stage.child("cube_center").child("hero_3d")
+    assert_centered_in_stage(step_scene(s, 1240.0, 800.0), solve_stage, solve_cube)
+    s.stage_drawer_open = true
+    assert_centered_in_stage(step_scene(s, 1240.0, 800.0), solve_stage, solve_cube)
+    s.stage_drawer_open = false
+    assert_centered_in_stage(step_scene(s, 720.0, 560.0), solve_stage, solve_cube)
+
+    // 2. Desktop Learn
+    s.tab = .Learn
+    let learn_stage = ui.key("app_root").child("root").child("d_body").child("learn_split").child("l_main").child("learn_stage")
+    let learn_cube = learn_stage.child("cube_center").child("learn_3d")
+    assert_centered_in_stage(step_scene(s, 1240.0, 800.0), learn_stage, learn_cube)
+
+    // 3. Mobile Portrait Solve & Learn (incl. longest titles: "Middle Edge · Right", "Kociemba Subgroup G1")
+    let mp = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    mp.tab = .Solve
+    let mp_solve_stage = ui.key("app_root").child("port_shell").child("m_body").child("solve_wrap").child("solve_main").child("hero_stage")
+    assert_centered_in_stage(step_scene(mp, 412.0, 915.0), mp_solve_stage, mp_solve_stage.child("cube_center").child("hero_3d"))
+
+    mp.tab = .Learn
+    let mp_learn_stage = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("learn_stage")
+    assert_centered_in_stage(step_scene(mp, 412.0, 915.0), mp_learn_stage, mp_learn_stage.child("cube_center").child("learn_3d"))
+
+    let lh_root = ui.key("app_root").child("port_shell").child("m_body").child("l_main").child("lh")
+    let h_id = lh_root.child("lh_l").child("h")
+    let li_id = lh_root.child("li")
+    let test_lessons: [u64; 3] = [1u64, 3u64, mp.lessons.len() - 1u64]
+    for idx in test_lessons {
+        mp.selected_lesson = idx
+        mp.demo_sol = .Some(mp.lessons[idx].to_demo_solution())
+        assert check_frame(mp, 412.0, 915.0, 48.0) == 0u64
+        let sc = step_scene(mp, 412.0, 915.0)
+        let snaps = ui.snapshot_rects(sc, [h_id, li_id])
+        assert snaps.len() == 2u64
+        let h_right = snaps[0u64].rect.x + snaps[0u64].rect.w
+        let li_left = snaps[1u64].rect.x
+        assert li_left - h_right >= 7.5
+    }
+
+    // 4. Mobile Landscape Solve & Learn
+    let ml = make_test_state(true, true, EdgeInsets { left: 36.0, right: 24.0, bottom: 20.0 })
+    ml.tab = .Solve
+    let ml_solve_stage = ui.key("app_root").child("land_shell").child("land_body").child("s_land").child("sl_cube")
+    assert_centered_in_stage(step_scene(ml, 915.0, 412.0), ml_solve_stage, ml_solve_stage.child("cube_center").child("hero_3d"))
+
+    ml.tab = .Learn
+    let ml_learn_stage = ui.key("app_root").child("land_shell").child("land_body").child("l_land").child("ll_cube")
+    assert_centered_in_stage(step_scene(ml, 915.0, 412.0), ml_learn_stage, ml_learn_stage.child("cube_center").child("learn_3d"))
 }
 
 test "motion physics: dt_s frame-rate invariance and 180-deg 1.35x turn duration" {

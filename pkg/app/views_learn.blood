@@ -239,48 +239,78 @@ priv fn draw_learn_canvas(
             let arrow_op: f32 = if s.show_sandbox { 0.0 } else { s.arrow_opacity }
             let arrow_pl: f32 = if s.show_sandbox { 0.0 } else { s.arrow_pulse }
 
-            // 1. Symmetric 48pt Sub-Header (Lessons sheet button on non-Desktop + centered heading + action icons)
-            v.row("lh", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, gap: 8.0 }) { mut v =>
-                v.row("lh_l", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Start, gap: 4.0 }) { mut v =>
-                    if !(lc is .Desktop) {
+            // 1. Sub-Header (MobilePortrait: left-aligned title with generous breathing room; Desktop/Compact: 3-rail centered)
+            if lc is .MobilePortrait {
+                v.row("lh", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                    v.row("lh_l", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Start, gap: 8.0 }) { mut v =>
                         icon_toggle_btn(mut v, "l_sh", s.icons, IC_LIST, s.lesson_sheet_open, btn_sz, "Browse lessons", p, .ToggleLessonSheet)
+                        let ts = st_text(mut v, p.text, 14.5, ui.FACE_SEMIBOLD)
+                        v.text_box("h", if s.show_sandbox { "Sandbox" } else { l.title.clone() }, .Fill, .Hug, ts)
+                        v.describe_heading()
                     }
-                    if s.show_sandbox {
-                        icon_btn(mut v, "sbr_hdr", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset sandbox cube", p, .ResetSolved)
+                    v.row("li", ui.Box { w: .Hug, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                        if s.show_sandbox {
+                            icon_btn(mut v, "sbr_hdr", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset sandbox cube", p, .ResetSolved)
+                        } else if s.voice_available {
+                            icon_toggle_btn(
+                                mut v, "lvox", s.icons,
+                                if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
+                                s.voice_enabled, btn_sz,
+                                if s.voice_enabled { "Mute voice coach" } else { "Enable voice coach" },
+                                p, .ToggleVoice,
+                            )
+                        } else {
+                            icon_btn_disabled(mut v, "lvox_off", s.icons, IC_VOLUME_X, btn_sz, "Voice coach unavailable")
+                        }
+                        icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, btn_sz, "Toggle sandbox keypad", p, .ToggleSandboxPad)
+                        icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle recognition hint", p, .ToggleHints)
                     }
                 }
-                let ts = st_text(mut v, p.text, 15.0, ui.FACE_SEMIBOLD)
-                v.text("h", if s.show_sandbox { "Sandbox" } else { l.title.clone() }, ts)
-                v.describe_heading()
-                v.row("li", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
-                    if s.voice_available {
-                        icon_toggle_btn(
-                            mut v, "lvox", s.icons,
-                            if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
-                            s.voice_enabled, btn_sz,
-                            if s.voice_enabled { "Mute voice coach" } else { "Enable voice coach" },
-                            p, .ToggleVoice,
-                        )
-                    } else {
-                        icon_btn_disabled(mut v, "lvox_off", s.icons, IC_VOLUME_X, btn_sz, "Voice coach unavailable")
+            } else {
+                v.row("lh", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row("lh_l", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .Start, gap: 4.0 }) { mut v =>
+                        if !(lc is .Desktop) {
+                            icon_toggle_btn(mut v, "l_sh", s.icons, IC_LIST, s.lesson_sheet_open, btn_sz, "Browse lessons", p, .ToggleLessonSheet)
+                        }
+                        if s.show_sandbox {
+                            icon_btn(mut v, "sbr_hdr", s.icons, IC_ROTATE_CCW, false, btn_sz, "Reset sandbox cube", p, .ResetSolved)
+                        }
                     }
-                    icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, btn_sz, "Toggle sandbox keypad", p, .ToggleSandboxPad)
-                    icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle recognition hint", p, .ToggleHints)
+                    let ts = st_text(mut v, p.text, 15.0, ui.FACE_SEMIBOLD)
+                    v.text("h", if s.show_sandbox { "Sandbox" } else { l.title.clone() }, ts)
+                    v.describe_heading()
+                    v.row("li", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                        if s.voice_available {
+                            icon_toggle_btn(
+                                mut v, "lvox", s.icons,
+                                if s.voice_enabled { IC_VOLUME_2 } else { IC_VOLUME_X },
+                                s.voice_enabled, btn_sz,
+                                if s.voice_enabled { "Mute voice coach" } else { "Enable voice coach" },
+                                p, .ToggleVoice,
+                            )
+                        } else {
+                            icon_btn_disabled(mut v, "lvox_off", s.icons, IC_VOLUME_X, btn_sz, "Voice coach unavailable")
+                        }
+                        icon_toggle_btn(mut v, "sb", s.icons, IC_BOX, s.show_sandbox, btn_sz, "Toggle sandbox keypad", p, .ToggleSandboxPad)
+                        icon_toggle_btn(mut v, "inf", s.icons, IC_INFO, s.show_hints, btn_sz, "Toggle recognition hint", p, .ToggleHints)
+                    }
                 }
             }
 
             // 2. Hero 3D Cube + Non-Shifting Floating Hint Pill Overlay
-            v.stack("learn_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz }, align: .Center, justify: .Center }) { mut v =>
-                draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
-                    yaw: s.yaw
-                    pitch: s.pitch
-                    active_move: next_mv
-                    anim_angle_rad: angle_rad
-                    anim_active: active_anim
-                    arrow_opacity: arrow_op
-                    arrow_pulse: arrow_pl
-                    dark_theme: eff_dark
-                }))
+            v.stack("learn_stage", ui.Box { w: .Fill, h: .Fixed { pt: cube_sz } }) { mut v =>
+                v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                        yaw: s.yaw
+                        pitch: s.pitch
+                        active_move: next_mv
+                        anim_angle_rad: angle_rad
+                        anim_active: active_anim
+                        arrow_opacity: arrow_op
+                        arrow_pulse: arrow_pl
+                        dark_theme: eff_dark
+                    }))
+                }
                 if s.show_hints && !s.show_sandbox {
                     v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
                         let h_max = if usable_w > 560.0 { 560.0 } else { usable_w }
@@ -332,11 +362,13 @@ priv fn draw_learn_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
     }
     let pad_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(12.0, 8.0) })
     v.row("l_land", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pad_st }) { mut v =>
-        v.stack("ll_cube", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
-                yaw: s.yaw, pitch: s.pitch, active_move: next_mv, anim_angle_rad: angle_rad,
-                anim_active: active_anim, arrow_opacity: arrow_op, arrow_pulse: arrow_pl, dark_theme: eff_dark,
-            }))
+        v.stack("ll_cube", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("cube_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                draw_cube3d_floating(mut v, "learn_3d", show_fc, cube_sz, cube_sz, cube3d_params(CubeFrameArgs {
+                    yaw: s.yaw, pitch: s.pitch, active_move: next_mv, anim_angle_rad: angle_rad,
+                    anim_active: active_anim, arrow_opacity: arrow_op, arrow_pulse: arrow_pl, dark_theme: eff_dark,
+                }))
+            }
             if s.show_hints && !s.show_sandbox {
                 v.col("ltip_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
                     draw_hint_pill(mut v, "tip", "${l.recognition}  ·  ${l.fingertrick}", left_w, p)

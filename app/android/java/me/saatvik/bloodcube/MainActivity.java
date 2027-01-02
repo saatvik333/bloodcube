@@ -56,7 +56,6 @@ public final class MainActivity extends Activity {
         vibrator = resolveVibrator();
         bloodView = new BloodView(this, BloodView.Blending.SRGB);
         bloodView.setId(R.id.blood_view);
-        applySystemBarIcons(isSystemNightMode(getResources().getConfiguration()));
 
         camera = new CameraController(this, new CameraController.Listener() {
             @Override public void onFrameReady() {
@@ -97,6 +96,7 @@ public final class MainActivity extends Activity {
         });
 
         setContentView(bloodView);
+        applySystemBarIcons(isSystemNightMode(getResources().getConfiguration()));
     }
 
     @Override
@@ -285,6 +285,8 @@ public final class MainActivity extends Activity {
         Window win = getWindow();
         if (win == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
+            // Ensure PhoneWindow's DecorView is installed before querying WindowInsetsController (Android 16 / API 36).
+            if (win.getDecorView() == null) return;
             WindowInsetsController ctrl = win.getInsetsController();
             if (ctrl != null) {
                 int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS

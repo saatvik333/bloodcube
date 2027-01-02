@@ -186,7 +186,7 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
         radius: 16.0
         clip_children: true
     })
-    v.stack("cam_frame", ui.Box { w: .Fixed { pt: cam_w }, h: .Fixed { pt: cam_h }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+    v.stack("cam_frame", ui.Box { w: .Fixed { pt: cam_w }, h: .Fixed { pt: cam_h }, style: frame_st }) { mut v =>
         if s.cam_streaming && !s.cam_image.is_none() {
             v.image("feed", ui.Size { w: cam_w, h: cam_h }, s.cam_image)
             v.describe_image("Live camera viewfinder")
