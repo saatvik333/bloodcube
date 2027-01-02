@@ -740,3 +740,49 @@ test "real MoYu indoor dim cube: 6 distinct slots (no Red/Orange collision) and 
         }
     }
 }
+
+test "Pass 1b EM prototype refinement + tuned CIEDE2000 handles 2.3x per-face AE/AWB drift" {
+    let base_pal: [Rgb8; 6] = [
+        Rgb8 { r: 235u8, g: 215u8, b: 35u8 },  // 0: Yellow
+        Rgb8 { r: 235u8, g: 110u8, b: 25u8 },  // 1: Orange
+        Rgb8 { r: 30u8,  g: 165u8, b: 65u8 },  // 2: Green
+        Rgb8 { r: 235u8, g: 238u8, b: 242u8 }, // 3: White
+        Rgb8 { r: 190u8, g: 32u8,  b: 38u8 },  // 4: Red
+        Rgb8 { r: 32u8,  g: 85u8,  b: 205u8 }, // 5: Blue
+    ]
+    let fc = bloodcube.cube.FaceletCube.solved()
+        .apply_seq(bloodcube.cube.parse_moves("R U2 F' L D' B2 U R' F D2 L'"))
+
+    // 2.3x brightness swing across captured faces (1.05x down to 0.46x) + mild per-face AWB tint drift
+    let face_gain: [f32; 6] = [1.05, 0.46, 0.92, 0.58, 0.78, 0.65]
+    let tint_r: [f32; 6] = [1.02, 1.00, 1.04, 0.98, 1.03, 0.97]
+    let tint_g: [f32; 6] = [1.00, 1.00, 0.98, 1.00, 0.99, 1.01]
+    let tint_b: [f32; 6] = [0.96, 1.02, 0.94, 1.02, 0.96, 1.04]
+    let order: [u64; 6] = [3u64, 5u64, 1u64, 0u64, 4u64, 2u64]
+    let rots: [u64; 6] = [2u64, 1u64, 3u64, 0u64, 2u64, 1u64]
+
+    let slot_labs: [Lab; 54] = [Lab {}; 54]
+    for s in 0..6u64 {
+        let f = order[s]; let t = rots[s]
+        let gn = face_gain[s]
+        for r in 0..3u64 {
+            for c in 0..3u64 {
+                let (nr, nc) = match t {
+                    1u64 => (c, 2u64 - r)
+                    2u64 => (2u64 - r, 2u64 - c)
+                    3u64 => (2u64 - c, r)
+                    _    => (r, c)
+                }
+                let col = base_pal[fc.s[f * 9u64 + r * 3u64 + c].to_u64()]
+                // Slight within-face vignette/center bias so EM prototype refinement shifts cleanly
+                let ctr_bias: f32 = if r == 1u64 && c == 1u64 { 0.88 } else { 1.0 }
+                slot_labs[s * 9u64 + nr * 3u64 + nc] = rgb_to_lab(
+                    scale_rgb_clamped(col, gn * tint_r[s] * ctr_bias, gn * tint_g[s] * ctr_bias, gn * tint_b[s] * ctr_bias)
+                )
+            }
+        }
+    }
+
+    let diag = reconstruct_verified_cube_detailed(slot_labs, [0.92; 54], [0.85; 6], WhiteBalance {})
+    assert diag.result is .Verified { cube } && cube == fc
+}

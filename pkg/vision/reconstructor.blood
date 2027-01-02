@@ -534,23 +534,22 @@ priv fn build_candidate_perms(slot_centers: [Lab; 6]) -> ([[u64; 6]; 8], u64) {
 /// Anti-falsification guard: rejects SPFA `6x8` flow assignments that had to force a confident
 /// sticker onto a perceptually unrelated color (e.g. mapping clean Green to Yellow just to balance
 /// counts on a corrupted solved face!). Allows genuinely borderline pairs & low-confidence glared tiles.
-priv fn spfa_assignment_plausible(
+priv fn spfa_assignment_plausible_with(
     assigned: [u8; 54],
     ordered_labs: [Lab; 54],
+    protos: [Lab; 6],
     ordered_confs: [f32; 54],
 ) -> bool {
-    let centers: [Lab; 6] = [Lab {}; 6]
-    for f in 0..6u64 { centers[f] = ordered_labs[f * 9u64 + 4u64] }
     let forced_bad: u64 = 0u64
     for i in 0..54u64 {
         if (i % 9u64) == 4u64 { continue }
         if ordered_confs[i] < 0.40 { continue }
         let c = assigned[i].to_u64()
-        let d_asg = cube_color_dist(ordered_labs[i], centers[c])
+        let d_asg = cube_color_dist(ordered_labs[i], protos[c])
         if d_asg <= 16.0 { continue }
         let d_min: f32 = 1e30
         for k in 0..6u64 {
-            let dk = cube_color_dist(ordered_labs[i], centers[k])
+            let dk = cube_color_dist(ordered_labs[i], protos[k])
             if dk < d_min { d_min = dk }
         }
         let excess = d_asg - d_min
@@ -558,6 +557,71 @@ priv fn spfa_assignment_plausible(
         if excess > 16.0 { forced_bad += 1u64 }
     }
     forced_bad <= 2u64
+}
+
+priv fn spfa_assignment_plausible(
+    assigned: [u8; 54],
+    ordered_labs: [Lab; 54],
+    ordered_confs: [f32; 54],
+) -> bool {
+    let centers: [Lab; 6] = [Lab {}; 6]
+    for f in 0..6u64 { centers[f] = ordered_labs[f * 9u64 + 4u64] }
+    spfa_assignment_plausible_with(assigned, ordered_labs, centers, ordered_confs)
+}
+
+/// Pass 1b: 2-iteration confidence-weighted EM prototype refinement to absorb systematic
+/// per-face AE/AWB center bias while strictly honoring raw-center anti-falsification gates!
+priv fn refine_em_and_try_exact(
+    ordered: [Lab; 54],
+    ord_confs: [f32; 54],
+) -> Option<(bloodcube.cube.FaceletCube, bool)> {
+    let centers: [Lab; 6] = [Lab {}; 6]
+    for f in 0..6u64 { centers[f] = ordered[f * 9u64 + 4u64] }
+    let protos = centers
+
+    for _iter in 0..2u64 {
+        let asg = classify_all_weighted_protos(ordered, protos, ord_confs)
+        for c in 0..6u64 {
+            let w_sum: f32 = 0.0
+            let sl: f32 = 0.0; let sa: f32 = 0.0; let sb: f32 = 0.0
+            for i in 0..54u64 {
+                if (i % 9u64) == 4u64 { continue }
+                if asg[i].to_u64() != c { continue }
+                let cf = ord_confs[i]
+                if cf < 0.35 { continue }
+                if cube_color_dist(ordered[i], protos[c]) >= 22.0 { continue }
+                sl += ordered[i].l * cf
+                sa += ordered[i].a * cf
+                sb += ordered[i].b * cf
+                w_sum += cf
+            }
+            if w_sum > 0.5 {
+                let inv_w = 1.0 / w_sum
+                let cand_p = Lab {
+                    l: centers[c].l * 0.45 + (sl * inv_w) * 0.55
+                    a: centers[c].a * 0.45 + (sa * inv_w) * 0.55
+                    b: centers[c].b * 0.45 + (sb * inv_w) * 0.55
+                }
+                if cube_color_dist(cand_p, centers[c]) < 14.0 {
+                    protos[c] = cand_p
+                }
+            }
+        }
+    }
+
+    let asg = classify_all_weighted_protos(ordered, protos, ord_confs)
+    if !spfa_assignment_plausible(asg, ordered, ord_confs) { return .None }
+    if !spfa_assignment_plausible_with(asg, ordered, protos, ord_confs) { return .None }
+
+    let base = bloodcube.cube.FaceletCube { s: asg }
+    if search_rotations_exact(base) is .Some(sol) {
+        return .Some((sol, false))
+    }
+    let mir = mirror_all_faces(base)
+    if search_rotations_exact(mir) is .Some(sol) {
+        return .Some((sol, true))
+    }
+    .None
 }
 
 /// Fast exact check (Pass 1) for a given center permutation (canonical + mirrored chirality).
@@ -648,8 +712,22 @@ pub fn reconstruct_verified_cube_detailed(
         ord_confs_all[k] = ord_c
     }
 
-    let corner_lut = build_corner_lut()
     let p2_limit = if n_perms < 4u64 { n_perms } else { 4u64 }
+
+    // Pass 1b: 2-iteration confidence-weighted EM prototype refinement (absorbs per-face AE/AWB drift!)
+    for k in 0..p2_limit {
+        if refine_em_and_try_exact(ordereds[k], ord_confs_all[k]) is .Some((cube, is_mir)) {
+            return ReconstructDiagnostic {
+                result: .Verified { cube }
+                reason: .None
+                consistency_score: 20u64
+                mirrored: is_mir
+                avg_confidence: avg_conf
+            }
+        }
+    }
+
+    let corner_lut = build_corner_lut()
 
     // Pass 2a: Global-minimum confidence-bounded borderline 2-sticker swap (BOTH canonical AND mirrored!)
     let best_swap_delta: f32 = 420.0 // Strict max CIEDE2000^2 weighted delta (borderline ~300 vs confident ~1060+!)
@@ -927,7 +1005,7 @@ priv fn commit_face_with_conf(
     let existing = p.matching_slot(labs9[4u64])
     if existing < 6u64 {
         let is_suspect = existing == p.suspect_slot
-        let should_replace = force_replace || is_suspect || quality > p.quality[existing] + 0.03
+        let should_replace = force_replace || is_suspect || quality > p.quality[existing] + 0.08
 
         if !should_replace && p.count == 6u64 && p.suspect_slot < 6u64 {
             let max_diff: f32 = 0.0

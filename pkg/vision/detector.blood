@@ -13,6 +13,7 @@ pub struct StickerBlob {
     pub cx: f32
     pub cy: f32
     pub sz: f32
+    pub is_chrom: bool = false
 }
 
 /// Complete real-time detection of a Rubik's cube face in camera pixel coordinates.
@@ -223,14 +224,14 @@ priv fn sort_blobs_by_y(mut blobs: Vec<StickerBlob>) {
 }
 
 /// Closed-form 2D affine least-squares refinement + geometric regularity & frontalness score!
-/// Returns `(ox, oy, ux, uy, vx, vy, matched, geom_score, is_frontal_lock)`.
+/// Returns `(ox, oy, ux, uy, vx, vy, matched, geom_score, is_frontal_lock, is_chrom)`.
 priv fn refine_affine_lattice(
     blobs: [StickerBlob],
     ox0: f32, oy0: f32,
     ux0: f32, uy0: f32,
     vx0: f32, vy0: f32,
     step_len: f32,
-) -> (f32, f32, f32, f32, f32, f32, u64, f32, bool) {
+) -> (f32, f32, f32, f32, f32, f32, u64, f32, bool, bool) {
     let tol = step_len * 0.38
     let tol2 = tol * tol
     let lo_sz = step_len * 0.32
@@ -279,7 +280,7 @@ priv fn refine_affine_lattice(
     }
 
     if matched < 4u64 {
-        return (ox0, oy0, ux0, uy0, vx0, vy0, matched, -1e9, false)
+        return (ox0, oy0, ux0, uy0, vx0, vy0, matched, -1e9, false, false)
     }
 
     let fx = ox0; let fy = oy0
@@ -301,7 +302,7 @@ priv fn refine_affine_lattice(
     let v_l = sqrt_f32(fvx * fvx + fvy * fvy)
     let cross = abs_f32(fux * fvy - fuy * fvx)
     if u_l < 9.0 || v_l < 9.0 {
-        return (fx, fy, fux, fuy, fvx, fvy, matched, -1e9, false)
+        return (fx, fy, fux, fuy, fvx, fvy, matched, -1e9, false, false)
     }
     let avg_step = (u_l + v_l) * 0.5
     let aspect = if u_l < v_l { u_l / v_l } else { v_l / u_l }
@@ -311,12 +312,14 @@ priv fn refine_affine_lattice(
     let sz_sum: f32 = 0.0
     let sz_min: f32 = 1e9
     let sz_max: f32 = 0.0
+    let chrom_matched: u64 = 0u64
     for r in 0..3u64 {
         let rf = r.to_f32()
         for c in 0..3u64 {
             let bi = m_idx[r * 3u64 + c]
             if bi >= nb { continue }
             let b = blobs[bi]
+            if b.is_chrom { chrom_matched += 1u64 }
             let cf = c.to_f32()
             let ex = b.cx - (fx + cf * fux + rf * fvx)
             let ey = b.cy - (fy + cf * fuy + rf * fvy)
@@ -330,9 +333,11 @@ priv fn refine_affine_lattice(
     let sz_mean = sz_sum / matched.to_f32()
     let sz_spread = if sz_mean > 1.0 { (sz_max - sz_min) / sz_mean } else { 1.0 }
 
-    let score = matched.to_f32() * 12.0 + aspect * 7.0 + ortho * 6.0 - rms_norm * 26.0 - sz_spread * 5.0
-    let frontal_lock = matched == 9u64 && aspect > 0.88 && ortho > 0.94 && rms_norm < 0.055
-    (fx, fy, fux, fuy, fvx, fvy, matched, score, frontal_lock)
+    let chrom_bonus: f32 = if chrom_matched >= 2u64 { 10.0 } else if chrom_matched == 1u64 { 4.0 } else { 0.0 }
+    let is_chrom = chrom_matched >= 2u64
+    let score = matched.to_f32() * 12.0 + aspect * 7.0 + ortho * 6.0 - rms_norm * 26.0 - sz_spread * 5.0 + chrom_bonus
+    let frontal_lock = matched == 9u64 && aspect > 0.88 && ortho > 0.94 && rms_norm < 0.055 && is_chrom
+    (fx, fy, fux, fuy, fvx, fvy, matched, score, frontal_lock, is_chrom)
 }
 
 /// Canonicalize `(ox, oy, ux, uy, vx, vy)`:
@@ -760,9 +765,462 @@ priv fn count_lattice_hits(
     hits
 }
 
+@derive(Copy)
+priv struct LineFrame {
+    mx: f32
+    my: f32
+    ax: f32
+    ay: f32
+    px: f32
+    py: f32
+}
+
+@derive(Copy)
+priv struct ScanGrid {
+    w: u64
+    h: u64
+    gw: u64
+    gh: u64
+    ds: u64
+    open_mark: u32
+    done_mark: u32
+}
+
+@derive(Copy)
+priv struct LatticeCand {
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    ux: f32 = 0.0
+    uy: f32 = 0.0
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    matched: u64 = 0u64
+    score: f32 = -1e9
+    frontal: bool = false
+    is_chrom: bool = false
+    from_seed: bool = false
+}
+
+priv struct SeedPool {
+    items: [LatticeCand; 4] = [LatticeCand {}; 4]
+    len: u64 = 0u64
+}
+
+priv struct CandPool {
+    items: [LatticeCand; 4] = [LatticeCand {}; 4]
+    len: u64 = 0u64
+}
+
+priv fn seed_pool_push(mut sp: SeedPool, c: LatticeCand) {
+    if sp.len < 4u64 {
+        sp.items[sp.len] = c
+        sp.len += 1u64
+    } else {
+        let worst_i: u64 = 0u64
+        let worst_s = sp.items[0u64].score
+        for k in 1..4u64 {
+            if sp.items[k].score < worst_s {
+                worst_s = sp.items[k].score
+                worst_i = k
+            }
+        }
+        if c.score > worst_s {
+            sp.items[worst_i] = c
+        }
+    }
+}
+
+priv fn cand_pool_insert(mut cp: CandPool, c: LatticeCand) {
+    let cx = c.ox + c.ux + c.vx
+    let cy = c.oy + c.uy + c.vy
+    let u_l = sqrt_f32(c.ux * c.ux + c.uy * c.uy)
+    let v_l = sqrt_f32(c.vx * c.vx + c.vy * c.vy)
+    let dedup_r = (u_l + v_l) * 0.225
+    let dedup_r2 = dedup_r * dedup_r
+
+    for k in 0..cp.len {
+        let ex = cp.items[k]
+        let ex_x = ex.ox + ex.ux + ex.vx
+        let ex_y = ex.oy + ex.uy + ex.vy
+        let dx = cx - ex_x
+        let dy = cy - ex_y
+        if dx * dx + dy * dy < dedup_r2 {
+            if c.score > ex.score {
+                cp.items[k] = c
+            }
+            return
+        }
+    }
+
+    if cp.len < 4u64 {
+        cp.items[cp.len] = c
+        cp.len += 1u64
+        return
+    }
+    let worst_i: u64 = 0u64
+    let worst_s = cp.items[0u64].score
+    for k in 1..4u64 {
+        if cp.items[k].score < worst_s {
+            worst_s = cp.items[k].score
+            worst_i = k
+        }
+    }
+    if c.score > worst_s {
+        cp.items[worst_i] = c
+    }
+}
+
+priv fn cand_pool_sort_desc(mut cp: CandPool) {
+    for i in 1..cp.len {
+        let key = cp.items[i]
+        let j = i
+        while j > 0u64 && cp.items[j - 1u64].score < key.score {
+            cp.items[j] = cp.items[j - 1u64]
+            j -= 1u64
+        }
+        cp.items[j] = key
+    }
+}
+
+// 18-entry cos/sin tables for 0, 5, ..., 85 deg (zero trig inside block-axis search!)
+const COS5: [f32; 18] = [
+    1.000000, 0.996195, 0.984808, 0.965926, 0.939693, 0.906308,
+    0.866025, 0.819152, 0.766044, 0.707107, 0.642788, 0.573576,
+    0.500000, 0.422618, 0.342020, 0.258819, 0.173648, 0.087156,
+]
+const SIN5: [f32; 18] = [
+    0.000000, 0.087156, 0.173648, 0.258819, 0.342020, 0.422618,
+    0.500000, 0.573576, 0.642788, 0.707107, 0.766044, 0.819152,
+    0.866025, 0.906308, 0.939693, 0.965926, 0.984808, 0.996195,
+]
+
+@inline
+priv fn sample_lum_clamped(rgba: [u8], w: u64, h: u64, fx: f32, fy: f32) -> f32 {
+    let rx = fx + 0.5
+    let ry = fy + 0.5
+    let xi = if rx < 0.0 { 0u64 } else {
+        let u = rx.to_u64()
+        if u >= w { w - 1u64 } else { u }
+    }
+    let yi = if ry < 0.0 { 0u64 } else {
+        let u = ry.to_u64()
+        if u >= h { h - 1u64 } else { u }
+    }
+    let p = (yi * w + xi) * 4u64
+    (rgba[p].to_f32() * 0.299 + rgba[p + 1u64].to_f32() * 0.587 + rgba[p + 2u64].to_f32() * 0.114)
+}
+
+@inline
+priv fn sample_rgb_diff_clamped(rgba: [u8], w: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let rx0 = x0 + 0.5; let ry0 = y0 + 0.5
+    let xi0 = if rx0 < 0.0 { 0u64 } else { let u = rx0.to_u64(); if u >= w { w - 1u64 } else { u } }
+    let yi0 = if ry0 < 0.0 { 0u64 } else { let u = ry0.to_u64(); if u >= h { h - 1u64 } else { u } }
+    let rx1 = x1 + 0.5; let ry1 = y1 + 0.5
+    let xi1 = if rx1 < 0.0 { 0u64 } else { let u = rx1.to_u64(); if u >= w { w - 1u64 } else { u } }
+    let yi1 = if ry1 < 0.0 { 0u64 } else { let u = ry1.to_u64(); if u >= h { h - 1u64 } else { u } }
+    let p0 = (yi0 * w + xi0) * 4u64
+    let p1 = (yi1 * w + xi1) * 4u64
+    let dr = abs_f32(rgba[p0].to_f32() - rgba[p1].to_f32())
+    let dg = abs_f32(rgba[p0 + 1u64].to_f32() - rgba[p1 + 1u64].to_f32())
+    let db = abs_f32(rgba[p0 + 2u64].to_f32() - rgba[p1 + 2u64].to_f32())
+    (dr + dg + db) * 0.33333334
+}
+
+/// Median dark-valley drop across 5 stations along `lf` axis `(ax, ay)` offset by `offset_perp` along `(px, py)`.
+/// Immune to centered brand logos and isolated sensor grain!
+priv fn probe_line_valley(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    lf: LineFrame,
+    half_len: f32,
+    offset_perp: f32,
+    step_perp: f32,
+) -> f32 {
+    let bx = lf.mx + lf.px * offset_perp
+    let by = lf.my + lf.py * offset_perp
+    let ts: [f32; 5] = [-0.65, -0.325, 0.0, 0.325, 0.65]
+    let ds: [f32; 3] = [-0.5, 0.0, 0.5]
+    let drops: [f32; 5] = [0.0; 5]
+    for si in 0..5u64 {
+        let sx = bx + lf.ax * (ts[si] * half_len)
+        let sy = by + lf.ay * (ts[si] * half_len)
+        let best_drop: f32 = 0.0
+        for di in 0..3u64 {
+            let off = ds[di] * step_perp
+            let cx = sx + lf.px * off
+            let cy = sy + lf.py * off
+            let ax1 = lf.ax * 1.5
+            let ay1 = lf.ay * 1.5
+            let lm = (sample_lum_clamped(rgba, w, h, cx - lf.px * step_perp - ax1, cy - lf.py * step_perp - ay1)
+                    + sample_lum_clamped(rgba, w, h, cx - lf.px * step_perp + ax1, cy - lf.py * step_perp + ay1)) * 0.5
+            let lp = (sample_lum_clamped(rgba, w, h, cx + lf.px * step_perp - ax1, cy + lf.py * step_perp - ay1)
+                    + sample_lum_clamped(rgba, w, h, cx + lf.px * step_perp + ax1, cy + lf.py * step_perp + ay1)) * 0.5
+            let lc = (sample_lum_clamped(rgba, w, h, cx - ax1, cy - ay1)
+                    + sample_lum_clamped(rgba, w, h, cx + ax1, cy + ay1)) * 0.5
+            let drop = (if lm < lp { lm } else { lp }) - lc
+            if drop > best_drop { best_drop = drop }
+        }
+        drops[si] = best_drop
+    }
+    // Insertion sort 5 drops and return median (index 2)
+    for i in 1..5u64 {
+        let key = drops[i]
+        let j = i
+        while j > 0u64 && drops[j - 1u64] > key {
+            drops[j] = drops[j - 1u64]
+            j -= 1u64
+        }
+        drops[j] = key
+    }
+    drops[2u64]
+}
+
+/// Find dominant orientation of a merged square stickerless block (2x2 or 3x3) using outer-edge contrast
+/// + 3x3 internal seam valleys. Returns `(best_ex, best_ey, v3, v2)` with zero trig calls!
+priv fn find_square_block_axis(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    mcx: f32,
+    mcy: f32,
+    side_px: f32,
+) -> (f32, f32, f32, f32) {
+    let half = side_px * 0.5
+    let sixth = side_px / 6.0
+    let step_perp = if side_px * 0.045 < 3.0 { 3.0 } else if side_px * 0.045 > 7.5 { 7.5 } else { side_px * 0.045 }
+    let edge_in = half * 0.90
+    let edge_out = half * 1.12
+
+    let best_sc: f32 = -1e9
+    let best_ex: f32 = 1.0
+    let best_ey: f32 = 0.0
+
+    for k in 0..18u64 {
+        let ex = COS5[k]
+        let ey = SIN5[k]
+        let px = -ey
+        let py = ex
+        let lf_u = LineFrame { mx: mcx, my: mcy, ax: px, ay: py, px: ex, py: ey }
+        let lf_v = LineFrame { mx: mcx, my: mcy, ax: ex, ay: ey, px, py }
+        let v3_u = probe_line_valley(rgba, w, h, lf_u, half * 0.85, -sixth, step_perp)
+                 + probe_line_valley(rgba, w, h, lf_u, half * 0.85,  sixth, step_perp)
+        let v3_v = probe_line_valley(rgba, w, h, lf_v, half * 0.85, -sixth, step_perp)
+                 + probe_line_valley(rgba, w, h, lf_v, half * 0.85,  sixth, step_perp)
+        let e_c = sample_rgb_diff_clamped(rgba, w, h, mcx + ex * edge_in, mcy + ey * edge_in, mcx + ex * edge_out, mcy + ey * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx - ex * edge_in, mcy - ey * edge_in, mcx - ex * edge_out, mcy - ey * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx + px * edge_in, mcy + py * edge_in, mcx + px * edge_out, mcy + py * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx - px * edge_in, mcy - py * edge_in, mcx - px * edge_out, mcy - py * edge_out)
+        let sc = (v3_u + v3_v) + e_c * 0.18
+        if sc > best_sc {
+            best_sc = sc
+            best_ex = ex
+            best_ey = ey
+        }
+    }
+
+    // Fine refinement +-4 deg in 2-deg steps via angle addition (zero trig!)
+    let d_cos: [f32; 4] = [0.997564, 0.999391, 0.999391, 0.997564]
+    let d_sin: [f32; 4] = [-0.069756, -0.034899, 0.034899, 0.069756]
+    let base_ex = best_ex; let base_ey = best_ey
+    for k in 0..4u64 {
+        let ex = base_ex * d_cos[k] - base_ey * d_sin[k]
+        let ey = base_ex * d_sin[k] + base_ey * d_cos[k]
+        let px = -ey
+        let py = ex
+        let lf_u = LineFrame { mx: mcx, my: mcy, ax: px, ay: py, px: ex, py: ey }
+        let lf_v = LineFrame { mx: mcx, my: mcy, ax: ex, ay: ey, px, py }
+        let v3_u = probe_line_valley(rgba, w, h, lf_u, half * 0.85, -sixth, step_perp)
+                 + probe_line_valley(rgba, w, h, lf_u, half * 0.85,  sixth, step_perp)
+        let v3_v = probe_line_valley(rgba, w, h, lf_v, half * 0.85, -sixth, step_perp)
+                 + probe_line_valley(rgba, w, h, lf_v, half * 0.85,  sixth, step_perp)
+        let e_c = sample_rgb_diff_clamped(rgba, w, h, mcx + ex * edge_in, mcy + ey * edge_in, mcx + ex * edge_out, mcy + ey * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx - ex * edge_in, mcy - ey * edge_in, mcx - ex * edge_out, mcy - ey * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx + px * edge_in, mcy + py * edge_in, mcx + px * edge_out, mcy + py * edge_out)
+                + sample_rgb_diff_clamped(rgba, w, h, mcx - px * edge_in, mcy - py * edge_in, mcx - px * edge_out, mcy - py * edge_out)
+        let sc = (v3_u + v3_v) + e_c * 0.18
+        if sc > best_sc {
+            best_sc = sc
+            best_ex = ex
+            best_ey = ey
+        }
+    }
+
+    let px = -best_ey
+    let py = best_ex
+    let lf_u = LineFrame { mx: mcx, my: mcy, ax: px, ay: py, px: best_ex, py: best_ey }
+    let lf_v = LineFrame { mx: mcx, my: mcy, ax: best_ex, ay: best_ey, px, py }
+    let v3 = (
+        probe_line_valley(rgba, w, h, lf_u, half * 0.85, -sixth, step_perp)
+      + probe_line_valley(rgba, w, h, lf_u, half * 0.85,  sixth, step_perp)
+      + probe_line_valley(rgba, w, h, lf_v, half * 0.85, -sixth, step_perp)
+      + probe_line_valley(rgba, w, h, lf_v, half * 0.85,  sixth, step_perp)
+    ) * 0.25
+    let v2 = (
+        probe_line_valley(rgba, w, h, lf_u, half * 0.85, 0.0, step_perp)
+      + probe_line_valley(rgba, w, h, lf_v, half * 0.85, 0.0, step_perp)
+    ) * 0.5
+    (best_ex, best_ey, v3, v2)
+}
+
+/// Probe a single internal seam (`u0` along `u` if `is_vert`, else `v0` along `v`) across 9 offsets
+/// in `[-0.045, +0.045]` using unified dark-valley + color-boundary response, with sub-pixel parabolic peak.
+priv fn probe_internal_seam_offset(
+    rgba: [u8],
+    w: u64,
+    h: u64,
+    hm: Homography,
+    seam_pos: f32,
+    is_vert: bool,
+) -> (bool, f32) {
+    let stations: [f32; 3] = [1.0 / 6.0, 0.5, 5.0 / 6.0]
+    let step: f32 = 0.01125
+    let flank: f32 = 0.055
+    let resp: [f32; 9] = [0.0; 9]
+    let sum_r: f32 = 0.0
+
+    for bi in 0..9u64 {
+        let off = (bi.to_f32() - 4.0) * step
+        let pos = seam_pos + off
+        let acc: f32 = 0.0
+        for st in stations {
+            if is_vert {
+                let (cx, cy) = hm.project(pos, st)
+                let (mx, my) = hm.project(pos - flank, st)
+                let (px, py) = hm.project(pos + flank, st)
+                let lc = sample_lum_clamped(rgba, w, h, cx, cy)
+                let lm = sample_lum_clamped(rgba, w, h, mx, my)
+                let lp = sample_lum_clamped(rgba, w, h, px, py)
+                let val = (if lm < lp { lm } else { lp }) - lc
+                let v_pos = if val > 0.0 { val } else { 0.0 }
+                let dl = sample_rgb_diff_clamped(rgba, w, h, cx, cy, mx, my)
+                let dr = sample_rgb_diff_clamped(rgba, w, h, cx, cy, px, py)
+                let sym_g = (if dl < dr { dl } else { dr }) * 0.35
+                acc += v_pos + sym_g
+            } else {
+                let (cx, cy) = hm.project(st, pos)
+                let (mx, my) = hm.project(st, pos - flank)
+                let (px, py) = hm.project(st, pos + flank)
+                let lc = sample_lum_clamped(rgba, w, h, cx, cy)
+                let lm = sample_lum_clamped(rgba, w, h, mx, my)
+                let lp = sample_lum_clamped(rgba, w, h, px, py)
+                let val = (if lm < lp { lm } else { lp }) - lc
+                let v_pos = if val > 0.0 { val } else { 0.0 }
+                let dl = sample_rgb_diff_clamped(rgba, w, h, cx, cy, mx, my)
+                let dr = sample_rgb_diff_clamped(rgba, w, h, cx, cy, px, py)
+                let sym_g = (if dl < dr { dl } else { dr }) * 0.35
+                acc += v_pos + sym_g
+            }
+        }
+        let r = acc / 3.0
+        resp[bi] = r
+        sum_r += r
+    }
+
+    let best_i: u64 = 4u64
+    let peak = resp[4u64]
+    for bi in 0..9u64 {
+        if resp[bi] > peak {
+            peak = resp[bi]
+            best_i = bi
+        }
+    }
+    let zero_resp = resp[4u64]
+    let mean_resp = sum_r / 9.0
+    if !(peak > zero_resp * 1.08 + 3.0 && peak > mean_resp * 1.22 + 5.0) {
+        return (false, 0.0)
+    }
+
+    let sub: f32 = 0.0
+    if best_i > 0u64 && best_i < 8u64 {
+        let rl = resp[best_i - 1u64]
+        let rc = resp[best_i]
+        let rr = resp[best_i + 1u64]
+        let denom = rl - 2.0 * rc + rr
+        if abs_f32(denom) > 1e-4 {
+            let s = 0.5 * (rl - rr) / denom
+            sub = if s < -0.5 { -0.5 } else if s > 0.5 { 0.5 } else { s }
+        }
+    }
+    (true, (best_i.to_f32() - 4.0 + sub) * step)
+}
+
+/// Fast 1-pass sub-pixel refinement of homography corners onto the 4 true internal cube seams
+/// (`u = 1/3, 2/3` and `v = 1/3, 2/3`). Leaves already-exact quads untouched!
+priv fn refine_quad_seams(rgba: [u8], w: u64, h: u64, hm: Homography) -> Homography {
+    let (ok_u1, du1) = probe_internal_seam_offset(rgba, w, h, hm, 1.0 / 3.0, true)
+    let (ok_u2, du2) = probe_internal_seam_offset(rgba, w, h, hm, 2.0 / 3.0, true)
+    let (ok_v1, dv1) = probe_internal_seam_offset(rgba, w, h, hm, 1.0 / 3.0, false)
+    let (ok_v2, dv2) = probe_internal_seam_offset(rgba, w, h, hm, 2.0 / 3.0, false)
+    if !ok_u1 && !ok_u2 && !ok_v1 && !ok_v2 {
+        return hm
+    }
+
+    let u0: f32 = 0.0; let u1: f32 = 1.0
+    if ok_u1 && ok_u2 {
+        let p1 = 1.0 / 3.0 + du1
+        let p2 = 2.0 / 3.0 + du2
+        let du = p2 - p1
+        if du >= 0.27 && du <= 0.40 {
+            let ns = p1 - du
+            let ne = p2 + du
+            u0 = if ns < -0.045 { -0.045 } else if ns > 0.045 { 0.045 } else { ns }
+            u1 = if ne < 0.955 { 0.955 } else if ne > 1.045 { 1.045 } else { ne }
+        }
+    } else if ok_u1 {
+        let sh = if du1 < -0.045 { -0.045 } else if du1 > 0.045 { 0.045 } else { du1 }
+        u0 = sh; u1 = 1.0 + sh
+    } else if ok_u2 {
+        let sh = if du2 < -0.045 { -0.045 } else if du2 > 0.045 { 0.045 } else { du2 }
+        u0 = sh; u1 = 1.0 + sh
+    }
+
+    let v0: f32 = 0.0; let v1: f32 = 1.0
+    if ok_v1 && ok_v2 {
+        let p1 = 1.0 / 3.0 + dv1
+        let p2 = 2.0 / 3.0 + dv2
+        let dv = p2 - p1
+        if dv >= 0.27 && dv <= 0.40 {
+            let ns = p1 - dv
+            let ne = p2 + dv
+            v0 = if ns < -0.045 { -0.045 } else if ns > 0.045 { 0.045 } else { ns }
+            v1 = if ne < 0.955 { 0.955 } else if ne > 1.045 { 1.045 } else { ne }
+        }
+    } else if ok_v1 {
+        let sh = if dv1 < -0.045 { -0.045 } else if dv1 > 0.045 { 0.045 } else { dv1 }
+        v0 = sh; v1 = 1.0 + sh
+    } else if ok_v2 {
+        let sh = if dv2 < -0.045 { -0.045 } else if dv2 > 0.045 { 0.045 } else { dv2 }
+        v0 = sh; v1 = 1.0 + sh
+    }
+
+    if abs_f32(u0) < 0.002 && abs_f32(u1 - 1.0) < 0.002 && abs_f32(v0) < 0.002 && abs_f32(v1 - 1.0) < 0.002 {
+        return hm
+    }
+
+    let (q00x, q00y) = hm.project(u0, v0)
+    let (q01x, q01y) = hm.project(u1, v0)
+    let (q11x, q11y) = hm.project(u1, v1)
+    let (q10x, q10y) = hm.project(u0, v1)
+    let wf = w.to_f32(); let hf = h.to_f32(); let margin: f32 = 3.0
+    if q00x < margin || q00y < margin || q00x > wf - margin || q00y > hf - margin { return hm }
+    if q01x < margin || q01y < margin || q01x > wf - margin || q01y > hf - margin { return hm }
+    if q11x < margin || q11y < margin || q11x > wf - margin || q11y > hf - margin { return hm }
+    if q10x < margin || q10y < margin || q10x > wf - margin || q10y > hf - margin { return hm }
+
+    let cr0 = (q01x - q00x) * (q10y - q00y) - (q01y - q00y) * (q10x - q00x)
+    let cr1 = (q11x - q01x) * (q00y - q01y) - (q11y - q01y) * (q00x - q01x)
+    let cr2 = (q10x - q11x) * (q01y - q11y) - (q10y - q11y) * (q01x - q11x)
+    let cr3 = (q00x - q10x) * (q11y - q10y) - (q00y - q10y) * (q11x - q10x)
+    if cr0 <= 10.0 || cr1 <= 10.0 || cr2 <= 10.0 || cr3 <= 10.0 { return hm }
+    if compute_tilt_ratio(q00x, q00y, q01x, q01y, q11x, q11y, q10x, q10y) <= 0.25 { return hm }
+
+    Homography.from_quad(q00x, q00y, q01x, q01y, q11x, q11y, q10x, q10y)
+}
+
 /// Step 1: Mark plastic low-gradient pixels with `open_mark` inside unified `visited` buffer!
-/// Uses intensity-relative gradient limits + zero-extra-load 1D dark-valley groove erosion
-/// so dim red/blue stickers stay solid while faint stickerless seams cleanly split adjacent tiles!
+/// Uses intensity-relative gradient limits + multi-scale `+-1` & `+-2` 1D dark-valley groove erosion
+/// so dim red/blue stickers & 2-4px rounded stickerless bevels cleanly split adjacent tiles!
 @overflow(wrap)
 priv fn mark_plastic_interiors(
     mut visited: [u32],
@@ -775,7 +1233,9 @@ priv fn mark_plastic_interiors(
 ) {
     let row_bytes = w * 4u64
     let step_bytes = ds * 4u64
+    let step_bytes2 = step_bytes << 1u64
     let v_off = row_bytes * ds
+    let v_off2 = v_off << 1u64
     for gy in 1..(gh - 1u64) {
         let m_row = gy * gw
         let p = (gy * ds) * row_bytes + step_bytes
@@ -798,15 +1258,39 @@ priv fn mark_plastic_interiors(
                             let pd = p + v_off
                             let dr = rgba[pd].to_i32(); let dg = rgba[pd + 1u64].to_i32(); let db = rgba[pd + 2u64].to_i32()
                             if iabs(ci_r - dr) + iabs(ci_g - dg) + iabs(ci_b - db) < grad_lim {
-                                // 1D dark-valley groove filter: splits stickerless seams while immune to ISO grain!
+                                // Multi-scale +-1 & +-2 luminance-proportional dark-valley groove filter!
                                 let sl = lr + lg + lb; let sr = rr + rg + rb
                                 let su = ur + ug + ub; let sd = dr + dg + db
-                                let v_lim = if (lum_sum >> 2i32) > 60i32 { lum_sum >> 2i32 } else { 60i32 }
+                                let raw_sd = lum_sum >> 4i32
+                                let step_d = if raw_sd < 12i32 { 12i32 } else if raw_sd > 34i32 { 34i32 } else { raw_sd }
+                                let raw_vl = (lum_sum * 3i32) >> 4i32
+                                let v_lim = if raw_vl > 30i32 { raw_vl } else { 30i32 }
                                 let two_l = lum_sum << 1i32
-                                let h_groove = sl > lum_sum + 24i32 && sr > lum_sum + 24i32 && (sl + sr) - two_l > v_lim
-                                let v_groove = su > lum_sum + 24i32 && sd > lum_sum + 24i32 && (su + sd) - two_l > v_lim
+                                let h_groove = sl > lum_sum + step_d && sr > lum_sum + step_d && (sl + sr) - two_l > v_lim
+                                let v_groove = su > lum_sum + step_d && sd > lum_sum + step_d && (su + sd) - two_l > v_lim
                                 if !h_groove && !v_groove {
-                                    visited[m_row + gx] = open_mark
+                                    let v_lim2 = v_lim + (v_lim >> 2i32)
+                                    let h_groove2 = if gx >= 2u64 && gx + 2u64 < gw {
+                                        let pl2 = p - step_bytes2
+                                        let pr2 = p + step_bytes2
+                                        let sl2 = rgba[pl2].to_i32() + rgba[pl2 + 1u64].to_i32() + rgba[pl2 + 2u64].to_i32()
+                                        let sr2 = rgba[pr2].to_i32() + rgba[pr2 + 1u64].to_i32() + rgba[pr2 + 2u64].to_i32()
+                                        sl <= sl2 && sr <= sr2 && sl2 > lum_sum + step_d && sr2 > lum_sum + step_d && (sl2 + sr2) - two_l > v_lim2
+                                    } else {
+                                        false
+                                    }
+                                    let v_groove2 = if !h_groove2 && gy >= 2u64 && gy + 2u64 < gh {
+                                        let pu2 = p - v_off2
+                                        let pd2 = p + v_off2
+                                        let su2 = rgba[pu2].to_i32() + rgba[pu2 + 1u64].to_i32() + rgba[pu2 + 2u64].to_i32()
+                                        let sd2 = rgba[pd2].to_i32() + rgba[pd2 + 1u64].to_i32() + rgba[pd2 + 2u64].to_i32()
+                                        su <= su2 && sd <= sd2 && su2 > lum_sum + step_d && sd2 > lum_sum + step_d && (su2 + sd2) - two_l > v_lim2
+                                    } else {
+                                        false
+                                    }
+                                    if !h_groove2 && !v_groove2 {
+                                        visited[m_row + gx] = open_mark
+                                    }
                                 }
                             }
                         }
@@ -819,23 +1303,26 @@ priv fn mark_plastic_interiors(
 }
 
 /// Step 2: Zero-alloc, ZERO-DIVISION L1-cache-hot LIFO DFS component extractor with
-/// intensity-relative color tolerance and rotation-invariant 2nd-moment PCA bar splitting!
+/// fast bbox wall abort, intensity-relative color tolerance, PCA 1x2/1x3 bar splitting,
+/// and 2x2 / 3x2 / 3x3 merged stickerless block subdivision!
 @overflow(wrap)
 priv fn extract_sticker_blobs(
     mut visited: [u32],
     mut stack: Vec<u32>,
     mut blobs: Vec<StickerBlob>,
+    mut seeds: SeedPool,
     rgba: [u8],
-    w: u64,
-    gw: u64,
-    gh: u64,
-    ds: u64,
-    open_mark: u32,
-    done_mark: u32,
+    g: ScanGrid,
 ) {
+    let w = g.w; let h = g.h
+    let gw = g.gw; let gh = g.gh; let ds = g.ds
+    let open_mark = g.open_mark; let done_mark = g.done_mark
     let n_pix = gw * gh
     let min_area: u64 = if ds == 1u64 { 24u64 } else { 6u64 }
-    let max_area: u64 = n_pix / 22u64
+    let min_dim = if gw < gh { gw } else { gh }
+    let max_side = (min_dim * 86u64) / 100u64
+    let single_max = n_pix / 12u64
+    let max_area = (max_side * max_side * 9u64) / 10u64
     let dsf = ds.to_f32()
     let erode_comp = dsf * 2.5
     let row_bytes = w * 4u64
@@ -856,6 +1343,9 @@ priv fn extract_sticker_blobs(
             let sr_seed = rgba[sp].to_i32()
             let sg_seed = rgba[sp + 1u64].to_i32()
             let sb_seed = rgba[sp + 2u64].to_i32()
+            let smx = if sr_seed >= sg_seed && sr_seed >= sb_seed { sr_seed } else if sg_seed >= sb_seed { sg_seed } else { sb_seed }
+            let smn = if sr_seed <= sg_seed && sr_seed <= sb_seed { sr_seed } else if sg_seed <= sb_seed { sg_seed } else { sb_seed }
+            let is_chrom = (smx - smn) >= 26i32
             let seed_sum = sr_seed + sg_seed + sb_seed
             let raw_cd = (seed_sum >> 3i32) + 22i32
             let cd_lim = if raw_cd < 40i32 { 40i32 } else if raw_cd > 72i32 { 72i32 } else { raw_cd }
@@ -863,6 +1353,8 @@ priv fn extract_sticker_blobs(
             let sx0_i = sx0.to_i64(); let sy0_i = sy0.to_i64()
             let sum_dx: i64 = 0i64; let sum_dy: i64 = 0i64
             let sum_xx: i64 = 0i64; let sum_yy: i64 = 0i64; let sum_xy: i64 = 0i64
+            let min_x = sx0; let max_x = sx0
+            let min_y = sy0; let max_y = sy0
             let area: u64 = 0u64
             let oversized = false
 
@@ -887,12 +1379,16 @@ priv fn extract_sticker_blobs(
                     continue
                 }
 
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
                 area += 1u64
                 let rdx = cx.to_i64() - sx0_i
                 let rdy = cy.to_i64() - sy0_i
                 sum_dx += rdx; sum_dy += rdy
                 sum_xx += rdx * rdx; sum_yy += rdy * rdy; sum_xy += rdx * rdy
-                if area > max_area {
+                if area > max_area || (max_x - min_x) > max_side || (max_y - min_y) > max_side {
                     oversized = true
                     let n0 = cur - 1u64
                     if visited[n0] == open_mark { visited[n0] = done_mark; stack.push(packed - 1u32) }
@@ -941,7 +1437,7 @@ priv fn extract_sticker_blobs(
 
             if oversized || area < min_area || area > max_area { continue }
 
-            // Rotation-invariant 2x2 PCA moments: accurately splits stickerless bars at ANY 0..360 deg tilt!
+            // Rotation-invariant 2x2 PCA moments: accurately splits stickerless bars & blocks at ANY tilt!
             let af = area.to_f64()
             let mdx = sum_dx.to_f64() / af
             let mdy = sum_dy.to_f64() / af
@@ -964,34 +1460,112 @@ priv fn extract_sticker_blobs(
 
             let mcx = (sx0_i.to_f64() + mdx).to_f32() * dsf
             let mcy = (sy0_i.to_f64() + mdy).to_f32() * dsf
+            let olen_px = olen.to_f32() * dsf + erode_comp
+            let owid_px = owid.to_f32() * dsf + erode_comp
 
-            if o_aspect <= 1.75 {
-                let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
-                blobs.push(StickerBlob { cx: mcx, cy: mcy, sz })
+            // Principal unit axis (ex, ey) along major eigenvalue `lam_max`
+            let (ex, ey): (f32, f32) = if abs_f64_d(cxy) > 1e-5 {
+                let vx = lam_max - cyy
+                let vy = cxy
+                let vl = sqrt_f64_d(vx * vx + vy * vy)
+                if vl > 1e-6 { ((vx / vl).to_f32(), (vy / vl).to_f32()) } else { (1.0, 0.0) }
+            } else if cxx >= cyy {
+                (1.0, 0.0)
             } else {
-                // Principal unit axis (ex, ey) along major eigenvalue `lam_max`
-                let (ex, ey): (f32, f32) = if abs_f64_d(cxy) > 1e-5 {
-                    let vx = lam_max - cyy
-                    let vy = cxy
-                    let vl = sqrt_f64_d(vx * vx + vy * vy)
-                    if vl > 1e-6 { ((vx / vl).to_f32(), (vy / vl).to_f32()) } else { (1.0, 0.0) }
-                } else if cxx >= cyy {
-                    (1.0, 0.0)
-                } else {
-                    (0.0, 1.0)
-                }
+                (0.0, 1.0)
+            }
 
+            if o_aspect > 1.75 {
                 let sz = owid.to_f32() * dsf + erode_comp
                 if o_aspect <= 2.55 && o_fill >= 0.50 {
-                    let step = (olen * 0.25).to_f32() * dsf
-                    blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz })
-                    blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz })
+                    if blobs.len() + 2u64 <= 384u64 {
+                        let step = (olen * 0.25).to_f32() * dsf
+                        blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz, is_chrom })
+                        blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz, is_chrom })
+                    }
                 } else if o_aspect <= 3.90 && o_fill >= 0.46 {
-                    let step = (olen * 0.333333).to_f32() * dsf
-                    blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz })
-                    blobs.push(StickerBlob { cx: mcx, cy: mcy, sz })
-                    blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz })
+                    if blobs.len() + 3u64 <= 384u64 {
+                        let step = (olen * 0.333333).to_f32() * dsf
+                        blobs.push(StickerBlob { cx: mcx - ex * step, cy: mcy - ey * step, sz, is_chrom })
+                        blobs.push(StickerBlob { cx: mcx, cy: mcy, sz, is_chrom })
+                        blobs.push(StickerBlob { cx: mcx + ex * step, cy: mcy + ey * step, sz, is_chrom })
+                    }
                 }
+            } else if o_aspect >= 1.26 && o_fill >= 0.56 && olen_px >= 66.0 && owid_px >= 42.0 {
+                // Probe 3 internal cuts of a merged 3x2 stickerless block
+                let fx = -ey
+                let fy = ex
+                let sp_e = if olen_px * 0.045 < 3.0 { 3.0 } else if olen_px * 0.045 > 7.5 { 7.5 } else { olen_px * 0.045 }
+                let lf_e = LineFrame { mx: mcx, my: mcy, ax: fx, ay: fy, px: ex, py: ey }
+                let lf_f = LineFrame { mx: mcx, my: mcy, ax: ex, ay: ey, px: fx, py: fy }
+                let c0 = probe_line_valley(rgba, w, h, lf_e, owid_px * 0.42, -olen_px / 6.0, sp_e)
+                let c1 = probe_line_valley(rgba, w, h, lf_e, owid_px * 0.42,  olen_px / 6.0, sp_e)
+                let c2 = probe_line_valley(rgba, w, h, lf_f, olen_px * 0.42,  0.0, sp_e)
+                let avg = (c0 + c1 + c2) / 3.0
+                let cuts_ge_5: u64 = (if c0 >= 5.0 { 1u64 } else { 0u64 })
+                                   + (if c1 >= 5.0 { 1u64 } else { 0u64 })
+                                   + (if c2 >= 5.0 { 1u64 } else { 0u64 })
+                if (cuts_ge_5 >= 2u64 && avg >= 6.0) || (area > single_max && avg >= 3.5) {
+                    if blobs.len() + 6u64 <= 384u64 {
+                        let se = olen_px / 3.0
+                        let sf = owid_px * 0.25
+                        let sz = (se + owid_px * 0.5) * 0.5
+                        for ir in 0..2u64 {
+                            let vf = if ir == 0u64 { -sf } else { sf }
+                            for ic in 0..3u64 {
+                                let uf = (ic.to_f32() - 1.0) * se
+                                blobs.push(StickerBlob { cx: mcx + ex * uf + fx * vf, cy: mcy + ey * uf + fy * vf, sz, is_chrom })
+                            }
+                        }
+                    }
+                } else if area <= single_max && blobs.len() < 384u64 {
+                    let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
+                    blobs.push(StickerBlob { cx: mcx, cy: mcy, sz, is_chrom })
+                }
+            } else if o_aspect < 1.26 && o_fill >= 0.58 {
+                let side_px = (olen_px + owid_px) * 0.5
+                if side_px >= 68.0 {
+                    let (bx, by, v3, v2) = find_square_block_axis(rgba, w, h, mcx, mcy, side_px)
+                    let px = -by
+                    let py = bx
+                    if (v3 >= 6.0 && v3 >= v2 * 1.8 + 3.5) || (area > single_max && v3 >= 3.5 && v3 >= v2 * 1.6 + 2.5) {
+                        let step3 = side_px / 3.0
+                        seed_pool_push(mut seeds, LatticeCand {
+                            ox: mcx - bx * step3 - px * step3
+                            oy: mcy - by * step3 - py * step3
+                            ux: bx * step3
+                            uy: by * step3
+                            vx: px * step3
+                            vy: py * step3
+                            matched: 9u64
+                            score: 88.0 + v3 * 0.5 + (if is_chrom { 10.0 } else { 0.0 })
+                            frontal: true
+                            is_chrom
+                            from_seed: true
+                        })
+                    } else if (v2 >= 6.5 && v2 >= v3 * 1.8 + 3.5) || (area > single_max && v2 >= 4.0 && v2 >= v3 * 1.6 + 2.5) {
+                        let step2 = side_px * 0.25
+                        let sz = side_px * 0.5
+                        if blobs.len() + 4u64 <= 384u64 {
+                            for ir in 0..2u64 {
+                                let vf = if ir == 0u64 { -step2 } else { step2 }
+                                for ic in 0..2u64 {
+                                    let uf = if ic == 0u64 { -step2 } else { step2 }
+                                    blobs.push(StickerBlob { cx: mcx + bx * uf + px * vf, cy: mcy + by * uf + py * vf, sz, is_chrom })
+                                }
+                            }
+                        }
+                    } else if area <= single_max && blobs.len() < 384u64 {
+                        let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
+                        blobs.push(StickerBlob { cx: mcx, cy: mcy, sz, is_chrom })
+                    }
+                } else if area <= single_max && blobs.len() < 384u64 {
+                    let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
+                    blobs.push(StickerBlob { cx: mcx, cy: mcy, sz, is_chrom })
+                }
+            } else if area <= single_max && blobs.len() < 384u64 {
+                let sz = sqrt_f32(area.to_f32()) * dsf + erode_comp
+                blobs.push(StickerBlob { cx: mcx, cy: mcy, sz, is_chrom })
             }
             if blobs.len() >= 384u64 { return }
         }
@@ -1041,35 +1615,45 @@ pub fn CubeDetector.detect(
     let gh = h / ds
     let (open_mark, done_mark) = ensure_scratch(mut d, gw, gh)
 
+    let seeds = SeedPool {}
     mark_plastic_interiors(mut d.visited, rgba, w, gw, gh, ds, open_mark)
-    extract_sticker_blobs(mut d.visited, mut d.stack, mut d.blobs, rgba, w, gw, gh, ds, open_mark, done_mark)
+    extract_sticker_blobs(mut d.visited, mut d.stack, mut d.blobs, mut seeds, rgba, ScanGrid { w, h, gw, gh, ds, open_mark, done_mark })
 
-    // 3. Sorted-Y perspective-aware 3x3 lattice search with geometric regularity & frontalness scoring!
+    // 3. Sorted-Y perspective-aware 3x3 lattice search retaining top-4 distinct candidates!
     sort_blobs_by_y(mut d.blobs)
-    let best_matched: u64 = 0u64
-    let best_score: f32 = -1e9
-    let best_frontal = false
-    let best_ox: f32 = 0.0; let best_oy: f32 = 0.0
-    let best_ux: f32 = 0.0; let best_uy: f32 = 0.0
-    let best_vx: f32 = 0.0; let best_vy: f32 = 0.0
-
+    let pool = CandPool {}
     let nb = d.blobs.len()
     let min_step: f32 = 12.0
     let max_step: f32 = (if w < h { w } else { h }).to_f32() * 0.34
+    let tracking_locked = false
+    let best_chrom_matched: u64 = 0u64
+    let found_chrom_frontal = false
 
     // Try temporal tracking prediction first (rock-solid lock at 30fps!)
     if prev.found {
         let p_step = sqrt_f32(prev.ux * prev.ux + prev.uy * prev.uy)
-        let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr) = refine_affine_lattice(d.blobs, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, p_step)
-        if m >= 5u64 && sc > best_score {
-            best_matched = m; best_score = sc; best_frontal = fr
-            best_ox = rox; best_oy = roy
-            best_ux = rux; best_uy = ruy
-            best_vx = rvx; best_vy = rvy
+        let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr, ich) = refine_affine_lattice(d.blobs, prev.ox, prev.oy, prev.ux, prev.uy, prev.vx, prev.vy, p_step)
+        if m >= 5u64 {
+            cand_pool_insert(mut pool, LatticeCand {
+                ox: rox, oy: roy, ux: rux, uy: ruy, vx: rvx, vy: rvy,
+                matched: m, score: sc, frontal: fr, is_chrom: ich
+            })
+            if ich && m > best_chrom_matched { best_chrom_matched = m }
+            if fr && ich && m == 9u64 {
+                tracking_locked = true
+                found_chrom_frontal = true
+            }
         }
     }
 
-    if !best_frontal && nb >= 4u64 {
+    // Seed direct whole-face 3x3 candidates from merged solved stickerless blocks
+    if !tracking_locked {
+        for si in 0..seeds.len {
+            cand_pool_insert(mut pool, seeds.items[si])
+        }
+    }
+
+    if !tracking_locked && !found_chrom_frontal && nb >= 4u64 {
         for i in 0..nb {
             let a = d.blobs[i]
             for j in (i + 1u64)..nb {
@@ -1116,7 +1700,7 @@ pub fn CubeDetector.detect(
                     ci += 1u64
                 }
 
-                let min_hits = if best_matched >= 6u64 { best_matched - 1u64 } else { 5u64 }
+                let min_hits = if best_chrom_matched >= 6u64 { best_chrom_matched - 1u64 } else { 5u64 }
                 for row in 0..3u64 {
                     let rf = row.to_f32()
                     for col in 0..2u64 {
@@ -1125,23 +1709,25 @@ pub fn CubeDetector.detect(
                         let oy = a.cy - cf * dy - rf * vy
                         let hits = count_lattice_hits(d.blobs, ox, oy, dx, dy, vx, vy, dist, min_hits)
                         if hits >= min_hits {
-                            let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr) = refine_affine_lattice(d.blobs, ox, oy, dx, dy, vx, vy, dist)
-                            if m >= 5u64 && sc > best_score {
-                                best_matched = m; best_score = sc; best_frontal = fr
-                                best_ox = rox; best_oy = roy
-                                best_ux = rux; best_uy = ruy
-                                best_vx = rvx; best_vy = rvy
+                            let (rox, roy, rux, ruy, rvx, rvy, m, sc, fr, ich) = refine_affine_lattice(d.blobs, ox, oy, dx, dy, vx, vy, dist)
+                            if m >= 5u64 {
+                                cand_pool_insert(mut pool, LatticeCand {
+                                    ox: rox, oy: roy, ux: rux, uy: ruy, vx: rvx, vy: rvy,
+                                    matched: m, score: sc, frontal: fr, is_chrom: ich
+                                })
+                                if ich && m > best_chrom_matched { best_chrom_matched = m }
+                                if fr && ich { found_chrom_frontal = true }
                             }
                         }
                     }
                 }
-                if best_frontal { break }
+                if found_chrom_frontal { break }
             }
-            if best_frontal { break }
+            if found_chrom_frontal { break }
         }
     }
 
-    if best_matched < 5u64 {
+    if pool.len == 0u64 {
         if prev.found && d.miss_frames < 3u64 {
             let p_eval = coast_from_prev(rgba, w, h, prev, anchors, calibrated)
             if p_eval.found && p_eval.quality > 0.48 {
@@ -1154,14 +1740,55 @@ pub fn CubeDetector.detect(
         return empty
     }
 
-    // 4. Canonicalize orientation, fit exact 8-DOF planar homography, then smooth 4 corners!
-    let (cox, coy, cux, cuy, cvx, cvy) = canonicalize_lattice_near(best_ox, best_oy, best_ux, best_uy, best_vx, best_vy, prev)
-    let (hm, hm_matched) = fit_homography_from_blobs(d.blobs, cox, coy, cux, cuy, cvx, cvy, w, h)
-    let final_matched = if hm_matched > best_matched { hm_matched } else { best_matched }
-    let geom = build_quad_geometry(hm, final_matched, prev)
+    // 4. Evaluate top-4 distinct candidates (sorted best-score first) with 8-DOF homography
+    //    + sub-pixel seam refinement (only when < 8 blobs matched!).
+    cand_pool_sort_desc(mut pool)
+    let best_det = empty
+    let best_rank: f32 = -1e9
+    let best_final_matched: u64 = 0u64
+    let prev_mx = if prev.found { prev.ox + prev.ux + prev.vx } else { 0.0 }
+    let prev_my = if prev.found { prev.oy + prev.uy + prev.vy } else { 0.0 }
 
-    let det = evaluate_quad_fullres(rgba, w, h, geom, anchors, calibrated)
-    if !det.found {
+    for k in 0..pool.len {
+        let cand = pool.items[k]
+        let (cox, coy, cux, cuy, cvx, cvy) = canonicalize_lattice_near(cand.ox, cand.oy, cand.ux, cand.uy, cand.vx, cand.vy, prev)
+        let (hm0, hm_matched) = fit_homography_from_blobs(d.blobs, cox, coy, cux, cuy, cvx, cvy, w, h)
+        let hm = if hm_matched < 8u64 || cand.from_seed { refine_quad_seams(rgba, w, h, hm0) } else { hm0 }
+        let final_matched = if hm_matched > cand.matched { hm_matched } else { cand.matched }
+        let geom = build_quad_geometry(hm, final_matched, prev)
+        let det_k = evaluate_quad_fullres(rgba, w, h, geom, anchors, calibrated)
+        if !det_k.found { continue }
+
+        let chrom_tiles: u64 = 0u64
+        for ti in 0..9u64 {
+            let c = det_k.reading.rgb[ti]
+            let mx = if c.r >= c.g && c.r >= c.b { c.r } else if c.g >= c.b { c.g } else { c.b }
+            let mn = if c.r <= c.g && c.r <= c.b { c.r } else if c.g <= c.b { c.g } else { c.b }
+            if mx >= 40u8 && (mx - mn) >= 26u8 {
+                chrom_tiles += 1u64
+            }
+        }
+        let chrom_bonus: f32 = if chrom_tiles >= 3u64 { 0.18 } else if chrom_tiles >= 1u64 { 0.08 } else { 0.0 }
+        let prox_bonus: f32 = if prev.found {
+            let dmx = det_k.ox + det_k.ux + det_k.vx - prev_mx
+            let dmy = det_k.oy + det_k.uy + det_k.vy - prev_my
+            let st_l = sqrt_f32(det_k.ux * det_k.ux + det_k.uy * det_k.uy)
+            if dmx * dmx + dmy * dmy < (st_l * 1.2) * (st_l * 1.2) { 0.14 } else { 0.0 }
+        } else {
+            0.0
+        }
+        let rank = det_k.quality + (final_matched.to_f32() / 9.0) * 0.25 + det_k.tilt_ratio * 0.15 + chrom_bonus + prox_bonus
+        if rank > best_rank {
+            best_rank = rank
+            best_det = det_k
+            best_final_matched = final_matched
+        }
+        if k == 0u64 && cand.frontal && cand.is_chrom && det_k.quality >= 0.72 && final_matched == 9u64 {
+            break
+        }
+    }
+
+    if !best_det.found {
         if prev.found && d.miss_frames < 3u64 {
             let p_eval = coast_from_prev(rgba, w, h, prev, anchors, calibrated)
             if p_eval.found && p_eval.quality > 0.48 {
@@ -1176,10 +1803,10 @@ pub fn CubeDetector.detect(
 
     // Acquire hysteresis: lock instantly on high-confidence 6+ blob detections, require 2 consistent frames
     // for marginal 5-blob detections so random clutter never blinks an AR box for 1 frame!
-    if !prev.found && (final_matched < 6u64 || det.quality < 0.55) {
-        let mx = det.ox + det.ux + det.vx
-        let my = det.oy + det.uy + det.vy
-        let step_l = sqrt_f32(det.ux * det.ux + det.uy * det.uy)
+    if !prev.found && (best_final_matched < 6u64 || best_det.quality < 0.55) {
+        let mx = best_det.ox + best_det.ux + best_det.vx
+        let my = best_det.oy + best_det.uy + best_det.vy
+        let step_l = sqrt_f32(best_det.ux * best_det.ux + best_det.uy * best_det.uy)
         let consistent = d.pending_ok && abs_f32(mx - d.pending_cx) < step_l * 0.45 && abs_f32(my - d.pending_cy) < step_l * 0.45
         d.pending_ok = true
         d.pending_cx = mx
@@ -1189,5 +1816,5 @@ pub fn CubeDetector.detect(
 
     d.miss_frames = 0u64
     d.pending_ok = false
-    det
+    best_det
 }

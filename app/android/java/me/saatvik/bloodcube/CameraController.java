@@ -44,15 +44,19 @@ final class CameraController {
         final int sensorOrientation;
         final boolean hasFlash;
         final int afMode; // -1 when AF_MODE_OFF / fixed-focus only
+        final int antibandingMode; // -1 when AUTO unavailable
+        final boolean hasVideoStabOff;
         final Range<Integer> fpsRange;
 
         LensSpec(String id, int facing, int sensorOrientation, boolean hasFlash,
-                int afMode, Range<Integer> fpsRange) {
+                int afMode, int antibandingMode, boolean hasVideoStabOff, Range<Integer> fpsRange) {
             this.id = id;
             this.facing = facing;
             this.sensorOrientation = sensorOrientation;
             this.hasFlash = hasFlash;
             this.afMode = afMode;
+            this.antibandingMode = antibandingMode;
+            this.hasVideoStabOff = hasVideoStabOff;
             this.fpsRange = fpsRange;
         }
     }
@@ -158,7 +162,29 @@ final class CameraController {
                 }
             }
         }
-        return new LensSpec(id, facing, sensorDeg, hasFlash, afMode, bestFps);
+        int antibandingMode = -1;
+        int[] abModes = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
+        if (abModes != null) {
+            for (int m : abModes) {
+                if (m == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) {
+                    antibandingMode = CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO;
+                    break;
+                }
+            }
+        }
+
+        boolean hasVideoStabOff = false;
+        int[] vsModes = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+        if (vsModes != null) {
+            for (int m : vsModes) {
+                if (m == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+                    hasVideoStabOff = true;
+                    break;
+                }
+            }
+        }
+
+        return new LensSpec(id, facing, sensorDeg, hasFlash, afMode, antibandingMode, hasVideoStabOff, bestFps);
     }
 
     boolean hasAnyCamera() {
@@ -348,6 +374,12 @@ final class CameraController {
             previewBuilder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
             if (lens.afMode >= 0) {
                 previewBuilder.set(CaptureRequest.CONTROL_AF_MODE, lens.afMode);
+            }
+            if (lens.antibandingMode >= 0) {
+                previewBuilder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, lens.antibandingMode);
+            }
+            if (lens.hasVideoStabOff) {
+                previewBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
             }
             if (lens.fpsRange != null) {
                 previewBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, lens.fpsRange);

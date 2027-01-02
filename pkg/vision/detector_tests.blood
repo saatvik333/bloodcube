@@ -746,3 +746,119 @@ test "center ring sampling dodges large dark-blue brand logo on dim White face a
     }
     assert locked && pool.count == 1u64
 }
+
+test "CubeDetector detects large soft-focus solved stickerless Green face at 22 deg tilt" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [2u8; 9]
+    paint_synthetic_cube_face(mut rgba, w, h, 340.0, 180.0, 210.0, 210.0, 0.384, 0.0, want, true)
+    // Two optical blur passes soften rounded stickerless bevels like a close-up phone lens
+    apply_webcam_optics(mut rgba, w, h)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    assert abs_f32(dcx - 340.0) < 8.0 && abs_f32(dcy - 180.0) < 8.0
+    for i in 0..9u64 { assert det.reading.colors[i] == 2u8 }
+}
+
+test "CubeDetector detects merged 2x3 Orange + 1x3 Yellow stickerless face" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 360.0, 180.0, 132.0, 132.0, 0.14, 0.04, want, true)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    assert abs_f32(dcx - 360.0) < 5.0 && abs_f32(dcy - 180.0) < 5.0
+    for i in 0..9u64 { assert det.reading.colors[i] == want[i] }
+}
+
+test "CubeDetector prefers real colorful cube over adjacent white mechanical keyboard grid" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    // Paint a crisp 3x4 white mechanical keyboard keycap grid on the LEFT (scanned FIRST!)
+    for kr in 0..3u64 {
+        for kc in 0..4u64 {
+            let x0 = 60u64 + kc * 32u64
+            let y0 = 120u64 + kr * 32u64
+            for y in y0..(y0 + 26u64) {
+                for x in x0..(x0 + 26u64) {
+                    let p = (y * w + x) * 4u64
+                    rgba[p] = 228u8; rgba[p + 1u64] = 230u8; rgba[p + 2u64] = 234u8; rgba[p + 3u64] = 255u8
+                }
+            }
+        }
+    }
+    let want: [u8; 9] = [0u8, 4u8, 5u8, 1u8, 2u8, 3u8, 4u8, 0u8, 2u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 420.0, 185.0, 96.0, 96.0, 0.06, 0.0, want, false)
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    assert abs_f32(dcx - 420.0) < 4.5 && abs_f32(dcy - 185.0) < 4.5
+    for i in 0..9u64 { assert det.reading.colors[i] == want[i] }
+}
+
+test "CubeDetector locks onto true face when a thumb partially clips the left outer edge" {
+    let w: u64 = 640u64; let h: u64 = 360u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [0u8, 4u8, 2u8, 5u8, 3u8, 1u8, 2u8, 0u8, 5u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 350.0, 180.0, 120.0, 120.0, 0.0, 0.0, want, false)
+    // Paint skin-tone thumb clipping the left edge of column 0 (x in 285..308, y in 140..220)
+    for y in 140..220u64 {
+        for x in 285..308u64 {
+            let p = (y * w + x) * 4u64
+            rgba[p] = 196u8; rgba[p + 1u64] = 152u8; rgba[p + 2u64] = 122u8; rgba[p + 3u64] = 255u8
+        }
+    }
+    apply_webcam_optics(mut rgba, w, h)
+
+    let detector = CubeDetector {}
+    let det = detector.detect(rgba, w, h, default_anchors(), [false; 6], DetectedFace {})
+    assert det.found
+    let dcx = det.ox + det.ux + det.vx
+    let dcy = det.oy + det.uy + det.vy
+    assert abs_f32(dcx - 350.0) < 6.0 && abs_f32(dcy - 180.0) < 6.0
+    // Unoccluded columns 1 and 2 must classify accurately
+    assert det.reading.colors[1u64] == want[1u64]
+    assert det.reading.colors[2u64] == want[2u64]
+    assert det.reading.colors[4u64] == want[4u64]
+    assert det.reading.colors[5u64] == want[5u64]
+    assert det.reading.colors[7u64] == want[7u64]
+    assert det.reading.colors[8u64] == want[8u64]
+}
+
+test "sample_homography_reticle clips UV-coat medium-intensity desaturated glare on Red sticker" {
+    let w: u64 = 320u64; let h: u64 = 320u64
+    let rgba = make_room_frame(w, h)
+    let want: [u8; 9] = [4u8, 0u8, 2u8, 1u8, 3u8, 5u8, 2u8, 4u8, 0u8]
+    paint_synthetic_cube_face(mut rgba, w, h, 160.0, 160.0, 150.0, 150.0, 0.0, 0.0, want, false)
+
+    // Medium-intensity UV-coat reflection (mx=225 < old 242 threshold, diff=40 >= old 34 threshold!)
+    // Covering ~36% of cell 0 inner sample core (100..111, 108..119)
+    for y in 100..111u64 {
+        for x in 108..119u64 {
+            let p = (y * w + x) * 4u64
+            rgba[p] = 225u8; rgba[p + 1u64] = 185u8; rgba[p + 2u64] = 188u8
+        }
+    }
+
+    let hm = Homography.from_quad(85.0, 85.0, 235.0, 85.0, 235.0, 235.0, 85.0, 235.0)
+    let q = sample_homography_reticle(rgba, w, h, hm, default_anchors(), [false; 6], WhiteBalance {})
+    assert q.reading.valid
+    assert q.is_cube_face
+    assert q.reading.colors[0u64] == 4u8
+    assert (q.reading.glare_mask & 1u16) != 0u16
+    assert q.reading.conf[0u64] < q.reading.conf[4u64]
+}

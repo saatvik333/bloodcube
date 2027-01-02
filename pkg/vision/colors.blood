@@ -529,10 +529,10 @@ pub fn ciede2000(p: Lab, q: Lab, kl: f32, kc: f32, kh: f32) -> f32 {
     sqrt_f64(d2).to_f32()
 }
 
-/// Cube-tuned CIEDE2000 distance: de-weights shadow lightness (`kL=2.2`) & high-chroma shadow drop
-/// (`kC=1.4`, while `S_C` keeps White-vs-Yellow 4.5x sharper), and sharpens Red-vs-Orange hue (`kH=0.75`).
+/// Cube-tuned CIEDE2000 distance: de-weights shadow/AE lightness (`kL=2.6`) & chroma drop (`kC=1.5`,
+/// while `S_C` keeps White-vs-Yellow sharp), and sharpens Red/Orange & Green/Yellow hue (`kH=0.68`).
 pub fn cube_color_dist(p: Lab, q: Lab) -> f32 {
-    ciede2000(p, q, 2.2, 1.4, 0.75)
+    ciede2000(p, q, 2.6, 1.5, 0.68)
 }
 
 /// Illumination-invariant perceptual color distance squared in CIELAB + chroma hue angle.
@@ -766,34 +766,42 @@ pub fn sample_homography_reticle(
                 low_diff_sum += (mx - mn).to_u32()
                 if mx < 40u8 { dark_count += 1u64 }
             }
-            let is_chromatic_base = (low_diff_sum / probe_cnt.to_u32()) >= 32u32
+            let low_diff_mean = low_diff_sum / probe_cnt.to_u32()
+            let low_lum_med = lum_arr[(lo_probe_start + lo_probe_end) / 2u64]
+            let is_chromatic_base = low_diff_mean >= 32u32
 
-            // Count & clip blown-out specular highlights on chromatic stickers (or saturated clip on white)
+            // Reject blown-out & UV-coat desaturated specular glare above the lower probe window
+            // using in-place luminance-order-preserving compaction (`keep_n >= lo_probe_end`).
             let glare_count: u64 = 0u64
-            let upper_valid: u64 = n_samps
-            let min_keep: u64 = if is_center { 4u64 } else { 6u64 }
-            let k_idx: u64 = n_samps
-            while k_idx > 0u64 {
-                k_idx -= 1u64
-                let rr = r_arr[k_idx]; let gg = g_arr[k_idx]; let bb = b_arr[k_idx]
+            let keep_n: u64 = lo_probe_end
+            for i in lo_probe_end..n_samps {
+                let rr = r_arr[i]; let gg = g_arr[i]; let bb = b_arr[i]
                 let mx = if rr >= gg && rr >= bb { rr } else if gg >= bb { gg } else { bb }
                 let mn = if rr <= gg && rr <= bb { rr } else if gg <= bb { gg } else { bb }
                 let diff = mx - mn
                 let is_glare = if is_chromatic_base {
-                    mx >= 242u8 && diff < 34u8
+                    (mx >= 232u8 && diff < 44u8)
+                        || (lum_arr[i] * 100u32 > low_lum_med * 142u32
+                            && diff.to_u32() * 100u32 < low_diff_mean * 62u32
+                            && mx >= 165u8)
                 } else {
                     rr >= 253u8 && gg >= 253u8 && bb >= 253u8
                 }
                 if is_glare {
                     glare_count += 1u64
-                    if upper_valid > min_keep { upper_valid = k_idx }
                 } else {
-                    break
+                    if keep_n != i {
+                        lum_arr[keep_n] = lum_arr[i]
+                        r_arr[keep_n] = rr
+                        g_arr[keep_n] = gg
+                        b_arr[keep_n] = bb
+                    }
+                    keep_n += 1u64
                 }
             }
 
             // IQR brightness trim over valid non-glare range [lo..hi)
-            let span = if upper_valid > 4u64 { upper_valid } else { n_samps }
+            let span = if keep_n > 4u64 { keep_n } else { n_samps }
             let lo: u64 = if is_center { (span * 45u64) / 100u64 } else { span / 4u64 }
             let hi: u64 = if is_center { (span * 88u64) / 100u64 } else { span - (span / 4u64) }
             let cnt = if hi > lo { hi - lo } else { 1u64 }
@@ -921,14 +929,9 @@ pub fn sample_quad_reticle(
     sample_homography_reticle(rgba, w, h, hm, anchors, calibrated, WhiteBalance {})
 }
 
-/// Exact Zero-Alloc Confidence-Weighted Global 6-Face Classifier
-/// (SPFA Min-Cost Max-Flow: 48 stickers -> 6x8 centers using CIEDE2000^2 weighted by `confs`).
-/// High-confidence stickers claim their canonical colors first; glared/low-conf stickers yield
-/// rather than stealing slots from clean tiles across faces!
-pub fn classify_all_weighted(raw_labs: [Lab; 54], confs: [f32; 54]) -> [u8; 54] {
-    let centers: [Lab; 6] = [Lab {}; 6]
-    for f in 0..6u64 { centers[f] = raw_labs[f * 9u64 + 4u64] }
-
+/// Exact Zero-Alloc Confidence-Weighted Global 6-Face Classifier against explicit prototypes
+/// (SPFA Min-Cost Max-Flow: 48 stickers -> 6x8 prototypes using CIEDE2000^2 weighted by `confs`).
+pub fn classify_all_weighted_protos(raw_labs: [Lab; 54], protos: [Lab; 6], confs: [f32; 54]) -> [u8; 54] {
     let non_centers: [u64; 48] = [0u64; 48]
     let nc: u64 = 0u64
     for i in 0..54u64 {
@@ -968,7 +971,7 @@ pub fn classify_all_weighted(raw_labs: [Lab; 54], confs: [f32; 54]) -> [u8; 54] 
         let wt = 0.25 + 0.75 * st_conf
         for c in 0..6u64 {
             let v = 49u64 + c
-            let d = cube_color_dist(st_lab, centers[c])
+            let d = cube_color_dist(st_lab, protos[c])
             let w = (d * d * wt * 100.0).to_i64()
             let e1 = ec.to_i64()
             to[ec] = v; cap[ec] = 1i32; cost[ec] = w; nxt[ec] = head[u]; head[u] = e1
@@ -1053,6 +1056,17 @@ pub fn classify_all_weighted(raw_labs: [Lab; 54], confs: [f32; 54]) -> [u8; 54] 
         out[non_centers[si]] = chosen
     }
     out
+}
+
+/// Exact Zero-Alloc Confidence-Weighted Global 6-Face Classifier
+/// (SPFA Min-Cost Max-Flow: 48 stickers -> 6x8 centers using CIEDE2000^2 weighted by `confs`).
+/// High-confidence stickers claim their canonical colors first; glared/low-conf stickers yield
+/// rather than stealing slots from clean tiles across faces!
+@inline
+pub fn classify_all_weighted(raw_labs: [Lab; 54], confs: [f32; 54]) -> [u8; 54] {
+    let centers: [Lab; 6] = [Lab {}; 6]
+    for f in 0..6u64 { centers[f] = raw_labs[f * 9u64 + 4u64] }
+    classify_all_weighted_protos(raw_labs, centers, confs)
 }
 
 /// Exact Global 6-Face Calibrated Color Classifier (uniform confidence wrapper).

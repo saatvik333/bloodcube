@@ -88,7 +88,7 @@ priv fn scan_overlay_cue(s: AppState, p: Palette) -> (ui.Color, str) {
         .TooFast => (p.warn_ink, "Hold cube steadier")
         .Glare => (p.warn_ink, "Tilt away from glare")
         .Tilted => (p.warn_ink, "Face cube straighter")
-        .LowLight => (p.warn_ink, "Need brighter light")
+        .LowLight => (p.warn_ink, if s.can_torch && !s.torch_on { "Turn on torch or move to light" } else { "Need brighter light" })
         .PhysicalParityError => (p.warn_ink, "Impossible cube — check or re-scan")
         .NeedsRescan => {
             if s.pool.suspect_slot < 6u64 {
@@ -268,6 +268,8 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                     if raw < 6.0 { 6.0 } else if raw > 12.0 { 12.0 } else { raw }
                 }
                 let cols = det.reading.colors
+                let glare_mask = det.reading.glare_mask
+                let warn_col = p.warn_ink
                 let seen = s.already_seen
                 let flash = s.flash_s > 0.0
                 let prog = s.pool.progress(5u64)
@@ -324,8 +326,15 @@ priv fn draw_scan_camera_frame(mut v: ui.View<Msg>, s: AppState, cam_w: f32, cam
                             let (dx, dy) = project_ar_uv(det, uf, vf, sx, sy)
                             let scol = bloodcube.render.sticker_color(cols[idx])
                             let sr: f32 = if idx == 4u64 { dot_r * 1.25 } else { dot_r }
-                            let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, 0.72)) }
-                            let dot_st = ui.canvas.StrokeStyle { width: sr, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(scol) }
+                            let rim_alpha: f32 = if seen { 0.45 } else { 0.72 }
+                            let dot_col = if seen { scol.with_alpha(0.55) } else { scol }
+                            let has_glare = ((glare_mask >> idx.to_u16()) & 1u16) != 0u16
+                            if has_glare {
+                                let gl_st = ui.canvas.StrokeStyle { width: sr + 5.2, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(warn_col.with_alpha(0.92)) }
+                                c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), gl_st)
+                            }
+                            let rim_st = ui.canvas.StrokeStyle { width: sr + 2.4, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ui.Color.srgb(0u8, 0u8, 0u8, rim_alpha)) }
+                            let dot_st = ui.canvas.StrokeStyle { width: sr, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(dot_col) }
                             c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), rim_st)
                             c.line(ui.canvas.Pt.new(dx, dy), ui.canvas.Pt.new(dx + 0.05, dy), dot_st)
                         }
