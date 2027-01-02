@@ -655,7 +655,16 @@ pub fn android_event(
                 }
             }
         } else if kind == ui.android.EV_BACK {
-            if mods == ui.android.BACK_COMMIT {
+            if mods == ui.android.BACK_START {
+                dispatch_app_msg(mut session, .BackPreviewStart)
+                session.surface.inner.window.invalidate()
+            } else if mods == ui.android.BACK_PROGRESS {
+                dispatch_app_msg(mut session, .BackPreviewProgress(a.to_f32() / 10000.0))
+                session.surface.inner.window.invalidate()
+            } else if mods == ui.android.BACK_CANCEL {
+                dispatch_app_msg(mut session, .BackPreviewCancel)
+                session.surface.inner.window.invalidate()
+            } else if mods == ui.android.BACK_COMMIT {
                 dispatch_app_msg(mut session, .BackPressed)
                 session.surface.inner.window.invalidate()
             }
@@ -703,8 +712,8 @@ pub fn android_event(
                 session.surface.inner.window.invalidate()
             }
 
-            // Adaptive 120 Hz ARR frame-rate vote: High during motion, Normal idle/scan.
-            let high_rate = session.state.wants_high_refresh()
+            // Adaptive 120 Hz ARR frame-rate vote: High during motion/UI transitions, Normal idle/scan.
+            let high_rate = session.state.wants_high_refresh() || session.surface.inner.window.wants_frame()
             session.surface.inner.window.set_frame_rate(if high_rate { .High } else { .Normal })
 
             session.surface.frame_with(session.state, handle, draw_android)
@@ -727,7 +736,12 @@ pub fn android_event(
         if session.state.wants_high_refresh() {
             req = req | ui.android.REQ_WANTS_FRAME
         }
-        if session.state.can_handle_back() {
+        if session.state.drag_active || session.state.sheet_dragging || session.surface.inner.window.is_dragging() {
+            req = req | ui.android.REQ_CAPTURE
+        }
+        if session.state.stage_drawer_open || session.state.lesson_sheet_open {
+            req = req | ui.android.REQ_BACK_PREVIEW
+        } else if session.state.can_handle_back() {
             req = req | ui.android.REQ_BACK
         }
         req

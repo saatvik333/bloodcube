@@ -497,3 +497,143 @@ test "host contract: ThemeMode cycle, StepBack voice silence, BackPressed stack,
     let saw_torch = for c in hc_t { if c is .SetTorch { on: true } { break true } } else { false }
     assert saw_torch
 }
+
+test "smoothness: orbit pause decay, frame-rate-invariant flick, double-tap reset" {
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Pausing finger stationary 80ms before release decays velocity to ~0
+    let s = make_test_state(true, false, EdgeInsets {})
+    update(mut s, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut s, .Tick(0.016), mut cmds)
+    update(mut s, .OrbitMove(50.0, 0.0), mut cmds)
+    assert s.yaw_vel > 1.0
+    for _ in 0..6u64 { update(mut s, .Tick(0.016), mut cmds) }
+    update(mut s, .OrbitEnd, mut cmds)
+    assert s.yaw_vel.abs() < 0.35
+
+    // 2. Frame-rate-invariant flick velocity (60Hz vs 120Hz)
+    let a = make_test_state(true, false, EdgeInsets {})
+    let b = make_test_state(true, false, EdgeInsets {})
+    update(mut a, .OrbitStart(0.0, 0.0), mut cmds)
+    update(mut b, .OrbitStart(0.0, 0.0), mut cmds)
+    for k in 1..7u64 {
+        update(mut a, .Tick(0.016), mut cmds)
+        update(mut a, .OrbitMove(k.to_f32() * 12.0, 0.0), mut cmds)
+    }
+    for k in 1..13u64 {
+        update(mut b, .Tick(0.008), mut cmds)
+        update(mut b, .OrbitMove(k.to_f32() * 6.0, 0.0), mut cmds)
+    }
+    assert (a.yaw_vel - b.yaw_vel).abs() < 0.6
+
+    // 3. Single tap does NOT reset; drag does NOT reset; double-tap on orbited cube resets
+    let d = make_test_state(true, false, EdgeInsets {})
+    d.yaw = DEFAULT_YAW + 0.6
+    d.orbit.snap_to(d.yaw, d.pitch)
+    update(mut d, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut d, .OrbitEnd, mut cmds)
+    assert !d.orbit_reset_active
+    update(mut d, .Tick(0.05), mut cmds)
+    update(mut d, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut d, .OrbitEnd, mut cmds)
+    assert d.orbit_reset_active
+    for _ in 0..40u64 { update(mut d, .Tick(0.02), mut cmds) }
+    assert !d.orbit_reset_active
+    assert (d.yaw - DEFAULT_YAW).abs() < 0.002
+
+    // A real drag after first tap clears tap timer and does NOT reset
+    d.yaw = DEFAULT_YAW + 0.6
+    d.orbit.snap_to(d.yaw, d.pitch)
+    update(mut d, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut d, .OrbitEnd, mut cmds)
+    update(mut d, .OrbitStart(100.0, 100.0), mut cmds)
+    update(mut d, .OrbitMove(20.0, 0.0), mut cmds)
+    update(mut d, .OrbitEnd, mut cmds)
+    assert !d.orbit_reset_active
+}
+
+test "smoothness: seamless StepBack/StepLessonDemoBack, mid-turn reversal, rapid-tap queue" {
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Seamless StepBack: step_idx stays at 3 while unwinding; display_step_idx shows 2 immediately
+    let s = make_test_state(true, false, EdgeInsets {})
+    s.tab = .Solve
+    s.step_idx = 3u64
+    update(mut s, .StepBack, mut cmds)
+    assert s.anim_active
+    assert s.step_idx == 3u64
+    assert s.display_step_idx() == 2u64
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.anim_active
+    assert s.step_idx == 2u64
+
+    // 2. Mid-turn reversal: StepForward -> partial tick -> StepBack smoothly returns to 0 with same step_idx
+    s.step_idx = 2u64
+    update(mut s, .StepForward, mut cmds)
+    for _ in 0..5u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert s.anim_active && s.solve_turn_outcome == .AdvanceStep
+    update(mut s, .StepBack, mut cmds)
+    assert s.anim_active && s.solve_turn_outcome == .ReturnToRest
+    for _ in 0..60u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.anim_active
+    assert s.step_idx == 2u64
+    assert s.anim_angle_rad == 0.0
+
+    // 3. Rapid-tap Solve step queue: 3 forward taps finish smoothly at step_idx + 3
+    s.step_idx = 0u64
+    update(mut s, .StepForward, mut cmds)
+    update(mut s, .StepForward, mut cmds)
+    update(mut s, .StepForward, mut cmds)
+    assert s.anim_active && s.solve_step_queue == 2i64
+    for _ in 0..320u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.anim_active && s.solve_step_queue == 0i64
+    assert s.step_idx == 3u64
+
+    // 4. Learn StepLessonDemoBack animates seamlessly
+    s.tab = .Learn
+    s.demo_playing = false
+    s.demo_step = 2u64
+    update(mut s, .StepLessonDemoBack, mut cmds)
+    assert s.demo_anim_active && s.demo_step == 2u64 && s.display_demo_step() == 1u64
+    for _ in 0..160u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.demo_anim_active && s.demo_step == 1u64
+}
+
+test "smoothness: sheet drag-to-dismiss, spring-back, and predictive back preview" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_test_state(true, true, EdgeInsets { top: 32.0, bottom: 24.0 })
+    s.tab = .Solve
+    s.stage_drawer_open = true
+
+    // Below threshold -> springs back to 0, sheet stays open
+    update(mut s, .SheetDragStart, mut cmds)
+    update(mut s, .Tick(0.016), mut cmds)
+    update(mut s, .SheetDragMove(40.0), mut cmds)
+    update(mut s, .Tick(0.08), mut cmds)
+    update(mut s, .SheetDragMove(42.0), mut cmds)
+    update(mut s, .SheetDragEnd, mut cmds)
+    assert s.stage_drawer_open
+    assert s.sheet_spring_active
+    for _ in 0..40u64 { update(mut s, .Tick(0.016), mut cmds) }
+    assert !s.sheet_spring_active && s.sheet_drag_y == 0.0
+
+    // Past 84pt threshold -> dismisses cleanly
+    update(mut s, .SheetDragStart, mut cmds)
+    update(mut s, .SheetDragMove(110.0), mut cmds)
+    update(mut s, .SheetDragEnd, mut cmds)
+    assert !s.stage_drawer_open && s.sheet_drag_y == 0.0
+
+    // Predictive Back preview clamps and restores on cancel
+    s.stage_drawer_open = true
+    update(mut s, .BackPreviewStart, mut cmds)
+    assert s.back_preview_active && s.back_preview == 0.0
+    update(mut s, .BackPreviewProgress(0.65), mut cmds)
+    assert (s.back_preview - 0.65).abs() < 0.001
+    update(mut s, .BackPreviewCancel, mut cmds)
+    assert !s.back_preview_active && s.back_preview == 0.0 && s.stage_drawer_open
+
+    // Verify draw_modal_sheet stays clean in ui.inspect while dragged/previewed
+    s.sheet_drag_y = 32.0
+    s.back_preview = 0.25
+    assert check_frame(s, 412.0, 915.0, 48.0) == 0u64
+}

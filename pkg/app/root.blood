@@ -57,28 +57,35 @@ priv fn draw_mobile_nav_item(
     p: Palette,
     move msg: Msg,
 ) {
-    let st = if active {
-        v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.pressed)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .None
-            hover_bg: .Some(p.raised)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    }
-    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 2.0, style: st }) { mut v =>
+    let outer_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: if active { .None } else { .Some(p.raised) }
+        pressed_bg: .Some(p.pressed)
+        radius: 10.0
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, style: outer_st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(label)
         v.describe_radio(active)
-        draw_icon(mut v, "ic", atlas, icon, if active { .Text } else { .Muted }, 17.0)
-        let ts = st_text(mut v, if active { p.text } else { p.subtle }, 11.0, ui.FACE_MEDIUM)
-        v.text("lbl", label, ts)
+        if active {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                inherit_hover: true
+                radius: 10.0
+                transition: tr_swift()
+            })
+            v.rect("pill", ui.Box { w: .Fill, h: .Fill, style: pill_st })
+            v.shared("m_nav_pill")
+            v.decorative()
+        }
+        v.col("fg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+            draw_icon(mut v, "ic", atlas, icon, if active { .Text } else { .Muted }, 17.0)
+            let ts = st_text(mut v, if active { p.text } else { p.subtle }, 11.0, ui.FACE_MEDIUM)
+            v.text("lbl", label, ts)
+        }
     }
 }
 
@@ -235,9 +242,9 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
                         pad: ui.Insets.all(6.0)
                     })
                     v.row("nav_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                        seg_tab_btn(mut v, "t_scan", s.icons, .Some(IC_CAMERA), "Scan", s.tab == .Scan, 92.0, 36.0, 8.0, p, .SetTab(.Scan))
-                        seg_tab_btn(mut v, "t_solve", s.icons, .Some(IC_BOX), "Solve", s.tab == .Solve, 92.0, 36.0, 8.0, p, .SetTab(.Solve))
-                        seg_tab_btn(mut v, "t_learn", s.icons, .Some(IC_LEARN), "Learn", s.tab == .Learn, 92.0, 36.0, 8.0, p, .SetTab(.Learn))
+                        seg_tab_btn(mut v, "t_scan", s.icons, .Some(IC_CAMERA), "Scan", s.tab == .Scan, 92.0, 36.0, 8.0, "nav_tab_pill", p, .SetTab(.Scan))
+                        seg_tab_btn(mut v, "t_solve", s.icons, .Some(IC_BOX), "Solve", s.tab == .Solve, 92.0, 36.0, 8.0, "nav_tab_pill", p, .SetTab(.Solve))
+                        seg_tab_btn(mut v, "t_learn", s.icons, .Some(IC_LEARN), "Learn", s.tab == .Learn, 92.0, 36.0, 8.0, "nav_tab_pill", p, .SetTab(.Learn))
                     }
 
                     v.row("hdr_act", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
@@ -269,12 +276,13 @@ pub fn draw_root(_win: WinId, s: AppState, mut v: ui.View<Msg>) {
                 if h < 340.0 { 340.0 } else if h > 560.0 { 560.0 } else { h }
             }
             let anchor: SheetAnchor = if is_land { .Right } else { .Bottom }
+            let sheet_m = SheetMotion { drag_y: s.sheet_drag_y, back_preview: s.back_preview }
             if s.tab == .Solve && s.stage_drawer_open {
-                draw_modal_sheet(mut v, "stages_sheet", "Stages", s.icons, anchor, sheet_sz, s.edges, touch, p) { mut v =>
+                draw_modal_sheet(mut v, "stages_sheet", "Stages", s.icons, anchor, sheet_sz, s.edges, touch, sheet_m, p) { mut v =>
                     draw_stages_list(mut v, s, touch, p)
                 }
             } else if s.tab == .Learn && s.lesson_sheet_open {
-                draw_modal_sheet(mut v, "lessons_sheet", "Lessons", s.icons, anchor, sheet_sz, s.edges, touch, p) { mut v =>
+                draw_modal_sheet(mut v, "lessons_sheet", "Lessons", s.icons, anchor, sheet_sz, s.edges, touch, sheet_m, p) { mut v =>
                     draw_learn_list_body(mut v, s, touch, p)
                 }
             }

@@ -16,16 +16,19 @@ priv fn draw_learn_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
         "Learn"
     }
     let demo_total = if s.demo_sol is .Some(sol) { sol.move_count() } else { 0u64 }
-    let cur_num = if demo_total == 0u64 { 0u64 } else if s.demo_step >= demo_total { demo_total } else { s.demo_step + 1u64 }
+    let disp_demo = s.display_demo_step()
+    let cur_num = if demo_total == 0u64 { 0u64 } else if disp_demo >= demo_total { demo_total } else { disp_demo + 1u64 }
     let pill_st = v.style(ui.Style {
         bg: .Some(p.surface)
         hover_bg: .Some(p.raised)
         pressed_bg: .Some(p.pressed)
         radius: 12.0
         pad: ui.Insets.xy(10.0, 0.0)
+        transition: tr_swift()
     })
     v.row("l_pill", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0, style: pill_st }) { mut v =>
         v.on_click(.ToggleLessonSheet)
+        v.cursor(.Pointer)
         v.describe_label("Browse lessons: ${title}")
         v.row("lp_l", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 7.0 }) { mut v =>
             draw_icon(mut v, "ic", s.icons, IC_LIST, .Muted, 16.0)
@@ -99,10 +102,10 @@ pub fn draw_learn_list_body(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Pa
     let tab_h: f32 = if touch { 48.0 } else { 36.0 }
     let top_st = v.style(ui.Style { pad: ui.Insets.all(6.0) })
     v.row("tiers", ui.Box { w: .Fill, h: .Fixed { pt: tab_h + 12.0 }, align: .Center, gap: 4.0, style: top_st }) { mut v =>
-        seg_tab_btn(mut v, "t0", s.icons, .None, "Basics", s.learn_tier == .Beginner, -1.0, tab_h, 10.0, p, .SelectTier(.Beginner))
-        seg_tab_btn(mut v, "t1", s.icons, .None, "CFOP", s.learn_tier == .Intermediate, -1.0, tab_h, 10.0, p, .SelectTier(.Intermediate))
-        seg_tab_btn(mut v, "t2", s.icons, .None, "PLL", s.learn_tier == .Advanced, -1.0, tab_h, 10.0, p, .SelectTier(.Advanced))
-        seg_tab_btn(mut v, "t3", s.icons, .None, "Pro", s.learn_tier == .Master, -1.0, tab_h, 10.0, p, .SelectTier(.Master))
+        seg_tab_btn(mut v, "t0", s.icons, .None, "Basics", s.learn_tier == .Beginner, -1.0, tab_h, 10.0, "tier_pill", p, .SelectTier(.Beginner))
+        seg_tab_btn(mut v, "t1", s.icons, .None, "CFOP", s.learn_tier == .Intermediate, -1.0, tab_h, 10.0, "tier_pill", p, .SelectTier(.Intermediate))
+        seg_tab_btn(mut v, "t2", s.icons, .None, "PLL", s.learn_tier == .Advanced, -1.0, tab_h, 10.0, "tier_pill", p, .SelectTier(.Advanced))
+        seg_tab_btn(mut v, "t3", s.icons, .None, "Pro", s.learn_tier == .Master, -1.0, tab_h, 10.0, "tier_pill", p, .SelectTier(.Master))
     }
     h_divider(mut v, "tr", p)
 
@@ -117,13 +120,15 @@ pub fn draw_learn_list_body(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Pa
             if l.tier != s.learn_tier { continue }
             let sel = i == s.selected_lesson && !s.show_sandbox
             let row_st = v.style(ui.Style {
-                bg: if sel { .Some(p.raised) } else { .None }
+                bg: .Some(if sel { p.raised } else { p.raised.with_alpha(0.0) })
                 hover_bg: .Some(p.raised)
                 radius: 10.0
                 pad: ui.Insets.xy(12.0, if touch { 12.0 } else { 10.0 })
+                transition: tr_swift()
             })
             v.col_ix(i, ui.Box { w: .Fill, h: .Hug, min_h: if touch { 48.0 } else { 40.0 }, gap: 3.0, style: row_st }) { mut v =>
                 v.on_click(.SelectLesson(i))
+                v.cursor(.Pointer)
                 v.describe_label("Lesson ${l.title}")
                 let ts = st_text(mut v, if sel { p.text } else { p.muted }, 13.0, ui.FACE_MEDIUM)
                 let ns = st_mono(mut v, p.subtle, 11.0)
@@ -164,7 +169,8 @@ priv fn draw_learn_alg_dock(
     p: Palette,
 ) {
     let btn_sz = ctl_size(touch)
-    let cur_num = if demo_total == 0u64 { 0u64 } else if s.demo_step >= demo_total { demo_total } else { s.demo_step + 1u64 }
+    let disp_demo = s.display_demo_step()
+    let cur_num = if demo_total == 0u64 { 0u64 } else if disp_demo >= demo_total { demo_total } else { disp_demo + 1u64 }
     let dock_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
     let use_two_row = learn_alg_needs_two_rows(l, dock_w, touch)
 
@@ -173,7 +179,7 @@ priv fn draw_learn_alg_dock(
             v.row("ad_top", ui.Box { w: .Fill, h: .Hug, min_h: btn_sz, align: .Center, justify: .Center, gap: if touch { 4.0 } else { 8.0 }, pad: ui.Insets.xy(if touch { 0.0 } else { 4.0 }, 0.0) }) { mut v =>
                 if s.demo_sol is .Some(sol) && sol.steps.len() <= 6u64 {
                     for k in 0..sol.steps.len() {
-                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == s.demo_step, if touch { .Fill } else { .Hug }, btn_sz, p, .JumpLessonStep(k))
+                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == disp_demo, if touch { .Fill } else { .Hug }, btn_sz, p, .JumpLessonStep(k))
                     }
                 } else {
                     if next_mv < 18u8 {
@@ -220,7 +226,7 @@ priv fn draw_learn_alg_dock(
             if s.demo_sol is .Some(sol) && sol.steps.len() <= 7u64 {
                 v.row("alg_toks", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center, gap: 4.0 }) { mut v =>
                     for k in 0..sol.steps.len() {
-                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == s.demo_step, .Hug, 40.0, p, .JumpLessonStep(k))
+                        dock_chip(mut v, "lt_${k}", bloodcube.cube.move_notation(sol.steps[k].mv), k == disp_demo, .Hug, 40.0, p, .JumpLessonStep(k))
                     }
                 }
             } else {
@@ -354,9 +360,21 @@ priv fn draw_learn_canvas(
                 }
                 if is_port && is_orbited(s) {
                     v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
-                        let rst_st = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.raised), pressed_bg: .Some(p.pressed), border: .Some(p.border_subtle), border_w: 1.0, radius: 10.0 })
+                        let rst_st = v.style(ui.Style {
+                            bg: .Some(p.surface)
+                            hover_bg: .Some(p.raised)
+                            pressed_bg: .Some(p.pressed)
+                            border: .Some(p.border_subtle)
+                            border_w: 1.0
+                            radius: 10.0
+                            fade_enter: true
+                            fade_exit: true
+                            enter_dy: -6.0
+                            transition: tr_swift()
+                        })
                         v.row("v_rst", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
                             v.on_click(.OrbitReset)
+                            v.cursor(.Pointer)
                             v.describe_label("Reset 3D camera")
                             draw_icon(mut v, "ic", s.icons, IC_ROTATE_CCW, .Text, 19.0)
                         }
@@ -434,10 +452,12 @@ priv fn draw_learn_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
                     pressed_bg: .Some(p.pressed)
                     radius: 12.0
                     pad: ui.Insets.xy(10.0, 0.0)
+                    transition: tr_swift()
                 })
                 let title = if s.show_sandbox { "Sandbox" } else { l.title.clone() }
                 v.row("l_pill", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 7.0, style: pill_st }) { mut v =>
                     v.on_click(.ToggleLessonSheet)
+                    v.cursor(.Pointer)
                     v.describe_label("Browse lessons: ${title}")
                     draw_icon(mut v, "ic", s.icons, IC_LIST, .Muted, 16.0)
                     let ts = st_text(mut v, p.text, 14.0, ui.FACE_SEMIBOLD)

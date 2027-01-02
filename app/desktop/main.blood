@@ -456,7 +456,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Lib
                         capacity: 2048u64
                     }
                     sh.window_with(.Main, "BloodCube", spec)
-                    let interval = if s.wants_high_refresh() { std.time.millis(16i64) } else { std.time.millis(120i64) }
+                    let interval = if s.wants_high_refresh() { std.time.millis(8i64) } else { std.time.millis(120i64) }
                     sh.every("tick", interval, .Tick(0.0))
                 },
                 app.draw_root,

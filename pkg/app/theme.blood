@@ -8,6 +8,20 @@ namespace bloodcube.app
 
 pub const SPACE_INSET: f32 = 6.0
 
+@derive(Copy)
+pub struct SheetMotion {
+    pub drag_y: f32 = 0.0
+    pub back_preview: f32 = 0.0
+}
+
+priv fn tr_swift() -> ui.Transition {
+    .Curve(motion.SWIFT.enter)
+}
+
+priv fn tr_glide() -> ui.Transition {
+    .Curve(motion.GLIDE.enter)
+}
+
 pub struct Palette {
     pub dark: bool
     pub canvas: ui.Color
@@ -118,25 +132,18 @@ pub fn icon_btn(
     p: Palette,
     move msg: Msg,
 ) {
-    let st = if active {
-        v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.pressed)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .None
-            hover_bg: .Some(p.raised)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.raised } else { p.raised.with_alpha(0.0) })
+        hover_bg: .Some(if active { p.pressed } else { p.raised })
+        pressed_bg: .Some(p.pressed)
+        radius: 10.0
+        transition: tr_swift()
+    })
     let tone: IconTone = if active { .Text } else { .Muted }
     let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
     v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(a11y_label)
         draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
     }
@@ -154,25 +161,18 @@ pub fn icon_toggle_btn(
     p: Palette,
     move msg: Msg,
 ) {
-    let st = if active {
-        v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.pressed)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .None
-            hover_bg: .Some(p.raised)
-            pressed_bg: .Some(p.pressed)
-            radius: 10.0
-        })
-    }
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.raised } else { p.raised.with_alpha(0.0) })
+        hover_bg: .Some(if active { p.pressed } else { p.raised })
+        pressed_bg: .Some(p.pressed)
+        radius: 10.0
+        transition: tr_swift()
+    })
     let tone: IconTone = if active { .Text } else { .Muted }
     let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
     v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(a11y_label)
         v.describe_switch(active)
         draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
@@ -196,11 +196,13 @@ pub fn icon_switch_flat(
         hover_bg: .Some(p.raised)
         pressed_bg: .Some(p.pressed)
         radius: 10.0
+        transition: tr_swift()
     })
     let tone: IconTone = if active { .Text } else { .Muted }
     let ic_sz: f32 = if sz >= 46.0 { 19.0 } else if sz <= 36.0 { 16.0 } else { 17.0 }
     v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(a11y_label)
         v.describe_switch(active)
         draw_icon(mut v, "ic", atlas, icon, tone, ic_sz)
@@ -240,10 +242,12 @@ pub fn icon_circle_accent(
         hover_bg: .Some(p.accent_hover)
         pressed_bg: .Some(p.accent_pressed)
         corners: .Circle
+        transition: tr_swift()
     })
     let ic_sz: f32 = if sz >= 46.0 { 20.0 } else { 18.0 }
     v.row(key, ui.Box { w: .Fixed { pt: sz }, h: .Fixed { pt: sz }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(a11y_label)
         draw_icon(mut v, "ic", atlas, icon, .OnAccent, ic_sz)
     }
@@ -266,9 +270,11 @@ pub fn accent_btn(
         pressed_bg: .Some(p.accent_pressed)
         radius: 10.0
         pad: ui.Insets.xy(16.0, 0.0)
+        transition: tr_swift()
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 8.0, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(label)
         draw_icon(mut v, "ic", atlas, icon, .OnAccent, 16.0)
         let ts = st_text(mut v, p.accent_ink, 14.0, ui.FACE_MEDIUM)
@@ -293,9 +299,11 @@ pub fn secondary_btn(
         pressed_bg: .Some(p.pressed)
         radius: 10.0
         pad: ui.Insets.xy(14.0, 0.0)
+        transition: tr_swift()
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(label)
         draw_icon(mut v, "ic", atlas, icon, .Text, 16.0)
         let ts = st_text(mut v, p.text, 13.0, ui.FACE_MEDIUM)
@@ -303,7 +311,8 @@ pub fn secondary_btn(
     }
 }
 
-/// Zero-shift segmented pill tab button (`FACE_MEDIUM` uniform weight -> 0.00px shift on select).
+/// Zero-shift segmented pill tab button (`FACE_MEDIUM` uniform weight -> 0.00px shift on select)
+/// with shared-element sliding indicator pill (`shared_tag`).
 /// `fixed_w`: `> 0.0` fixed pt, `0.0` `.Hug`, `< 0.0` `.Fill`.
 pub fn seg_tab_btn(
     mut v: ui.View<Msg>,
@@ -315,46 +324,59 @@ pub fn seg_tab_btn(
     fixed_w: f32,
     h: f32,
     radius: f32,
+    shared_tag: str,
     p: Palette,
     move msg: Msg,
 ) {
-    let st = if active {
-        v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.pressed)
-            pressed_bg: .Some(p.pressed)
-            radius
-            pad: ui.Insets.xy(10.0, 0.0)
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .None
-            hover_bg: .Some(p.raised)
-            pressed_bg: .Some(p.pressed)
-            radius
-            pad: ui.Insets.xy(10.0, 0.0)
-        })
-    }
-    v.row(
+    let outer_st = v.style(ui.Style {
+        bg: .None
+        hover_bg: if active { .None } else { .Some(p.raised) }
+        pressed_bg: .Some(p.pressed)
+        radius
+    })
+    v.stack(
         key,
         ui.Box {
             w: if fixed_w > 0.0 { .Fixed { pt: fixed_w } } else if fixed_w < 0.0 { .Fill } else { .Hug }
             h: .Fixed { pt: h }
-            align: .Center
-            justify: .Center
-            gap: 6.0
-            style: st
+            style: outer_st
         },
     ) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label(label)
         v.describe_radio(active)
-        if icon is .Some(ic) {
-            draw_icon(mut v, "ic", atlas, ic, if active { .Text } else { .Muted }, 15.0)
+        if active {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(p.raised)
+                hover_bg: .Some(p.pressed)
+                pressed_bg: .Some(p.pressed)
+                inherit_hover: true
+                radius
+                transition: tr_swift()
+            })
+            v.rect("pill", ui.Box { w: .Fill, h: .Fill, style: pill_st })
+            if !shared_tag.is_empty() { v.shared(shared_tag) }
+            v.decorative()
         }
-        let col = if active { p.text } else { p.subtle }
-        let ts = st_text(mut v, col, 13.0, ui.FACE_MEDIUM)
-        v.text("lbl", label, ts)
+        v.row(
+            "fg",
+            ui.Box {
+                w: if fixed_w > 0.0 { .Fixed { pt: fixed_w } } else if fixed_w < 0.0 { .Fill } else { .Hug }
+                h: .Fixed { pt: h }
+                align: .Center
+                justify: .Center
+                gap: 6.0
+                pad: ui.Insets.xy(10.0, 0.0)
+            },
+        ) { mut v =>
+            if icon is .Some(ic) {
+                draw_icon(mut v, "ic", atlas, ic, if active { .Text } else { .Muted }, 15.0)
+            }
+            let col = if active { p.text } else { p.subtle }
+            let ts = st_text(mut v, col, 13.0, ui.FACE_MEDIUM)
+            v.text("lbl", label, ts)
+        }
     }
 }
 
@@ -382,21 +404,13 @@ pub fn dock_chip(
     move msg: Msg,
 ) {
     let fill_w = width_mode is .Fill
-    let st = if selected {
-        v.style(ui.Style {
-            bg: .Some(p.accent)
-            hover_bg: .Some(p.accent_hover)
-            radius: 10.0
-            pad: ui.Insets.xy(if fill_w { 4.0 } else { 12.0 }, 0.0)
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(p.raised)
-            hover_bg: .Some(p.pressed)
-            radius: 10.0
-            pad: ui.Insets.xy(if fill_w { 4.0 } else { 12.0 }, 0.0)
-        })
-    }
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { p.accent } else { p.raised })
+        hover_bg: .Some(if selected { p.accent_hover } else { p.pressed })
+        radius: 10.0
+        pad: ui.Insets.xy(if fill_w { 4.0 } else { 12.0 }, 0.0)
+        transition: tr_swift()
+    })
     v.row(
         key,
         ui.Box {
@@ -408,6 +422,7 @@ pub fn dock_chip(
         },
     ) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label("Move ${label}")
         let col = if selected { p.accent_ink } else { p.text }
         let ts = st_mono(mut v, col, 13.0)
@@ -426,21 +441,15 @@ pub fn mono_chip(
     p: Palette,
     move msg: Msg,
 ) {
-    let st = if selected {
-        v.style(ui.Style {
-            bg: .Some(p.accent)
-            hover_bg: .Some(p.accent_hover)
-            radius: 6.0
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(p.surface)
-            hover_bg: .Some(p.pressed)
-            radius: 6.0
-        })
-    }
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { p.accent } else { p.surface })
+        hover_bg: .Some(if selected { p.accent_hover } else { p.pressed })
+        radius: 6.0
+        transition: tr_swift()
+    })
     v.row(key, ui.Box { w: if w < 0.0 { .Fill } else { .Fixed { pt: w } }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
+        v.cursor(.Pointer)
         v.describe_label("Step ${label}")
         let col = if selected { p.accent_ink } else { p.text }
         let ts = st_mono(mut v, col, 12.0)
@@ -465,11 +474,12 @@ pub fn bblack_slider(
     let width = if spec.width > thumb_sz { spec.width } else { 96.0 }
     let ratio = ui.kit.slider_ratio(value, spec)
     let travel = width - thumb_sz
-    let thumb_x = travel * ratio
-    let fill_w = if ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
     let thumb_bg = if p.dark { p.text } else { p.canvas }
 
     v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: hit_h } }) { mut v =>
+        let vis_ratio = ui.clamp01(v.spring("ratio", ratio, motion.INSTANT))
+        let thumb_x = travel * vis_ratio
+        let fill_w = if vis_ratio > 0.0 { thumb_x + thumb_sz * 0.5 } else { 0.0 }
         let action_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
         let owner = v.scope_id().child("action")
         let inc_msg = on_change(ui.kit.slider_step_by(value, 1i64, spec))
@@ -479,6 +489,7 @@ pub fn bblack_slider(
         let min_msg = on_change(ui.kit.slider_from_ratio(0.0, spec))
         let max_msg = on_change(ui.kit.slider_from_ratio(1.0, spec))
         v.button_box("action", "", .Fill, .Fill, action_st, inc_msg)
+        v.cursor(.ResizeEW)
         v.describe_label(label)
         v.describe_range(value, spec.min, spec.max, true, true)
         let rtl = v.rtl()
@@ -534,6 +545,10 @@ pub fn draw_hint_pill(mut v: ui.View<Msg>, key: str, text: str, max_w: f32, p: P
         border_w: 1.0
         radius: 10.0
         pad: ui.Insets.xy(12.0, 8.0)
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 8.0
+        transition: tr_swift()
     })
     v.row(key, ui.Box { w: .Hug, h: .Hug, max_w, align: .Center, justify: .Center, style: pill_st }) { mut v =>
         v.describe_live_polite()
@@ -543,7 +558,8 @@ pub fn draw_hint_pill(mut v: ui.View<Msg>, key: str, text: str, max_w: f32, p: P
 }
 
 /// Flat BBlack/BWhite modal overlay sheet (bottom sheet on portrait/compact, right drawer on landscape).
-/// Zero drop shadows, 1px neutral border, concentric corners, scrim click & Escape close, safe-area aware.
+/// Zero drop shadows, 1px neutral border, concentric corners, scrim click & Escape close,
+/// interactive drag-to-dismiss & predictive back preview, safe-area aware.
 pub fn draw_modal_sheet(
     mut v: ui.View<Msg>,
     key: str,
@@ -553,15 +569,29 @@ pub fn draw_modal_sheet(
     sheet_size: f32,
     edges: EdgeInsets,
     touch: bool,
+    motion_st: SheetMotion,
     p: Palette,
     body: |mut ui.View<Msg>| -> (),
 ) {
     let is_right_drawer = anchor is .Right
-    let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, if p.dark { 0.62 } else { 0.36 })
+    let bp = ui.clamp01(motion_st.back_preview)
+    let pull_y: f32 = if is_right_drawer {
+        0.0
+    } else {
+        (if motion_st.drag_y > 0.0 { motion_st.drag_y } else { 0.0 }) + bp * sheet_size * 0.42
+    }
+    let pull_x: f32 = if is_right_drawer { bp * sheet_size * 0.42 } else { 0.0 }
+    let eff_pull: f32 = if is_right_drawer { pull_x } else { pull_y }
+    let scrim_scale = if sheet_size > 1.0 { ui.clamp01(1.0 - eff_pull / (sheet_size * 0.92)) } else { 1.0 }
+    let scrim_base_a: f32 = if p.dark { 0.62 } else { 0.36 }
+    let scrim_col = ui.Color.srgb(0u8, 0u8, 0u8, scrim_base_a * scrim_scale)
     let scrim_st = v.style(ui.Style {
         overlay: true
         blocks_input: true
         bg: .Some(scrim_col)
+        fade_enter: true
+        fade_exit: true
+        transition: tr_glide()
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         let bg_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
@@ -574,6 +604,11 @@ pub fn draw_modal_sheet(
         } else {
             ui.CornerRadii.new(20.0, 20.0, 0.0, 0.0)
         }
+        let clip_st = v.style(ui.Style {
+            bg: .None
+            radius: 0.0
+            clip_children: true
+        })
         let panel_st = v.style(ui.Style {
             overlay: true
             blocks_input: true
@@ -582,9 +617,13 @@ pub fn draw_modal_sheet(
             border_w: 1.0
             radii: .Some(radii)
             clip_children: true
+            fade_enter: true
+            fade_exit: true
+            enter_dy: if is_right_drawer { 0.0 } else { 48.0 }
+            transition: tr_glide()
             pad: ui.Insets {
                 top: if is_right_drawer { edges.top } else { 0.0 }
-                right: if is_right_drawer { edges.right } else { edges.right }
+                right: edges.right
                 bottom: edges.bottom
                 left: if is_right_drawer { 0.0 } else { edges.left }
             }
@@ -593,42 +632,64 @@ pub fn draw_modal_sheet(
         let hdr_h = close_sz + SPACE_INSET * 2.0
 
         if is_right_drawer {
+            let vis_w: f32 = if sheet_size - pull_x > 1.0 { sheet_size - pull_x } else { 1.0 }
             v.row("anchor", ui.Box.fill()) { mut v =>
                 v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
-                v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
-                    v.describe_dialog()
-                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
-                    let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
-                    v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-                        let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
-                        v.text("sh_t", title, ts)
-                        v.describe_heading()
-                        icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                v.row("slide_box", ui.Box { w: .Fixed { pt: vis_w }, h: .Fill, style: clip_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fixed { pt: sheet_size }, h: .Fill, gap: 0.0, style: panel_st }) { mut v =>
+                        v.describe_dialog()
+                        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+                        let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                        v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                            let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                            v.text("sh_t", title, ts)
+                            v.describe_heading()
+                            icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                        }
+                        h_divider(mut v, "sh_div", p)
+                        body(mut v)
                     }
-                    h_divider(mut v, "sh_div", p)
-                    body(mut v)
                 }
             }
         } else {
+            let vis_h: f32 = if motion_st.drag_y < 0.0 {
+                sheet_size + (-motion_st.drag_y)
+            } else if sheet_size - pull_y > 1.0 {
+                sheet_size - pull_y
+            } else {
+                1.0
+            }
             v.col("anchor", ui.Box.fill()) { mut v =>
                 v.spacer("gap", .Fixed { pt: 0.0 }, .Fill)
-                v.col("panel", ui.Box { w: .Fill, h: .Fixed { pt: sheet_size }, gap: 0.0, style: panel_st }) { mut v =>
-                    v.describe_dialog()
-                    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
-                    v.row("grab_w", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
-                        let grab_st = v.style(ui.Style { bg: .Some(p.border), corners: .Capsule })
-                        v.rect("grab", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 4.0 }, style: grab_st })
-                        v.decorative()
+                v.col("slide_box", ui.Box { w: .Fill, h: .Fixed { pt: vis_h }, style: clip_st }) { mut v =>
+                    v.col("panel", ui.Box { w: .Fill, h: .Fixed { pt: sheet_size }, gap: 0.0, style: panel_st }) { mut v =>
+                        v.describe_dialog()
+                        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseOverlaySheet)
+                        v.col("sh_drag", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.on_drag { ev =>
+                                match ev.kind {
+                                    .Start => .Some(.SheetDragStart)
+                                    .Move => .Some(.SheetDragMove(ev.dy))
+                                    .End => .Some(.SheetDragEnd)
+                                    .Cancel => .Some(.SheetDragCancel)
+                                }
+                            }
+                            v.row("grab_w", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                                let grab_st = v.style(ui.Style { bg: .Some(p.border), corners: .Capsule })
+                                v.rect("grab", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 4.0 }, style: grab_st })
+                                v.decorative()
+                            }
+                            let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 0.0, right: 6.0, bottom: 6.0, left: 16.0 } })
+                            v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h - 6.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+                                let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
+                                v.text("sh_t", title, ts)
+                                v.describe_heading()
+                                icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
+                            }
+                        }
+                        h_divider(mut v, "sh_div", p)
+                        body(mut v)
                     }
-                    let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 0.0, right: 6.0, bottom: 6.0, left: 16.0 } })
-                    v.row("sh_hdr", ui.Box { w: .Fill, h: .Fixed { pt: hdr_h - 6.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
-                        let ts = st_text(mut v, p.text, 15.0, ui.FACE_MEDIUM)
-                        v.text("sh_t", title, ts)
-                        v.describe_heading()
-                        icon_btn(mut v, "sh_x", atlas, IC_X, false, close_sz, "Close ${title}", p, .CloseOverlaySheet)
-                    }
-                    h_divider(mut v, "sh_div", p)
-                    body(mut v)
                 }
             }
         }

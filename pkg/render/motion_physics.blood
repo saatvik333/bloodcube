@@ -10,7 +10,7 @@ pub const HOME_PITCH: f32 = 0.44
 pub const MAX_PITCH: f32 = 1.35
 pub const MAX_DT_S: f32 = 0.05
 pub const MAX_ORBIT_VEL: f32 = 12.0
-pub const ORBIT_DAMPING: f32 = 6.5
+pub const ORBIT_DAMPING: f32 = 4.6
 pub const ORBIT_VEL_EPS: f32 = 0.015
 pub const ORBIT_SENSITIVITY: f32 = 0.009
 pub const DOUBLE_TURN_SCALE: f32 = 1.35
@@ -179,10 +179,18 @@ pub fn SliceTurn.progress(t: SliceTurn) -> f32 {
     clamp01(t.elapsed_s / t.settle_s)
 }
 
-/// Advance the slice turn by `dt_s` seconds. Returns `true` on the frame the turn completes.
-pub fn SliceTurn.advance(mut t: SliceTurn, dt_s: f32) -> bool {
+/// Advance the slice turn by `dt_s` seconds scaled by `rate` (clamped `[0.25, 3.0]`).
+/// Returns `true` on the frame the turn completes.
+pub fn SliceTurn.advance_scaled(mut t: SliceTurn, dt_s: f32, rate: f32) -> bool {
     if !t.active { return false }
-    let dt = clamp_dt(dt_s)
+    let eff_rate = if !std.f32.is_finite(rate) || rate < 0.25 {
+        0.25
+    } else if rate > 3.0 {
+        3.0
+    } else {
+        rate
+    }
+    let dt = clamp_dt(dt_s) * eff_rate
     t.elapsed_s += dt
     if t.elapsed_s >= t.settle_s {
         t.elapsed_s = t.settle_s
@@ -191,6 +199,27 @@ pub fn SliceTurn.advance(mut t: SliceTurn, dt_s: f32) -> bool {
     } else {
         false
     }
+}
+
+/// Advance the slice turn by `dt_s` seconds. Returns `true` on the frame the turn completes.
+pub fn SliceTurn.advance(mut t: SliceTurn, dt_s: f32) -> bool {
+    t.advance_scaled(dt_s, 1.0)
+}
+
+/// Smoothly retarget an in-flight slice turn back to `0.0` radians from its live pose and velocity.
+pub fn SliceTurn.retarget_zero(mut t: SliceTurn, mode: MotionMode) {
+    if !t.active { return }
+    if mode == .Reduced {
+        t.active = false
+        t.elapsed_s = t.settle_s
+        return
+    }
+    let p = motion.pose(t.seg, t.elapsed_s)
+    let sp = motion.Spring { duration: 0.18, bounce: 0.0 }
+    t.seg = motion.segment(sp, p.x, p.v, 0.0)
+    t.elapsed_s = 0.0
+    let settle_raw = motion.settle_within(t.seg, TURN_SETTLE_POS_EPS, TURN_SETTLE_VEL_EPS)
+    t.settle_s = if settle_raw > 0.02 { settle_raw } else { 0.18 }
 }
 
 /// Exponentially damp angular velocity `vel` over `dt_s` seconds (`exp(-6.5 * dt_s)`).
@@ -254,6 +283,7 @@ pub struct OrbitRig {
     pub drag_pitch0: f32 = HOME_PITCH
     pub last_dx: f32 = 0.0
     pub last_dy: f32 = 0.0
+    pub drag_elapsed_s: f32 = 0.0
     pub dragging: bool = false
     pub resetting: bool = false
     pub yaw_spring: motion.Value = motion.Value { x: HOME_YAW, v: 0.0, to: HOME_YAW }
@@ -267,6 +297,7 @@ pub fn OrbitRig.snap_to(mut r: OrbitRig, yaw: f32, pitch: f32) {
     r.pitch = cp
     r.yaw_vel = 0.0
     r.pitch_vel = 0.0
+    r.drag_elapsed_s = 0.0
     r.dragging = false
     r.resetting = false
     r.yaw_spring = motion.rest(yaw)
@@ -281,6 +312,7 @@ pub fn OrbitRig.begin_drag(mut r: OrbitRig) {
     r.drag_pitch0 = r.pitch
     r.last_dx = 0.0
     r.last_dy = 0.0
+    r.drag_elapsed_s = 0.0
     r.yaw_vel = 0.0
     r.pitch_vel = 0.0
 }
@@ -297,12 +329,18 @@ pub fn OrbitRig.drag_move(mut r: OrbitRig, dx: f32, dy: f32, dt_s: f32) {
 
     let next_yaw = r.drag_yaw0 + dx * ORBIT_SENSITIVITY
     let next_pitch = clamp_pitch(r.drag_pitch0 + dy * ORBIT_SENSITIVITY)
-    let dt = clamp_dt(dt_s)
-    let eff_dt = if dt > 0.004 { dt } else { 0.016 }
-    let inst_yv = clamp_vel((step_dx * ORBIT_SENSITIVITY) / eff_dt)
-    let inst_pv = clamp_vel((step_dy * ORBIT_SENSITIVITY) / eff_dt)
-    r.yaw_vel = clamp_vel(r.yaw_vel * 0.45 + inst_yv * 0.55)
-    r.pitch_vel = clamp_vel(r.pitch_vel * 0.45 + inst_pv * 0.55)
+    let sample_dt = if r.drag_elapsed_s >= 0.004 {
+        clamp_dt(r.drag_elapsed_s)
+    } else {
+        let d = clamp_dt(dt_s)
+        if d >= 0.004 { d } else { 0.0083 }
+    }
+    r.drag_elapsed_s = 0.0
+    let inst_yv = clamp_vel((step_dx * ORBIT_SENSITIVITY) / sample_dt)
+    let inst_pv = clamp_vel((step_dy * ORBIT_SENSITIVITY) / sample_dt)
+    let alpha = 1.0 - (-(sample_dt / 0.024)).exp()
+    r.yaw_vel = clamp_vel(r.yaw_vel * (1.0 - alpha) + inst_yv * alpha)
+    r.pitch_vel = clamp_vel(r.pitch_vel * (1.0 - alpha) + inst_pv * alpha)
     r.yaw = next_yaw
     r.pitch = next_pitch
 }
@@ -319,6 +357,7 @@ pub fn OrbitRig.end_drag(mut r: OrbitRig, mode: MotionMode) {
 /// Cancel pointer drag immediately with zero coast velocity.
 pub fn OrbitRig.cancel_drag(mut r: OrbitRig) {
     r.dragging = false
+    r.drag_elapsed_s = 0.0
     r.yaw_vel = 0.0
     r.pitch_vel = 0.0
 }
@@ -326,6 +365,7 @@ pub fn OrbitRig.cancel_drag(mut r: OrbitRig) {
 /// Trigger spring-interpolated camera reset along shortest `yaw` delta mod `2π` (instant under `Reduced`).
 pub fn OrbitRig.reset(mut r: OrbitRig, mode: MotionMode) {
     r.dragging = false
+    r.drag_elapsed_s = 0.0
     if mode == .Reduced {
         r.snap_to(HOME_YAW, HOME_PITCH)
         return
@@ -346,14 +386,27 @@ pub fn OrbitRig.is_moving(r: OrbitRig) -> bool {
 
 /// Advance orbit inertia or reset spring by `dt_s` seconds. Returns `true` if still moving.
 pub fn OrbitRig.step(mut r: OrbitRig, dt_s: f32, mode: MotionMode) -> bool {
-    if r.dragging { return false }
     let dt = clamp_dt(dt_s)
+    if r.dragging {
+        r.drag_elapsed_s += dt
+        if r.drag_elapsed_s > 0.075 {
+            r.yaw_vel = 0.0
+            r.pitch_vel = 0.0
+        } else if r.drag_elapsed_s > 0.035 {
+            let hold_decay = (-(30.0 * dt)).exp()
+            let nyv = r.yaw_vel * hold_decay
+            let npv = r.pitch_vel * hold_decay
+            r.yaw_vel = if nyv.abs() < ORBIT_VEL_EPS { 0.0 } else { nyv }
+            r.pitch_vel = if npv.abs() < ORBIT_VEL_EPS { 0.0 } else { npv }
+        }
+        return false
+    }
     if r.resetting {
         if mode == .Reduced {
             r.snap_to(HOME_YAW, HOME_PITCH)
             return false
         }
-        let sp = motion.Spring { duration: 0.35, bounce: 0.0 }
+        let sp = motion.Spring { duration: 0.34, bounce: 0.0 }
         let ym = motion.advance(mut r.yaw_spring, sp, dt, 0.001)
         let pm = motion.advance(mut r.pitch_spring, sp, dt, 0.001)
         r.yaw = r.yaw_spring.x

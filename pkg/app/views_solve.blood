@@ -105,9 +105,10 @@ priv fn draw_solve_stage_indicator(
             }
         }
         let trk = v.style(ui.Style { bg: .Some(p.raised), radius: 2.0 })
-        let fl = v.style(ui.Style { bg: .Some(if done { p.ok_ink } else { p.accent }), radius: 2.0 })
+        let fl = v.style(ui.Style { bg: .Some(if done { p.ok_ink } else { p.accent }), radius: 2.0, transition: tr_swift() })
         v.row("ptrk", ui.Box { w: .Fixed { pt: trk_w }, h: .Fixed { pt: 2.5 }, style: trk }) { mut v =>
-            let fw = trk_w * prog
+            let vis_prog = ui.clamp01(v.spring("prog", prog, motion.SNAP))
+            let fw = trk_w * vis_prog
             if fw > 1.0 {
                 v.rect("pf", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fl })
             }
@@ -136,28 +137,31 @@ priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
     }
 
     let active_sol = s.active_solution()
+    let disp_idx = s.display_step_idx()
     let total = if active_sol is .Some(sol) { sol.move_count() } else { 0u64 }
-    let cur_num = if total == 0u64 { 0u64 } else if s.step_idx >= total { total } else { s.step_idx + 1u64 }
+    let cur_num = if total == 0u64 { 0u64 } else if disp_idx >= total { total } else { disp_idx + 1u64 }
     let cur_stage_title = if active_sol is .Some(sol) {
-        if s.step_idx < sol.steps.len() {
-            sol.stages[sol.steps[s.step_idx].stage_idx].title.clone()
+        if disp_idx < sol.steps.len() {
+            sol.stages[sol.steps[disp_idx].stage_idx].title.clone()
         } else {
             "Solved"
         }
     } else {
         "Solve"
     }
-    let prog: f32 = if total == 0u64 { 1.0 } else { s.step_idx.to_f32() / total.to_f32() }
-    let done = s.step_idx >= total && total > 0u64
+    let prog: f32 = if total == 0u64 { 1.0 } else { disp_idx.to_f32() / total.to_f32() }
+    let done = disp_idx >= total && total > 0u64
     let stg_st = v.style(ui.Style {
-        bg: if s.stage_drawer_open { .Some(p.raised) } else { .None }
+        bg: .Some(if s.stage_drawer_open { p.raised } else { p.raised.with_alpha(0.0) })
         hover_bg: .Some(p.surface)
         pressed_bg: .Some(p.pressed)
         radius: 10.0
         pad: ui.Insets.xy(8.0, 4.0)
+        transition: tr_swift()
     })
     v.row("m_stg_btn", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Start, gap: 8.0, style: stg_st }) { mut v =>
         v.on_click(.ToggleStageDrawer)
+        v.cursor(.Pointer)
         v.describe_label("Open stages list: ${cur_stage_title}, move ${cur_num} of ${total}")
         draw_icon(mut v, "ic", s.icons, IC_LAYERS, .Muted, 16.0)
         v.col("sc_col", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 3.0 }) { mut v =>
@@ -171,9 +175,10 @@ priv fn draw_solve_portrait_topbar(mut v: ui.View<Msg>, s: AppState, p: Palette)
                 }
                 let trk_w: f32 = 88.0
                 let trk = v.style(ui.Style { bg: .Some(p.raised), radius: 2.0 })
-                let fl = v.style(ui.Style { bg: .Some(if done { p.ok_ink } else { p.accent }), radius: 2.0 })
+                let fl = v.style(ui.Style { bg: .Some(if done { p.ok_ink } else { p.accent }), radius: 2.0, transition: tr_swift() })
                 v.row("ptrk", ui.Box { w: .Fixed { pt: trk_w }, h: .Fixed { pt: 2.5 }, style: trk }) { mut v =>
-                    let fw = trk_w * prog
+                    let vis_prog = ui.clamp01(v.spring("prog", prog, motion.SNAP))
+                    let fw = trk_w * vis_prog
                     if fw > 1.0 {
                         v.rect("pf", ui.Box { w: .Fixed { pt: fw }, h: .Fill, style: fl })
                     }
@@ -219,27 +224,28 @@ priv fn draw_solve_canvas(
     let opt_n = if s.sol_opt is .Some(sol) { sol.move_count() } else { 0u64 }
 
     let active_sol = s.active_solution()
+    let disp_idx = s.display_step_idx()
     let total = if active_sol is .Some(sol) { sol.move_count() } else { 0u64 }
-    let cur_num = if total == 0u64 { 0u64 } else if s.step_idx >= total { total } else { s.step_idx + 1u64 }
+    let cur_num = if total == 0u64 { 0u64 } else if disp_idx >= total { total } else { disp_idx + 1u64 }
     let cur_fc = if active_sol is .Some(sol) { sol.state_at(s.step_idx).to_facelets() } else { s.facelets }
     let next_mv: u8 = if s.anim_active {
         s.anim_move
     } else if active_sol is .Some(sol) {
-        if s.step_idx < sol.steps.len() { sol.steps[s.step_idx].mv } else { 255u8 }
+        if disp_idx < sol.steps.len() { sol.steps[disp_idx].mv } else { 255u8 }
     } else {
         255u8
     }
     let cur_stage_title = if active_sol is .Some(sol) {
-        if s.step_idx < sol.steps.len() {
-            sol.stages[sol.steps[s.step_idx].stage_idx].title.clone()
+        if disp_idx < sol.steps.len() {
+            sol.stages[sol.steps[disp_idx].stage_idx].title.clone()
         } else {
             "Solved"
         }
     } else {
         ""
     }
-    let prog: f32 = if total == 0u64 { 1.0 } else { s.step_idx.to_f32() / total.to_f32() }
-    let done = s.step_idx >= total && total > 0u64
+    let prog: f32 = if total == 0u64 { 1.0 } else { disp_idx.to_f32() / total.to_f32() }
+    let done = disp_idx >= total && total > 0u64
 
     let is_port = lc is .MobilePortrait
     let pad_x: f32 = if is_port { 16.0 } else { 24.0 }
@@ -263,17 +269,17 @@ priv fn draw_solve_canvas(
         if is_port {
             let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
             v.row("m_seg", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, p, .SetMethod(.Beginner))
-                seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, p, .SetMethod(.Cfop))
-                seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, p, .SetMethod(.Optimal))
+                seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Beginner))
+                seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Cfop))
+                seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Optimal))
             }
         } else if split_subhdr {
             v.col("s_top_m", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
                 v.row("m_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner ${lbl_n}", s.method == .Beginner, 0.0, 36.0, 10.0, p, .SetMethod(.Beginner))
-                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP ${cfop_n}", s.method == .Cfop, 0.0, 36.0, 10.0, p, .SetMethod(.Cfop))
-                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 10.0, p, .SetMethod(.Optimal))
+                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner ${lbl_n}", s.method == .Beginner, 0.0, 36.0, 10.0, "method_pill", p, .SetMethod(.Beginner))
+                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP ${cfop_n}", s.method == .Cfop, 0.0, 36.0, 10.0, "method_pill", p, .SetMethod(.Cfop))
+                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 10.0, "method_pill", p, .SetMethod(.Optimal))
                 }
                 v.row("s_meta_r", ui.Box { w: .Fill, h: .Fixed { pt: btn_sz }, align: .Center, justify: .SpaceBetween }) { mut v =>
                     draw_solve_stage_indicator(mut v, cur_stage_title, cur_num, total, prog, done, 156.0, p)
@@ -292,9 +298,9 @@ priv fn draw_solve_canvas(
                 v.row("s_sides", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
                     let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 14.0, pad: ui.Insets.all(6.0) })
                     v.row("m_seg", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                        seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner ${lbl_n}", s.method == .Beginner, 0.0, 36.0, 8.0, p, .SetMethod(.Beginner))
-                        seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP ${cfop_n}", s.method == .Cfop, 0.0, 36.0, 8.0, p, .SetMethod(.Cfop))
-                        seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 8.0, p, .SetMethod(.Optimal))
+                        seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner ${lbl_n}", s.method == .Beginner, 0.0, 36.0, 8.0, "method_pill", p, .SetMethod(.Beginner))
+                        seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP ${cfop_n}", s.method == .Cfop, 0.0, 36.0, 8.0, "method_pill", p, .SetMethod(.Cfop))
+                        seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal ${opt_n}", s.method == .Optimal, 0.0, 36.0, 8.0, "method_pill", p, .SetMethod(.Optimal))
                     }
                     v.row("s_ic", ui.Box { w: .Hug, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0 }) { mut v =>
                         icon_btn(mut v, "v_rst", s.icons, IC_ROTATE_CCW, false, 40.0, "Reset 3D camera", p, .OrbitReset)
@@ -321,16 +327,28 @@ priv fn draw_solve_canvas(
             }
             if is_port && is_orbited(s) {
                 v.row("orb_ov", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
-                    let rst_st = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.raised), pressed_bg: .Some(p.pressed), border: .Some(p.border_subtle), border_w: 1.0, radius: 10.0 })
+                    let rst_st = v.style(ui.Style {
+                        bg: .Some(p.surface)
+                        hover_bg: .Some(p.raised)
+                        pressed_bg: .Some(p.pressed)
+                        border: .Some(p.border_subtle)
+                        border_w: 1.0
+                        radius: 10.0
+                        fade_enter: true
+                        fade_exit: true
+                        enter_dy: -6.0
+                        transition: tr_swift()
+                    })
                     v.row("v_rst", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 }, align: .Center, justify: .Center, style: rst_st }) { mut v =>
                         v.on_click(.OrbitReset)
+                        v.cursor(.Pointer)
                         v.describe_label("Reset 3D camera")
                         draw_icon(mut v, "ic", s.icons, IC_ROTATE_CCW, .Text, 19.0)
                     }
                 }
             }
-            if s.show_hints && active_sol is .Some(sol) && s.step_idx < sol.steps.len() {
-                let stp = sol.steps[s.step_idx]
+            if s.show_hints && active_sol is .Some(sol) && disp_idx < sol.steps.len() {
+                let stp = sol.steps[disp_idx]
                 v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
                     let h_max = if usable_w > 560.0 { 560.0 } else { usable_w }
                     draw_hint_pill(mut v, "hint", "${stp.algo_name} — ${stp.tip}", h_max, p)
@@ -417,14 +435,15 @@ priv fn draw_solve_move_badge(
     neutral: bool,
     p: Palette,
 ) {
-    if total == 0u64 || s.step_idx >= total {
+    let disp_idx = s.display_step_idx()
+    if total == 0u64 || disp_idx >= total {
         v.row("done_l", ui.Box { w: .Hug, h: .Fixed { pt: sz }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             draw_icon(mut v, "ck", s.icons, IC_CHECK, .Success, 18.0)
             let dt = st_text(mut v, p.ok_ink, 14.0, ui.FACE_SEMIBOLD)
             v.text("d", "Solved", dt)
         }
     } else if active_sol is .Some(sol) {
-        let stp = sol.steps[s.step_idx]
+        let stp = sol.steps[disp_idx]
         let mb_bg = if neutral { p.raised } else { p.accent }
         let mb_ink = if neutral { p.text } else { p.accent_ink }
         let mb_st = v.style(ui.Style { bg: .Some(mb_bg), radius: 10.0 })
@@ -441,23 +460,24 @@ priv fn draw_solve_move_badge(
 priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h: f32, p: Palette) {
     let eff_dark = s.is_dark()
     let active_sol = s.active_solution()
+    let disp_idx = s.display_step_idx()
     let total = if active_sol is .Some(sol) { sol.move_count() } else { 0u64 }
-    let cur_num = if total == 0u64 { 0u64 } else if s.step_idx >= total { total } else { s.step_idx + 1u64 }
+    let cur_num = if total == 0u64 { 0u64 } else if disp_idx >= total { total } else { disp_idx + 1u64 }
     let cur_fc = if active_sol is .Some(sol) { sol.state_at(s.step_idx).to_facelets() } else { s.facelets }
     let next_mv: u8 = if s.anim_active {
         s.anim_move
     } else if active_sol is .Some(sol) {
-        if s.step_idx < sol.steps.len() { sol.steps[s.step_idx].mv } else { 255u8 }
+        if disp_idx < sol.steps.len() { sol.steps[disp_idx].mv } else { 255u8 }
     } else {
         255u8
     }
     let cur_stage_title = if active_sol is .Some(sol) {
-        if s.step_idx < sol.steps.len() { sol.stages[sol.steps[s.step_idx].stage_idx].title.clone() } else { "Solved" }
+        if disp_idx < sol.steps.len() { sol.stages[sol.steps[disp_idx].stage_idx].title.clone() } else { "Solved" }
     } else {
         ""
     }
-    let prog: f32 = if total == 0u64 { 1.0 } else { s.step_idx.to_f32() / total.to_f32() }
-    let done = s.step_idx >= total && total > 0u64
+    let prog: f32 = if total == 0u64 { 1.0 } else { disp_idx.to_f32() / total.to_f32() }
+    let done = disp_idx >= total && total > 0u64
 
     let panel_w: f32 = if vp_w >= 820.0 { 368.0 } else { 340.0 }
     let left_w = if vp_w > panel_w + 180.0 { vp_w - panel_w - 24.0 } else { 240.0 }
@@ -480,8 +500,8 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
                     dark_theme: eff_dark
                 }))
             }
-            if s.show_hints && active_sol is .Some(sol) && s.step_idx < sol.steps.len() {
-                let stp = sol.steps[s.step_idx]
+            if s.show_hints && active_sol is .Some(sol) && disp_idx < sol.steps.len() {
+                let stp = sol.steps[disp_idx]
                 v.col("hint_ov", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
                     draw_hint_pill(mut v, "hint", "${stp.algo_name} — ${stp.tip}", left_w, p)
                 }
@@ -492,9 +512,9 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
             v.col("sl_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 let seg_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, pad: ui.Insets.all(6.0) })
                 v.row("m_seg", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, gap: 4.0, style: seg_st }) { mut v =>
-                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, p, .SetMethod(.Beginner))
-                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, p, .SetMethod(.Cfop))
-                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, p, .SetMethod(.Optimal))
+                    seg_tab_btn(mut v, "m0", s.icons, .None, "Beginner", s.method == .Beginner, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Beginner))
+                    seg_tab_btn(mut v, "m1", s.icons, .None, "CFOP", s.method == .Cfop, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Cfop))
+                    seg_tab_btn(mut v, "m2", s.icons, .None, "Optimal", s.method == .Optimal, -1.0, 48.0, 10.0, "method_pill", p, .SetMethod(.Optimal))
                 }
 
                 v.row("sl_stg", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -542,7 +562,14 @@ priv fn draw_solve_landscape(mut v: ui.View<Msg>, s: AppState, vp_w: f32, body_h
 
 /// Desktop split Stage Panel (radius 16pt, 48pt header, overflow-only top scroll fade).
 priv fn draw_stages_panel(mut v: ui.View<Msg>, s: AppState, drawer_w: f32, p: Palette) {
-    let dr_st = v.style(ui.Style { bg: .Some(p.surface), radius: 16.0, clip_children: true })
+    let dr_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        radius: 16.0
+        clip_children: true
+        fade_enter: true
+        fade_exit: true
+        transition: tr_glide()
+    })
     v.col("drawer", ui.Box { w: .Fixed { pt: drawer_w }, h: .Fill, gap: 0.0, style: dr_st }) { mut v =>
         let hdr_st = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 6.0, bottom: 6.0, left: 16.0 } })
         v.row("dh", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
@@ -560,9 +587,10 @@ priv fn draw_stages_panel(mut v: ui.View<Msg>, s: AppState, drawer_w: f32, p: Pa
 pub fn draw_stages_list(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palette) {
     let active_sol = s.active_solution()
     if active_sol is .Some(sol) {
+        let disp_idx = s.display_step_idx()
         let total = sol.move_count()
-        let cur_stage: u64 = if s.step_idx < sol.steps.len() {
-            sol.steps[s.step_idx].stage_idx
+        let cur_stage: u64 = if disp_idx < sol.steps.len() {
+            sol.steps[disp_idx].stage_idx
         } else if sol.stages.len() > 0u64 {
             sol.stages.len() - 1u64
         } else {
@@ -580,16 +608,18 @@ pub fn draw_stages_list(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palett
         v.scroll("st_list", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: scr_st }) { mut v =>
             for i in 0..sol.stages.len() {
                 let stg = sol.stages[i]
-                let is_active = (i == cur_stage && s.step_idx < total)
-                let is_done = (s.step_idx >= stg.start_step + stg.move_count)
+                let is_active = (i == cur_stage && disp_idx < total)
+                let is_done = (disp_idx >= stg.start_step + stg.move_count)
                 let row_st = v.style(ui.Style {
-                    bg: if is_active { .Some(p.raised) } else { .None }
+                    bg: .Some(if is_active { p.raised } else { p.raised.with_alpha(0.0) })
                     hover_bg: .Some(p.raised)
                     radius: 10.0
                     pad: ui.Insets.xy(10.0, if touch { 12.0 } else { 10.0 })
+                    transition: tr_swift()
                 })
                 v.col_ix(i, ui.Box { w: .Fill, h: .Hug, min_h: if touch { 48.0 } else { 36.0 }, gap: 8.0, style: row_st }) { mut v =>
                     v.on_click(.JumpStage(i))
+                    v.cursor(.Pointer)
                     v.describe_label("Stage ${stg.title}, ${stg.move_count} moves")
                     v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.row("rl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -615,7 +645,7 @@ pub fn draw_stages_list(mut v: ui.View<Msg>, s: AppState, touch: bool, p: Palett
                                     let re = if rs + per_row < end_step { rs + per_row } else { end_step }
                                     for k in rs..re {
                                         let m = sol.steps[k].mv
-                                        let sel = k == s.step_idx
+                                        let sel = k == disp_idx
                                         mono_chip(mut v, "tk_${k}", bloodcube.cube.move_notation(m), sel, chip_w, chip_h, p, .JumpStep(k))
                                     }
                                     if touch && (re - rs) < per_row {
